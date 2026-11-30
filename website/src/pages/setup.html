@@ -1,10 +1,13 @@
 <!--
 {
  "title": "How to Scan with a Pakon F-135: Setup Guide",
- "description": "Step by step: install the free OpenPakon app on Mac, Windows or Linux, connect your Kodak Pakon F-135, scan a roll of film and save your pictures.",
+ "description": "Step by step: install the free OpenPakon app, connect your Kodak Pakon F-135, scan a roll and save your pictures.",
  "faq": [
-  ["Can I scan mounted slides?", "No. Like the original software, Pakon scans slides as uncut strips, not in mounts."],
-  ["Can I open a roll again later?", "Yes. Open the roll and your frame boxes come back as you left them."]
+  ["Which resolution should I pick?", "<em>Base 16</em> is the sharpest. Base 8 and Base 4 are faster."],
+  ["Can I scan cut strips?", "Yes. Set <strong>Feed</strong> to <strong>Cut strips</strong>. Feed them one by one, then press <strong>Finish roll</strong>."],
+  ["Can I scan mounted slides?", "No. Slides must be in strips."],
+  ["Where do my pictures go?", "Into a <code>pakon</code> folder in your home folder, one folder per roll."],
+  ["Can I open a roll again later?", "Yes. Your frame boxes come back as you left them."]
  ]
 }
 -->
@@ -13,10 +16,7 @@
         <div>
             <p class="tag-pill">Setup guide</p>
             <h1 class="hero__title">How to scan with <span class="red">your Pakon</span></h1>
-            <p class="hero__lede">
-                From download to finished pictures, in six steps. Works the same on
-                Mac, Windows and Linux.
-            </p>
+            <p class="hero__lede">Seven steps, the same on every computer.</p>
         </div>
     </div>
 </section>
@@ -24,46 +24,18 @@
 <section class="section">
     <div class="wrap wrap--text prose">
         <ol class="steps">
-            <li>
-                <strong>Install OpenPakon.</strong> Pick your computer for the download
-                and install steps: <a href="/mac/">Mac</a>,
-                <a href="/windows/">Windows 10 &amp; 11</a> or <a href="/linux/">Linux</a>.
-            </li>
-            <li>
-                <strong>Connect the scanner.</strong> Plug it into your computer with
-                its USB cable and switch it on.
-            </li>
-            <li>
-                <strong>Open the app and go to Scan.</strong> Each time you switch the
-                scanner on, press <strong>Load firmware</strong> first. (The scanner
-                forgets it whenever it's switched off.)
-            </li>
-            <li>
-                <strong>Scan.</strong> Choose the film type and press
-                <strong>Scan</strong>. OpenPakon gets the scanner ready for about a
-                minute. <strong>Keep the film out</strong> until it says
-                <em>"Motor running — feed the film now"</em>, then feed the strip. The
-                scan stops by itself once the film has come through.
-            </li>
-            <li>
-                <strong>Check the frames.</strong> The roll opens in
-                <strong>Frames</strong>. Pick the format (full frame, half frame or
-                panoramic) and press <strong>Auto-frame</strong> to put a box on every
-                picture. Click to move a box, or use the arrow keys to nudge it.
-            </li>
-            <li>
-                <strong>Save.</strong> If you'd like the pictures sharper, choose
-                <strong>Low</strong>, <strong>Medium</strong> or <strong>High</strong>
-                next to Sharpen (stronger settings also sharpen the grain, so try Low
-                first). Press <strong>Export</strong> and choose JPEGs, TIFFs, raw
-                negatives or a contact sheet.
-            </li>
+            <li><strong>Install.</strong> Get it for <a href="/mac/">Mac</a>, <a href="/windows/">Windows</a> or <a href="/linux/">Linux</a>.</li>
+            <li><strong>Connect.</strong> Plug in the scanner and switch it on.</li>
+            <li><strong>Load firmware.</strong> Open the app, go to <strong>Scan</strong> and press <strong>Load firmware</strong>. Do this each time you switch the scanner on.</li>
+            <li><strong>Scan.</strong> Pick the film type and press <strong>Scan</strong>. <strong>Keep the film out</strong> until it says <em>"feed the film now"</em>. Then feed it.</li>
+            <li><strong>Frames.</strong> Press <strong>Auto-frame</strong>. Fix any box that's off.</li>
+            <li><strong>Adjust.</strong> Change colour or brightness if you like. Then press <strong>Export</strong>.</li>
+            <li><strong>Save.</strong> Choose JPEGs, TIFFs, raw negatives or a contact sheet.</li>
         </ol>
 
         <figure>
             <img src="/assets/frames.jpg" width="1600" height="1000" loading="lazy"
-                 alt="Step 5: the Frames page, with a box placed on every picture of a scanned colour roll">
-            <figcaption>Step 5: checking the frames.</figcaption>
+                 alt="The Frames page, with a box placed on every picture of a scanned colour roll">
         </figure>
 
         <h2>Which film type?</h2>
@@ -71,29 +43,21 @@
             <table>
                 <thead><tr><th>Your film</th><th>Choose</th></tr></thead>
                 <tbody>
-                    <tr><th>Colour negative (Portra, Gold, Ultramax, Fuji 400…)</th><td>Colour negative</td></tr>
-                    <tr><th>Black &amp; white (HP5, Tri-X, Delta…)</th><td>B&amp;W</td></tr>
-                    <tr><th>Black &amp; white developed in colour chemistry (XP2, BW400CN)</th><td>B&amp;W C41</td></tr>
-                    <tr><th>Slide film (Ektachrome, Velvia, Provia…)</th><td>Slide</td></tr>
+                    <tr><th>Colour negative (Portra, Gold…)</th><td>Colour negative</td></tr>
+                    <tr><th>Black &amp; white (HP5, Tri-X…)</th><td>B&amp;W</td></tr>
+                    <tr><th>XP2, BW400CN</th><td>B&amp;W C41</td></tr>
+                    <tr><th>Slides (Ektachrome, Velvia…)</th><td>Slide (E-6)</td></tr>
                 </tbody>
             </table>
         </div>
 
-        <h2>Where do my pictures go?</h2>
-        <p>
-            Into a folder called <strong>pakon</strong> in your home folder, with one
-            folder per roll. You can choose another folder in the app.
-        </p>
-
         <div class="note note--warn">
-            <strong>Keep a backup.</strong> The first time OpenPakon meets your scanner,
-            it saves a copy of the scanner's factory settings on your computer. That
-            copy exists nowhere else, so include it in your backups. The
-            <a href="https://github.com/jorshhh/open-pakon#where-pakon-keeps-things">full list of where OpenPakon keeps things</a>
-            shows where it is on each computer.
+            <strong>Back up your scanner's settings.</strong> The app saves a copy the first
+            time it meets your scanner. It exists nowhere else.
+            <a href="https://github.com/jorshhh/open-pakon#where-pakon-keeps-things">Where it is</a>.
         </div>
 
-        <p>Something not working? See <a href="/troubleshooting/">troubleshooting</a>.</p>
+        <p>Stuck? See <a href="/troubleshooting/">troubleshooting</a>.</p>
 
         <h2>Questions</h2>
     </div>

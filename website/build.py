@@ -79,7 +79,7 @@ TARGETS = {
     "mac": ("Pakon.dmg", "Download for Mac", "Apple silicon (M1 and later) · macOS 13 or later", "Mac (Apple silicon)"),
     "mac-intel": ("Pakon-Universal.dmg", "Download for Intel Mac", "Intel Macs · macOS 13 or later", "Mac (Intel)"),
     "windows": ("Pakon-Setup.exe", "Download for Windows", "Windows 10 or 11, 64-bit", "Windows 10 &amp; 11"),
-    "linux": ("pakon_amd64.deb", "Download for Linux", "Ubuntu 24.04, Linux Mint 22", "Linux (.deb)"),
+    "linux": ("pakon_amd64.deb", "Download for Linux", "Ubuntu 22.04 or later, Linux Mint 21 or later", "Linux (.deb)"),
 }
 
 ARROW = ('<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" '
@@ -133,7 +133,7 @@ APP_LD = {
     "description": "Free software for the Kodak Pakon F-135 and F-135+ film "
                    "scanners on Mac, Windows 10/11 and Linux. No Windows XP needed.",
     "applicationCategory": "MultimediaApplication",
-    "operatingSystem": "macOS 13+, Windows 10, Windows 11, Ubuntu 24.04, Linux Mint 22",
+    "operatingSystem": "macOS 13+, Windows 10, Windows 11, Ubuntu 22.04+, Linux Mint 21+",
     "offers": {"@type": "Offer", "price": "0", "priceCurrency": "USD"},
     "license": "https://www.gnu.org/licenses/agpl-3.0.html",
     "downloadUrl": REPO + "/releases/latest",
