@@ -1,12 +1,12 @@
 /* open-pakon site — retro Kodak minilab, matching web/static/index.html */
 
 :root {
-    --paper: #f4f1ea;
+    --paper: #f5f5f5;
     --white: #ffffff;
     --ink: #1a1918;
     --gray: #2c2a28;
     --muted: #5c5955;
-    --line: #d8d3c7;
+    --line: #d9d9d9;
     --yellow: #ffb500;
     --red: #e32636;
     --green: #059669;
@@ -137,10 +137,9 @@ code { font-family: var(--font-mono); font-size: 0.88em; background: var(--ink);
     padding: clamp(48px, 8vw, 96px) 0;
     border-bottom: 2px solid var(--ink);
     overflow: hidden;
-    background-image: radial-gradient(circle at 2px 2px, rgba(26, 25, 24, 0.1) 1px, transparent 1.5px),
-                      radial-gradient(circle at 85% 15%, rgba(227, 38, 54, 0.12), transparent 40%),
+    background-image: radial-gradient(circle at 85% 15%, rgba(227, 38, 54, 0.12), transparent 40%),
                       radial-gradient(circle at 10% 90%, rgba(255, 181, 0, 0.18), transparent 40%);
-    background-size: 20px 20px, auto, auto;
+    background-size: auto, auto;
 }
 .hero__inner { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 56px; align-items: center; }
 .hero__inner > * { min-width: 0; }
