@@ -1,0 +1,21 @@
+# Netlify builds the project site (website/) on every push; see website/README.md.
+[build]
+  base = "website"
+  command = "python3 build.py"
+  publish = "public"
+  # Skip the build when nothing under website/ changed (paths are relative to base).
+  # Download buttons point at the latest GitHub release, so releases need no rebuild.
+  ignore = "git diff --quiet $CACHED_COMMIT_REF $COMMIT_REF -- ."
+
+# Production only: deploy previews and branch deploys get no analytics, so they
+# don't count in the site's visits. These values are public (they're in every page).
+[context.production.environment]
+  SITE_URL = "https://openpakon.com"
+  RYBBIT_URL = "https://tracking.jorsh.dev"
+  RYBBIT_SITE_ID = "e7b5f1538182"
+
+# Asset names aren't fingerprinted, so cache for a week rather than forever.
+[[headers]]
+  for = "/assets/*"
+  [headers.values]
+    Cache-Control = "public, max-age=604800"

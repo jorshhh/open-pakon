@@ -54,6 +54,11 @@ needs no change here.
 
 ## Publish
 
-Upload the contents of `public/` to any static host (GitHub Pages,
-Cloudflare Pages, Netlify). Pages are served as `/name/index.html`, and
-`404.html` is the not-found page on all three.
+Netlify builds and publishes the site on every push to `main` that changes
+`website/`; `netlify.toml` at the repo root holds the build settings and the
+production `SITE_URL` and Rybbit values. Pull requests get a deploy preview
+without analytics.
+
+Any other static host works too (GitHub Pages, Cloudflare Pages): upload the
+contents of `public/`. Pages are served as `/name/index.html`, and `404.html`
+is the not-found page.
