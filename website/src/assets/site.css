@@ -89,7 +89,7 @@ code { font-family: var(--font-mono); font-size: 0.88em; background: var(--ink);
 
 .brand { display: flex; align-items: center; gap: 10px; text-decoration: none; flex-shrink: 0; }
 .brand:hover { color: var(--ink); }
-/* the 128 px sprite at a third of its size; pixelated keeps the art crisp */
+/* the 142 px sprite at about a third of its size; pixelated keeps the art crisp */
 .brand__img { width: 44px; height: auto; image-rendering: pixelated; }
 .brand__name { font-family: var(--font-display); font-weight: 700; font-size: 22px; letter-spacing: -0.01em; }
 

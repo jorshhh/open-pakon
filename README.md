@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="brand/logo.png" width="112" alt="Pixel-art drawing of the Pakon F-135 scanner">
+  <img src="brand/logo.png" width="142" alt="Pixel-art drawing of the Pakon F-135 scanner">
 </p>
 
 <h1 align="center">OpenPakon</h1>

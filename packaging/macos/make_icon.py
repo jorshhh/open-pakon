@@ -24,7 +24,7 @@ def draw(size):
     d.rounded_rectangle([100 * u, 100 * u, 912 * u, 912 * u], radius=185 * u,
                         fill=PAPER, outline=INK, width=max(1, round(22 * u)))
     sprite = Image.open(LOGO).convert("RGBA")
-    k = int(size * 0.66 // sprite.width)                 # 1024 px: x5
+    k = int(size * 0.66 // sprite.width)                 # 1024 px: x4
     sprite = sprite.resize((sprite.width * k, sprite.height * k), Image.NEAREST)
     c = round(506 * u)
     im.alpha_composite(sprite, (c - sprite.width // 2, c - sprite.height // 2))

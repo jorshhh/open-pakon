@@ -80,8 +80,9 @@ fi
 mkdir -p "$CACHE" "$OUT"
 rm -rf "$APP" "$UNIVERSAL" "$OUT/Pakon.dmg" "$OUT/Pakon-Universal.dmg"
 
-# --- icon (once) -------------------------------------------------------------
-if [ ! -f "$CACHE/AppIcon.icns" ]; then
+# --- icon (again when the logo or its script changes) ------------------------
+if [ ! -f "$CACHE/AppIcon.icns" ] || [ "$REPO/brand/logo.png" -nt "$CACHE/AppIcon.icns" ] \
+        || [ "$HERE/make_icon.py" -nt "$CACHE/AppIcon.icns" ]; then
     step "icon"
     PY="${PAKON_PYTHON:-}"
     for p in "$PY" "$REPO/.venv/bin/python" python3; do
