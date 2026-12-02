@@ -870,6 +870,10 @@ impl Renderer {
                 if let Some(res) = kcdfs_balance(env, crops, oem.as_ref(), roll, req.scene_dmin) {
                     shifts = Some(res.shifts);
                     scp_luts = res.scp_luts;
+                } else if oem.is_some() && env.kcdfs_on() {
+                    // PSI 2.4 always balances through KCDFS; there is no other 2.4 balance to fall back to.
+                    static WARN: std::sync::Once = std::sync::Once::new();
+                    WARN.call_once(|| eprintln!("WARNING: PSI 2.4 KCDFS gave no scene balance; frames are rendered without one"));
                 }
             }
             if shifts.is_none() {
@@ -877,14 +881,7 @@ impl Renderer {
                 shifts = sba_shifts(env, crops, oem.as_ref(), roll, dpi, req.scene_dmin);
             }
         }
-        let mut rpd_balance = req.rpd_balance;
-        if slide.is_none() && shifts.is_none() && rpd_balance.is_none() {
-            if let (Some(o), Some(first)) = (&oem, crops.first()) {
-                let small = first.slice(s![..;4, ..;4, ..]);
-                let bal = balance::roll_balance(small, &o.negmat, &o.lut, balance::OEM_BALANCE);
-                rpd_balance = Some([bal.gain, bal.offset]);
-            }
-        }
+        let rpd_balance = req.rpd_balance;
         Ok(Renderer {
             engine,
             grey: req.film.grey(),
