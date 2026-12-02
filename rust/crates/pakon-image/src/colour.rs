@@ -509,12 +509,12 @@ mod tests {
             let slope = Adjust { contrast: slider, ..Default::default() }.contrast_slope();
             assert!((500.0..=1500.0).contains(&slope) && slope != 1000.0, "slider {slider}: slope {slope}");
             // balanced neutral exactly at the pivot
-            let o = rpd_adjusted(&[8000; 3], &flat_matrix(1000.0), &lut, slope, Some(&bal), None);
+            let o = rpd_adjusted(&[8000; 3], &flat_matrix(1000.0), &lut, slope, None::<&[[f32; 4096]; 3]>, Some(&bal), None);
             for c in 0..3 {
                 assert!((o[c] - CONTRAST_PIVOT).abs() < 1e-3, "slider {slider} channel {c}: {}", o[c]);
             }
             // balanced neutral 200 above the pivot: equal in all channels, scaled about the pivot
-            let o = rpd_adjusted(&[8000; 3], &flat_matrix(1200.0), &lut, slope, Some(&bal), None);
+            let o = rpd_adjusted(&[8000; 3], &flat_matrix(1200.0), &lut, slope, None::<&[[f32; 4096]; 3]>, Some(&bal), None);
             let want = CONTRAST_PIVOT + 200.0 * slope / 1000.0;
             for c in 0..3 {
                 assert!((o[c] - want).abs() < 1e-2, "slider {slider} channel {c}: {} want {want}", o[c]);
