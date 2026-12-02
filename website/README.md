@@ -14,13 +14,8 @@ someone needs them.
   structured data), and writes `public/` with `sitemap.xml` and `robots.txt`.
   Python 3, standard library only.
 
-The logo and `icon.png` come from `brand/make_logo.py`. After running it,
-redo the small icons:
-
-```sh
-sips -Z 180 src/assets/icon.png --out src/assets/apple-touch-icon.png
-sips -Z 32 src/assets/icon.png --out src/assets/favicon-32.png
-```
+The logo, the icons and the sprite on `og.png` come from `brand/logo.txt`:
+after changing it, run `python brand/make_logo.py`.
 
 ## Build and preview
 
