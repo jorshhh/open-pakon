@@ -9,10 +9,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use ndarray::{Array3, ArrayView3, Axis};
-use unicorn_engine::{Arch, Mode, Prot, RegisterX86, Unicorn};
+use unicorn_engine::Unicorn;
 
-use crate::emu::{self, arg, set_eax, uc_err, Host};
-use crate::pe::Pe;
+use crate::emu::{self, arg, bump, check, fail, le_i16s, le_u32s, set_eax, AnselHost, AnselState, Crt, Host};
 
 // Pure-C KCDFS core entry points in PSI 2.4 PakonIMAu.dll (ImageBase 0x10000000).
 const F_CALC_DENS: u32 = 0x1000_1000;
@@ -46,137 +45,34 @@ const G_PCODE_PTR: u32 = 0x1030_C334;
 const CMD_DEFAULTS: [u8; 20] =
     [0xFE, 0x04, 0xFE, 0xFF, 0xFF, 0xFE, 0x00, 0xFE, 0xFE, 0xFE, 0xFE, 0xFE, 0xFE, 0xFE, 0xFE, 0x5F, 0x08, 0x1D, 0x0C, 0x1E];
 
-// -- x87 80-bit helpers ---------------------------------------------------------
-
-fn f80_to_f64(b: &[u8]) -> f64 {
-    let mant = u64::from_le_bytes(b[..8].try_into().unwrap());
-    let se = u16::from_le_bytes([b[8], b[9]]);
-    let (neg, exp) = (se >> 15 != 0, (se & 0x7FFF) as i32);
-    if exp == 0 && mant == 0 {
-        return if neg { -0.0 } else { 0.0 };
-    }
-    if exp == 0x7FFF {
-        return if mant << 1 != 0 {
-            f64::NAN
-        } else if neg {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-    }
-    let x = ldexp(mant as f64, exp - 16383 - 63);
-    if neg { -x } else { x }
-}
-
-fn ldexp(mut x: f64, mut e: i32) -> f64 {
-    while e > 1000 {
-        x *= 2f64.powi(1000);
-        e -= 1000;
-    }
-    while e < -1000 {
-        x *= 2f64.powi(-1000);
-        e += 1000;
-    }
-    x * 2f64.powi(e)
-}
-
-fn f64_to_f80(x: f64) -> [u8; 10] {
-    let (mant, se): (u64, u16) = if x == 0.0 {
-        (0, if x.is_sign_negative() { 0x8000 } else { 0 })
-    } else if x.is_nan() {
-        (3 << 62, 0x7FFF)
-    } else if x.is_infinite() {
-        (1 << 63, if x < 0.0 { 0xFFFF } else { 0x7FFF })
-    } else {
-        let bits = x.abs().to_bits();
-        let (mut e, mut frac) = (((bits >> 52) & 0x7FF) as i32, bits & ((1 << 52) - 1));
-        if e == 0 {
-            let shift = frac.leading_zeros() as i32 - 11;
-            frac <<= shift;
-            e = 1 - shift;
-            frac &= (1 << 52) - 1;
-        }
-        let m = (1u64 << 63) | (frac << 11);
-        let exp = (e - 1023 + 16383) as u16;
-        (m, exp | if x < 0.0 { 0x8000 } else { 0 })
-    };
-    let mut b = [0u8; 10];
-    b[..8].copy_from_slice(&mant.to_le_bytes());
-    b[8..].copy_from_slice(&se.to_le_bytes());
-    b
-}
-
 // -- emulator & CRT/stdio stubs -------------------------------------------------
-
-const STUB_BASE: u32 = 0x7F00_0000;
-const STUB_SPAN: u32 = 0x0100_0000;
-const STACK_TOP: u32 = 0x7E00_0000;
-const STACK_SIZE: u32 = 0x0080_0000;
-const HEAP_BASE: u32 = 0x6000_0000;
-const HEAP_SIZE: u32 = 0x1000_0000;
-const RET_MAGIC: u32 = 0x7F7F_FFF0;
-const SCRATCH: u32 = STUB_BASE + 0x00F0_1000;
 
 struct VirtualFile {
     data: Vec<u8>,
     pos: usize,
 }
 
+/// The shared machine's state plus the files the KCDFS core opens.
 #[derive(Default)]
 struct State {
-    stubs: HashMap<u32, String>,
-    heap: u32,
-    fault: Option<String>,
+    ansel: AnselState,
     kcdfs_dir: PathBuf,
     files: HashMap<u32, VirtualFile>,
 }
 
 impl Host for State {
     fn fault(&mut self) -> &mut Option<String> {
-        &mut self.fault
+        self.ansel.fault()
     }
 }
 
-fn stub_code(name: &str) -> Vec<u8> {
-    match name {
-        "_CIpow" | "_ftol" => vec![0xDD, 0xD8, 0xC3], // fstp st(0); ret
-        "floor" | "ceil" | "atof" => {
-            let mut v = vec![0xDD, 0x05]; // fld qword [SCRATCH]; ret
-            v.extend_from_slice(&SCRATCH.to_le_bytes());
-            v.push(0xC3);
-            v
-        }
-        _ => vec![0xC3], // cdecl ret
+impl AnselHost for State {
+    fn ansel(&self) -> &AnselState {
+        &self.ansel
     }
-}
-
-fn st<D>(uc: &Unicorn<D>, i: i32) -> f64 {
-    let r = RegisterX86::ST0 as i32 + i;
-    uc.reg_read_long(r).map(|b| f80_to_f64(&b)).unwrap_or(f64::NAN)
-}
-
-fn set_st<D>(uc: &Unicorn<D>, i: i32, x: f64) {
-    let _ = uc.reg_write_long(RegisterX86::ST0 as i32 + i, &f64_to_f80(x));
-}
-
-fn bump(uc: &mut Unicorn<State>, n: u32, data: Option<&[u8]>) -> Result<u32, String> {
-    let st = uc.get_data_mut();
-    let p = (st.heap + 15) & !15;
-    st.heap = p + n.max(1);
-    if st.heap > HEAP_BASE + HEAP_SIZE - 0x40000 {
-        return Err("emulated heap exhausted".into());
+    fn ansel_mut(&mut self) -> &mut AnselState {
+        &mut self.ansel
     }
-    match data {
-        Some(d) => uc.mem_write(p as u64, d),
-        None => uc.mem_write(p as u64, &vec![0u8; n.max(1) as usize]),
-    }
-    .map_err(uc_err)?;
-    Ok(p)
-}
-
-fn fail(uc: &mut Unicorn<State>, msg: String) {
-    uc.get_data_mut().fault = Some(msg);
-    let _ = uc.emu_stop();
 }
 
 fn read_cstr(uc: &Unicorn<State>, addr: u32) -> String {
@@ -388,66 +284,22 @@ fn scan_from_slice(uc: &mut Unicorn<State>, input: &[u8], fmt: &str, arg_base_id
 }
 
 fn stub(uc: &mut Unicorn<State>, addr: u32) {
-    let Some(name) = uc.get_data().stubs.get(&addr).cloned() else { return };
+    let Some(name) = emu::stub_name(uc, addr) else { return };
+    match emu::crt_stub(uc, &name, "OEM KCDFS code") {
+        Crt::Eax(r) => return set_eax(uc, r),
+        Crt::Done => return,
+        Crt::Unknown => {}
+    }
     let r: u32 = match name.as_str() {
-        "calloc" => match bump(uc, arg(uc, 0).wrapping_mul(arg(uc, 1)), None) {
-            Ok(p) => p,
-            Err(e) => return fail(uc, e),
-        },
-        "malloc" | "??2@YAPAXI@Z" => match bump(uc, arg(uc, 0), None) {
-            Ok(p) => p,
-            Err(e) => return fail(uc, e),
-        },
-        "free" | "??3@YAXPAX@Z" => 0,
-        "memset" => {
-            let (d, c, n) = (arg(uc, 0), arg(uc, 1), arg(uc, 2));
-            let _ = uc.mem_write(d as u64, &vec![c as u8; n as usize]);
-            d
-        }
-        "memcpy" | "memmove" => {
-            let (d, s, n) = (arg(uc, 0), arg(uc, 1), arg(uc, 2));
-            let b = emu::read(uc, s, n as usize);
-            let _ = uc.mem_write(d as u64, &b);
-            d
-        }
-        "_setjmp3" => 0,
-        "longjmp" => return fail(uc, "OEM KCDFS code took its longjmp error path".into()),
-        "_CIacos" | "_CIasin" | "_CItanh" => {
-            let x = st(uc, 0);
-            let y = match name.as_str() {
-                "_CIacos" => x.acos(),
-                "_CIasin" => x.asin(),
-                _ => x.tanh(),
-            };
-            set_st(uc, 0, y);
-            return;
-        }
-        "_CIpow" => {
-            let (y, x) = (st(uc, 0), st(uc, 1));
-            set_st(uc, 1, x.powf(y));
-            return;
-        }
-        "floor" | "ceil" => {
-            let b = emu::read(uc, emu::esp(uc) + 4, 8);
-            let x = f64::from_le_bytes(b.try_into().unwrap());
-            let y = if name == "floor" { x.floor() } else { x.ceil() };
-            let _ = uc.mem_write(SCRATCH as u64, &y.to_le_bytes());
-            return;
-        }
         "atof" => {
             let s = read_cstr(uc, arg(uc, 0));
             let y = s.trim().parse::<f64>().unwrap_or(0.0);
-            let _ = uc.mem_write(SCRATCH as u64, &y.to_le_bytes());
+            let _ = uc.mem_write(emu::SCRATCH as u64, &y.to_le_bytes());
             return;
         }
         "atoi" => {
             let s = read_cstr(uc, arg(uc, 0));
             s.trim().parse::<i32>().unwrap_or(0) as u32
-        }
-        "_ftol" => {
-            let v = st(uc, 0) as i64;
-            let _ = uc.reg_write(RegisterX86::EDX, ((v >> 32) as u32) as u64);
-            v as u32
         }
         "fopen" => {
             let raw_path = read_cstr(uc, arg(uc, 0));
@@ -505,10 +357,11 @@ fn stub(uc: &mut Unicorn<State>, addr: u32) {
             let want = size.saturating_mul(count);
             let (chunk, items, hit_eof) = match uc.get_data_mut().files.get_mut(&fp) {
                 Some(f) if size > 0 && want > 0 => {
-                    let avail = f.data.len().saturating_sub(f.pos);
-                    let take = avail.min(want);
-                    let bytes = f.data[f.pos..f.pos + take].to_vec();
-                    f.pos += take;
+                    // fseek may leave pos past the end: read nothing there
+                    let start = f.pos.min(f.data.len());
+                    let take = (f.data.len() - start).min(want);
+                    let bytes = f.data[start..start + take].to_vec();
+                    f.pos = start + take;
                     (bytes, take / size, take < want)
                 }
                 _ => (Vec::new(), 0, true),
@@ -641,68 +494,9 @@ fn stub(uc: &mut Unicorn<State>, addr: u32) {
     set_eax(uc, r);
 }
 
-struct Emulator {
-    uc: Unicorn<'static, State>,
-}
-
-impl Emulator {
-    fn new(dll: &Path, kcdfs_dir: &Path) -> Result<Emulator, String> {
-        let pe = Pe::read(dll)?;
-        let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, State::default()).map_err(uc_err)?;
-        emu::map_image(&mut uc, &pe)?;
-        uc.mem_map((STACK_TOP - STACK_SIZE) as u64, STACK_SIZE as u64, Prot::ALL).map_err(uc_err)?;
-        uc.mem_map(HEAP_BASE as u64, HEAP_SIZE as u64, Prot::ALL).map_err(uc_err)?;
-        uc.mem_map(STUB_BASE as u64, STUB_SPAN as u64, Prot::ALL).map_err(uc_err)?;
-        let stubs = emu::bind_imports(&mut uc, &pe, STUB_BASE, stub_code)?;
-        let st = uc.get_data_mut();
-        st.stubs = stubs;
-        st.heap = HEAP_BASE;
-        st.kcdfs_dir = kcdfs_dir.to_path_buf();
-        uc.mem_write(RET_MAGIC as u64, &[0xF4]).map_err(uc_err)?; // hlt
-        uc.add_code_hook(STUB_BASE as u64, (STUB_BASE + STUB_SPAN - 1) as u64, |uc, addr, _| stub(uc, addr as u32))
-            .map_err(uc_err)?;
-        Ok(Emulator { uc })
-    }
-
-    fn alloc(&mut self, n: u32, data: Option<&[u8]>) -> Result<u32, String> {
-        bump(&mut self.uc, n, data)
-    }
-
-    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
-        self.uc.mem_write(addr as u64, data).map_err(uc_err)
-    }
-
-    fn u32(&self, addr: u32) -> u32 {
-        emu::u32_at(&self.uc, addr)
-    }
-
-    fn u16s(&self, addr: u32, n: usize) -> Vec<u16> {
-        emu::read(&self.uc, addr, 2 * n).chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
-    }
-
-    fn s16(&self, addr: u32, n: usize) -> Vec<i16> {
-        emu::read(&self.uc, addr, 2 * n).chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
-    }
-
-    fn call(&mut self, func: u32, args: &[u32]) -> Result<u32, String> {
-        emu::call(&mut self.uc, func, args, STACK_TOP, RET_MAGIC)
-    }
-}
-
-fn check(rc: u32, what: &str) -> Result<(), String> {
-    if rc != 0 {
-        return Err(format!("{what} failed, return code {rc:#x}"));
-    }
-    Ok(())
-}
-
-fn le_i16s(v: &[i16]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
-fn le_u32s(v: &[u32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
+/// PSI 2.4's `PakonIMAu.dll` in a Unicorn machine, reading `C:/KCDFS/*`
+/// from the KCDFS folder.
+type Emulator = emu::Machine<State>;
 
 // -- public paths & API ---------------------------------------------------------
 
@@ -742,7 +536,7 @@ impl Kcdfs {
     /// Load PSI 2.4 `PakonIMAu.dll` and initialize KCDFS from `kcdfs_dir`
     /// (`dls_1.7.pcode` + `kcdfs.su` and its referenced LUT/satdef files).
     pub fn new(dll: &Path, dir: &Path, mindmin: [i16; 3]) -> Result<Kcdfs, String> {
-        let mut e = Emulator::new(dll, dir)?;
+        let mut e = Emulator::new(dll, State { kcdfs_dir: dir.to_path_buf(), ..State::default() }, stub)?;
 
         // Static constructor defaults from `CiColorCorrectionKcdfs::CiColorCorrectionKcdfs` (0x10001410).
         e.write(G_SETUP_REC + 4, &G_DMIN_BUF.to_le_bytes())?;

@@ -23,7 +23,7 @@ use std::time::Instant;
 use ndarray::{Array2, Array3, ArrayView2, ArrayView3, Axis, Zip};
 use unicorn_engine::{Arch, Mode, Prot, RegisterX86, Unicorn};
 
-use crate::emu::{self, arg, set_eax, u32_at, uc_err, Host};
+use crate::emu::{self, arg, fail, set_eax, u32_at, uc_err, Host};
 use crate::pe::{align, Pe};
 
 const F_DLLMAIN: u32 = 0x1002_C2C0;
@@ -132,11 +132,6 @@ fn free(uc: &mut Unicorn<State>, p: u32) {
     if let Some(n) = st.sizes.remove(&p) {
         st.free_lists.entry(n).or_default().push(p);
     }
-}
-
-fn fail(uc: &mut Unicorn<State>, msg: String) {
-    uc.get_data_mut().fault = Some(msg);
-    let _ = uc.emu_stop();
 }
 
 /// One KERNEL32 call (or a thread coming back to its wait).
