@@ -174,12 +174,6 @@ pub fn cmm_float(rpd: [f32; 3], cliff: bool) -> [f32; 3] {
     cmm_float_in(tables(), rpd, cliff)
 }
 
-/// The same lookup on the DLL's 8-bit table (type 1), 0..1 (not yet rounded).
-#[inline]
-pub fn cmm8_float(rpd: [f32; 3], cliff: bool) -> [f32; 3] {
-    cmm8_float_in(tables(), rpd, cliff)
-}
-
 /// The cell of a 65^3 grid lookup as [`Table::lookup_tetra`] walks it: the 4 corner nodes in walk order and
 /// the 3 weights. Worked out once per pixel and shared by the tables on that grid.
 struct Tetra {

@@ -9,6 +9,8 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::output::{ifd_entries, ifd_len, push_ifd, Tag};
+
 /// Spelling fixes for the table's labels (after title case).
 const LABEL_FIXES: &[(&str, &str)] = &[("Illford", "Ilford"), ("Fujicolohr", "Fujicolor"), ("Kodakcolgold", "Kodacolor Gold")];
 
@@ -150,7 +152,7 @@ pub fn xmp(film: &Film) -> Vec<u8> {
 /// A little-endian EXIF block (`Exif\0\0` + TIFF): ImageDescription in
 /// IFD0 when the film has a name, ISOSpeedRatings in the Exif IFD.
 pub fn exif(film: &Film) -> Vec<u8> {
-    let mut ifd0: Vec<(u16, u16, u32, Vec<u8>)> = Vec::new(); // tag, type, count, value bytes
+    let mut ifd0: Vec<Tag> = Vec::new();
     if let Some(n) = &film.name {
         let mut b = n.as_bytes().to_vec();
         b.push(0);
@@ -158,50 +160,18 @@ pub fn exif(film: &Film) -> Vec<u8> {
     }
     ifd0.push((0x8769, 4, 1, vec![0; 4])); // Exif IFD pointer, patched below
     let iso = (film.iso.min(65535) as u16).to_le_bytes().to_vec();
-    let exif_ifd = [(0x8827u16, 3u16, 1u32, iso)];
+    let exif_ifd: [Tag; 1] = [(0x8827, 3, 1, iso)];
 
     let mut t = b"II*\0\x08\0\0\0".to_vec();
-    let ifd_len = |n: usize| 2 + 12 * n + 4;
-    let ifd0_end = 8 + ifd_len(ifd0.len());
     // IFD0 data (long values) after IFD0, then the Exif IFD
-    let mut data = Vec::new();
-    let mut entries = Vec::new();
-    for (tag, ty, count, v) in &ifd0 {
-        let mut e = Vec::new();
-        e.extend_from_slice(&tag.to_le_bytes());
-        e.extend_from_slice(&ty.to_le_bytes());
-        e.extend_from_slice(&count.to_le_bytes());
-        if v.len() > 4 {
-            e.extend_from_slice(&((ifd0_end + data.len()) as u32).to_le_bytes());
-            data.extend_from_slice(v);
-            if data.len() % 2 == 1 {
-                data.push(0);
-            }
-        } else {
-            let mut v = v.clone();
-            v.resize(4, 0);
-            e.extend_from_slice(&v);
-        }
-        entries.push(e);
-    }
+    let ifd0_end = 8 + ifd_len(ifd0.len());
+    let (mut entries, data) = ifd_entries(&ifd0, ifd0_end);
     let exif_at = (ifd0_end + data.len()) as u32;
     entries.last_mut().unwrap()[8..12].copy_from_slice(&exif_at.to_le_bytes());
-    t.extend_from_slice(&(entries.len() as u16).to_le_bytes());
-    for e in entries {
-        t.extend_from_slice(&e);
-    }
-    t.extend_from_slice(&0u32.to_le_bytes());
+    push_ifd(&mut t, &entries);
     t.extend_from_slice(&data);
-    t.extend_from_slice(&(exif_ifd.len() as u16).to_le_bytes());
-    for (tag, ty, count, v) in &exif_ifd {
-        t.extend_from_slice(&tag.to_le_bytes());
-        t.extend_from_slice(&ty.to_le_bytes());
-        t.extend_from_slice(&count.to_le_bytes());
-        let mut v = v.clone();
-        v.resize(4, 0);
-        t.extend_from_slice(&v);
-    }
-    t.extend_from_slice(&0u32.to_le_bytes());
+    let (exif_entries, _) = ifd_entries(&exif_ifd, 0);
+    push_ifd(&mut t, &exif_entries);
     let mut out = b"Exif\0\0".to_vec();
     out.extend_from_slice(&t);
     out

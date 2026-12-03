@@ -64,6 +64,15 @@ pub struct Link {
     outp: [Vec<f64>; 3],
 }
 
+/// The offset of the ICC profile `d`'s tag `sig`, from its tag table.
+pub(crate) fn icc_tag(d: &[u8], sig: &[u8; 4]) -> Option<usize> {
+    let be32 = |p: usize| d.get(p..p + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize);
+    (0..be32(128)?).find_map(|k| {
+        let t = 132 + 12 * k;
+        (d.get(t..t + 4)? == sig).then(|| be32(t + 4)).flatten()
+    })
+}
+
 impl Link {
     pub fn read(path: impl AsRef<Path>) -> Result<Link, String> {
         let path = path.as_ref();
@@ -72,21 +81,10 @@ impl Link {
     }
 
     pub fn parse(d: &[u8]) -> Result<Link, String> {
-        let be32 = |p: usize| -> Result<usize, String> {
-            d.get(p..p + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize).ok_or("truncated".to_string())
-        };
         let be16 = |p: usize| -> Result<u16, String> {
             d.get(p..p + 2).map(|b| u16::from_be_bytes(b.try_into().unwrap())).ok_or("truncated".to_string())
         };
-        let ntags = be32(128)?;
-        let mut off = None;
-        for k in 0..ntags {
-            let t = 132 + 12 * k;
-            if d.get(t..t + 4) == Some(b"A2B0") {
-                off = Some(be32(t + 4)?);
-            }
-        }
-        let off = off.filter(|&o| d.get(o..o + 4) == Some(b"mft2")).ok_or("no lut16 A2B0 tag")?;
+        let off = icc_tag(d, b"A2B0").filter(|&o| d.get(o..o + 4) == Some(b"mft2")).ok_or("no lut16 A2B0 tag")?;
         let (ni, no, g) = (d[off + 8], d[off + 9], d[off + 10] as usize);
         if ni != 3 || no != 3 {
             return Err("expected a 3-in, 3-out link".into());
@@ -224,7 +222,7 @@ pub fn render_slide(rgb: ArrayView3<u16>, sp: &SlidePath, flare: Option<[f32; 3]
         let cmy = colour::rpd(x, &sp.posmat, &sp.lut, true).map(|v| v / 4095.0f32);
         let srgb = sp.romm.lookup(sp.link.apply(cmy));
         for c in 0..3 {
-            o[c] = (srgb[c] * 65535.0 + 0.5).clamp(0.0, 65535.0) as u16;
+            o[c] = colour::to_u16(srgb[c]);
         }
     });
     out
@@ -249,7 +247,7 @@ pub fn render_slide_adjusted(rgb: ArrayView3<u16>, sp: &SlidePath, flare: Option
     Zip::from(out.lanes_mut(Axis(2))).and(romm.lanes(Axis(2))).par_for_each(|mut o, r| {
         let srgb = table.lookup([r[0] / 4095.0f32, r[1] / 4095.0f32, r[2] / 4095.0f32]);
         for c in 0..3 {
-            o[c] = (srgb[c] * 65535.0 + 0.5).clamp(0.0, 65535.0) as u16;
+            o[c] = colour::to_u16(srgb[c]);
         }
     });
     out
