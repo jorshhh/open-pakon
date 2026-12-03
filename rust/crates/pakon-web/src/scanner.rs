@@ -21,7 +21,7 @@ use regex::Regex;
 use serde_json::{json, Value};
 
 use crate::jobs::{film_json, save_film, FILMS};
-use crate::paths::env;
+use crate::paths::{env, file_size};
 use crate::sse::{self, Emitter};
 use crate::{error, fields, App};
 
@@ -115,10 +115,6 @@ pub(crate) fn scanner_state() -> (&'static str, Option<String>) {
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     tokio::task::spawn_blocking(f).await.ok()
-}
-
-fn size_of(path: &Path) -> u64 {
-    path.metadata().map(|m| m.len()).unwrap_or(0)
 }
 
 fn mb(size: u64) -> f64 {
@@ -239,7 +235,7 @@ where
             }
         }
         if let Some(p) = out_path {
-            let size = size_of(p);
+            let size = file_size(p);
             em.emit(json!({"type": "progress", "bytes": size, "mb": mb(size)}));
         }
         if let Some(ok) = done {
@@ -278,11 +274,10 @@ async fn firmware_stream(app: Arc<App>, mut em: Emitter) {
 
     let (stage1, main, pakfw) = (p.fw_stage1(), p.fw_main(), p.pakfw());
     let ok = run_streaming(&app, &mut em, None, None, false, move |out| {
-        let read = |p: &Path| std::fs::read_to_string(p).map_err(|e| UsbError::Firmware(format!("cannot read '{}': {e}", p.display())));
         let (label, r) = if hex {
-            ("load-firmware-hex", read(&stage1).and_then(|a| read(&main).map(|b| (a, b))).and_then(|(a, b)| device::load_firmware_hex(&a, &b)))
+            ("load-firmware-hex", device::load_firmware_hex_files(&stage1, &main))
         } else {
-            ("load-firmware", read(&pakfw).and_then(|t| device::load_firmware_script(&t)))
+            ("load-firmware", device::load_firmware_script_file(&pakfw))
         };
         match &r {
             Ok(()) => out(if hex { "load-firmware-hex: firmware loaded from HEX, device is warm" } else { "load-firmware: firmware sent" }),
@@ -305,7 +300,7 @@ async fn firmware_stream(app: Arc<App>, mut em: Emitter) {
     // told apart later (crate::loads).
     let me = app.clone();
     blocking(move || {
-        if let Some(d) = crate::loads::warm_device() {
+        if let Ok(Some(d)) = crate::loads::warm_device() {
             me.loads.record(&d);
         }
     })
@@ -342,7 +337,7 @@ fn order_event(out: &Path) -> Value {
 }
 
 fn done_event(app: &App, out: &Path, film: &str) -> Value {
-    let size = size_of(out);
+    let size = file_size(out);
     save_film(out, film);
     json!({
         "type": "done", "bytes": size, "mb": mb(size), "path": out.to_string_lossy(), "film": film,
@@ -391,8 +386,8 @@ async fn scan_stream(app: Arc<App>, mut em: Emitter, film: String, base: u32, st
             return em.error("could not detect the scanner model (is it connected and warm?); set PAKON_PAKSCAN to force a scan script");
         }
         (None, Some(m)) => {
-            let (label, script) = if m == Model::F135Plus { ("F-135+", app.paths.pakscan_f135plus()) } else { ("F-135", app.paths.pakscan_f135()) };
-            em.log(format!("Model: {label} — scan script {}", name(&script)));
+            let script = if m == Model::F135Plus { app.paths.pakscan_f135plus() } else { app.paths.pakscan_f135() };
+            em.log(format!("Model: {} — scan script {}", m.name(), name(&script)));
             script
         }
     };
@@ -425,7 +420,7 @@ async fn scan_stream(app: Arc<App>, mut em: Emitter, film: String, base: u32, st
     } else if app.scan_stop.load(Ordering::SeqCst) {
         // The replayed scan reports a stop as a failure on purpose (a
         // partial raw); the motor is stopped and the teardown sent.
-        em.error(format!("scan stopped before the end of the replayed script ({} MB kept, not processed)", mb(size_of(&out))));
+        em.error(format!("scan stopped before the end of the replayed script ({} MB kept, not processed)", mb(file_size(&out))));
     } else {
         em.error("scan failed");
     }
@@ -441,8 +436,7 @@ async fn scan_code_stream(app: &Arc<App>, em: &mut Emitter, model: Model, eeprom
         Err(e) => return em.error(e),
     };
     em.emit(order_event(&out));
-    let label = if model == Model::F135Plus { "F-135+" } else { "F-135" };
-    em.log(format!("Model: {label} — scan built in code, Base {base} (EEPROM {}). Keep the film out until the motor starts.", name(&eeprom_dir)));
+    em.log(format!("Model: {} — scan built in code, Base {base} (EEPROM {}). Keep the film out until the motor starts.", model.name(), name(&eeprom_dir)));
 
     let (image, stop) = (out.clone(), app.stop.clone());
     let kind: Film = film.parse().unwrap_or_default();
@@ -451,10 +445,10 @@ async fn scan_code_stream(app: &Arc<App>, em: &mut Emitter, model: Model, eeprom
             print(&format!("scan-code: the EEPROM archive {} does not decode", eeprom_dir.display()));
             return false;
         };
-        let mut dev = match Device::open() {
+        let mut dev = match Device::open_for_use() {
             Ok(d) => d,
-            Err(e) => {
-                print(&format!("open device failed: {e} (need operational 0F05:F135 on the host)"));
+            Err(m) => {
+                print(&m);
                 return false;
             }
         };
@@ -537,10 +531,10 @@ async fn eject_stream(app: Arc<App>, mut em: Emitter) {
                 print(&format!("eject: failed, the EEPROM archive {} does not decode", dir.display()));
                 return false;
             };
-            let mut dev = match Device::open() {
+            let mut dev = match Device::open_for_use() {
                 Ok(d) => d,
-                Err(e) => {
-                    print(&format!("open device failed: {e} (need operational 0F05:F135 on the host)"));
+                Err(m) => {
+                    print(&m);
                     return false;
                 }
             };
@@ -556,10 +550,10 @@ async fn eject_stream(app: Arc<App>, mut em: Emitter) {
     } else {
         em.log("F-135+ without an EEPROM archive: running the transport for 15 s");
         run_streaming(&app, &mut em, None, Some(EJECT_LOG_KEYS), false, move |print| {
-            let mut dev = match Device::open() {
+            let mut dev = match Device::open_for_use() {
                 Ok(d) => d,
-                Err(e) => {
-                    print(&format!("open device failed: {e} (need operational 0F05:F135 on the host)"));
+                Err(m) => {
+                    print(&m);
                     return false;
                 }
             };

@@ -66,10 +66,16 @@ pub(crate) fn raw_film(raw: &Path) -> String {
     }
 }
 
-pub(crate) fn save_film(raw: &Path, film: &str) {
-    if let Err(e) = std::fs::write(beside(raw, ".film"), format!("{film}\n")) {
-        println!("film type not saved: {e}");
+/// Write `value` beside the raw in `<raw><ext>` (one word and a newline, as
+/// [`read_choice`] reads it back); `what` names it when that fails.
+fn save_choice(raw: &Path, ext: &str, value: &str, what: &str) {
+    if let Err(e) = std::fs::write(beside(raw, ext), format!("{value}\n")) {
+        println!("{what} not saved: {e}");
     }
+}
+
+pub(crate) fn save_film(raw: &Path, film: &str) {
+    save_choice(raw, ".film", film, "film type");
 }
 
 // ── Picture format of a raw: <raw>.format beside it ──────────────────────────
@@ -81,9 +87,7 @@ fn raw_format(raw: &Path) -> String {
 }
 
 fn save_format(raw: &Path, fmt: &str) {
-    if let Err(e) = std::fs::write(beside(raw, ".format"), format!("{fmt}\n")) {
-        println!("format not saved: {e}");
-    }
+    save_choice(raw, ".format", fmt, "format");
 }
 
 // ── Saved crop positions: <raw>.crops.json beside the raw ────────────────────
@@ -195,9 +199,7 @@ pub async fn api_open(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let raw = resolve(&raw);
     let mut roll = app.roll();
     roll.scan_path = Some(raw.clone());
-    roll.frames.clear();
-    roll.prescan = None;
-    roll.previews = None;
+    roll.forget_outputs();
     drop(roll);
     Json(json!({
         "path": raw.to_string_lossy(),
@@ -222,9 +224,7 @@ pub async fn api_process(State(app): State<Arc<App>>, body: Bytes) -> Response {
         let Some(raw) = roll.scan_path.clone().filter(|p| p.exists()) else {
             return refuse("No raw file — run a scan or open a .raw file");
         };
-        roll.frames.clear();
-        roll.prescan = None;
-        roll.previews = None;
+        roll.forget_outputs();
         roll.processing = true;
         raw
     };
@@ -415,12 +415,10 @@ pub async fn api_adjust_open(State(app): State<Arc<App>>, body: Bytes) -> Respon
     let Some((centres, widths)) = boxes(&f) else { return missing("centres") };
     let (meta, raw) = {
         let mut roll = app.roll();
-        let Some(meta) = roll.prescan.clone() else {
-            return refuse("Run a scan/process first");
+        let meta = match roll.processed() {
+            Ok(m) => m,
+            Err(why) => return refuse(why),
         };
-        if roll.processing {
-            return refuse("Already processing");
-        }
         roll.previews = None;
         (meta, roll.scan_path.clone())
     };
@@ -481,12 +479,10 @@ pub async fn api_export_frames(State(app): State<Arc<App>>, body: Bytes) -> Resp
 
     let (meta, raw) = {
         let mut roll = app.roll();
-        let Some(meta) = roll.prescan.clone() else {
-            return refuse("Run a scan/process first");
+        let meta = match roll.processed() {
+            Ok(m) => m,
+            Err(why) => return refuse(why),
         };
-        if roll.processing {
-            return refuse("Already processing");
-        }
         roll.frames.clear();
         roll.processing = true;
         // the export sizes its workers by memory: give back what the Adjust previews keep beyond their crops

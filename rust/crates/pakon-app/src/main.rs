@@ -211,14 +211,7 @@ fn menu(updates: bool) -> muda::Menu {
 
 /// Links to elsewhere (the update page, Rybbit) open in the browser.
 fn open_in_browser(url: &str) {
-    let cmd = if cfg!(target_os = "macos") {
-        "open"
-    } else if cfg!(windows) {
-        "explorer"
-    } else {
-        "xdg-open"
-    };
-    let _ = std::process::Command::new(cmd).arg(url).spawn();
+    paths::open(url.as_ref());
 }
 
 /// The system's dialog, attached to the window: the chosen path, or None.

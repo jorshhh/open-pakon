@@ -88,6 +88,28 @@ pub struct Roll {
     pub processing: bool,
 }
 
+impl Roll {
+    /// Drop what was made from the raw (frames, prescan, previews): a new
+    /// raw or a new processing run replaces it.
+    pub(crate) fn forget_outputs(&mut self) {
+        self.frames.clear();
+        self.prescan = None;
+        self.previews = None;
+    }
+
+    /// The prescan, when the roll is processed and nothing is processing it
+    /// now; else why not, for the stream's refusal.
+    pub(crate) fn processed(&self) -> Result<pakon_roll::Meta, &'static str> {
+        let Some(meta) = self.prescan.clone() else {
+            return Err("Run a scan/process first");
+        };
+        if self.processing {
+            return Err("Already processing");
+        }
+        Ok(meta)
+    }
+}
+
 pub struct App {
     pub paths: Paths,
     pub settings: Arc<orders::Settings>,

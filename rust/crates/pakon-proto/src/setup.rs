@@ -63,6 +63,16 @@ pub enum Model {
     F135Plus,
 }
 
+impl Model {
+    /// "F-135" or "F-135+".
+    pub fn name(self) -> &'static str {
+        match self {
+            Model::F135 => "F-135",
+            Model::F135Plus => "F-135+",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SetupError {
     /// No mode for this base / IR combination.
