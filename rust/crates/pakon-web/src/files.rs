@@ -12,17 +12,13 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::paths::{expand_user, home, resolve};
+use crate::paths::{self, expand_user, file_size, home, resolve};
 use crate::scanner::scanner_state;
 use crate::{error, fields, missing, update, App};
 
 /// On Windows, the level above the drive roots: the drives, to browse to
 /// another one (D:, a mapped network drive) from C:\.
 const DRIVES: &str = "This PC";
-
-fn file_size(p: &Path) -> u64 {
-    p.metadata().map(|m| m.len()).unwrap_or(0)
-}
 
 pub async fn api_status(State(app): State<Arc<App>>) -> Response {
     let (state, state_error) = tokio::task::spawn_blocking(scanner_state).await.unwrap_or(("unknown", None));
@@ -78,18 +74,7 @@ pub async fn api_logs_open() -> Response {
         return error(StatusCode::NOT_FOUND, "no log folder");
     };
     let log = dir.join("pakon.log");
-    if cfg!(target_os = "macos") && log.is_file() {
-        spawn("open", &["-R".as_ref(), log.as_os_str()]);
-    } else if cfg!(target_os = "macos") {
-        spawn("open", &[dir.as_os_str()]);
-    } else if cfg!(windows) && log.is_file() {
-        let select = format!("/select,{}", log.display());
-        spawn("explorer", &[select.as_ref()]);
-    } else if cfg!(windows) {
-        spawn("explorer", &[dir.as_os_str()]);
-    } else {
-        spawn("xdg-open", &[dir.as_os_str()]);
-    }
+    paths::reveal(if log.is_file() { &log } else { &dir });
     Json(json!({"ok": true})).into_response()
 }
 
@@ -129,18 +114,11 @@ pub async fn api_report(State(app): State<Arc<App>>) -> Response {
     let version = update::current().unwrap_or_else(|| "from source".into());
     let os = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     let url = report_mailto(&version, &os, &scanner);
-    let opened = if cfg!(target_os = "macos") {
-        spawn("open", &[url.as_ref()]);
-        true
-    } else if cfg!(windows) {
-        spawn("explorer", &[url.as_ref()]);
-        true
-    } else if reveal_label().is_some() {
-        spawn("xdg-open", &[url.as_ref()]);
-        true
-    } else {
-        false
-    };
+    // on Linux only with a desktop to open it on
+    let opened = cfg!(target_os = "macos") || cfg!(windows) || reveal_label().is_some();
+    if opened {
+        paths::open(url.as_ref());
+    }
     Json(json!({"opened": opened, "url": url})).into_response()
 }
 
@@ -259,10 +237,6 @@ pub(crate) fn reveal_label() -> Option<&'static str> {
     (cfg!(target_os = "linux") && desktop && xdg).then_some("Open folder")
 }
 
-fn spawn(cmd: &str, args: &[&std::ffi::OsStr]) {
-    let _ = std::process::Command::new(cmd).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
-}
-
 /// Show a saved export in the file manager. Only inside the work folder.
 pub async fn api_reveal(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let f = fields(&body);
@@ -272,26 +246,7 @@ pub async fn api_reveal(State(app): State<Arc<App>>, body: Bytes) -> Response {
     if reveal_label().is_none() || !target.starts_with(&base) {
         return error(StatusCode::BAD_REQUEST, "not available");
     }
-    let file = target.is_file();
-    if cfg!(target_os = "macos") {
-        // a file is selected in its folder; a folder is opened
-        if file {
-            spawn("open", &["-R".as_ref(), target.as_os_str()]);
-        } else {
-            spawn("open", &[target.as_os_str()]);
-        }
-    } else if cfg!(windows) {
-        if file {
-            let select = format!("/select,{}", target.display());
-            spawn("explorer", &[select.as_ref()]);
-        } else {
-            spawn("explorer", &[target.as_os_str()]);
-        }
-    } else {
-        // xdg-open can't select a file: open the folder it is in
-        let dir: PathBuf = if file { target.parent().map(Path::to_path_buf).unwrap_or(target) } else { target };
-        spawn("xdg-open", &[dir.as_os_str()]);
-    }
+    paths::reveal(&target);
     Json(json!({"ok": true})).into_response()
 }
 
@@ -327,7 +282,7 @@ pub async fn api_update_open(State(app): State<Arc<App>>) -> Response {
     let st = app.update_status();
     if let Some(install) = app.updater().filter(|_| st.as_ref().is_some_and(|s| s["install"] == true)) {
         // installing quits the app: not in the middle of a scan
-        if app.device_busy.load(std::sync::atomic::Ordering::SeqCst) {
+        if app.device_busy() {
             return Json(json!({"busy": true})).into_response();
         }
         app.telemetry.event("update_install", "", json!({"latest": st.as_ref().map(|s| s["latest"].clone())}));
@@ -336,15 +291,12 @@ pub async fn api_update_open(State(app): State<Arc<App>>) -> Response {
     }
     let url = st.as_ref().and_then(|s| s["url"].as_str()).map(str::to_string).unwrap_or_else(|| format!("{}/latest", update::RELEASES));
     app.telemetry.event("update_download", "", json!({"latest": st.as_ref().map(|s| s["latest"].clone())}));
-    if cfg!(target_os = "macos") {
-        spawn("open", &[url.as_ref()]);
-        return Json(json!({"opened": true, "url": url})).into_response();
+    // Linux: the page shows the link instead
+    let opened = cfg!(target_os = "macos") || cfg!(windows);
+    if opened {
+        paths::open(url.as_ref());
     }
-    if cfg!(windows) {
-        spawn("explorer", &[url.as_ref()]);
-        return Json(json!({"opened": true, "url": url})).into_response();
-    }
-    Json(json!({"opened": false, "url": url})).into_response()
+    Json(json!({"opened": opened, "url": url})).into_response()
 }
 
 pub async fn api_telemetry_consent(State(app): State<Arc<App>>, body: Bytes) -> Response {

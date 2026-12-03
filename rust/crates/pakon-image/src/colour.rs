@@ -337,8 +337,9 @@ fn rpd_adjusted<S: ScpTable + ?Sized>(
     })
 }
 
+/// 0..1 -> 0..65535, rounded half up and clamped.
 #[inline]
-fn to_u16(v: f32) -> u16 {
+pub(crate) fn to_u16(v: f32) -> u16 {
     (v * 65535.0 + 0.5).clamp(0.0, 65535.0) as u16
 }
 

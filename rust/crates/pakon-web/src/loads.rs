@@ -21,13 +21,10 @@ pub struct Loads {
     lock: Mutex<()>,
 }
 
-/// The one warm scanner, if there is exactly one.
-pub fn warm_device() -> Option<DevInfo> {
-    let warm: Vec<DevInfo> = device::list().ok()?.into_iter().filter(|d| device::is_warm_id(d.vid, d.pid)).collect();
-    match <[DevInfo; 1]>::try_from(warm) {
-        Ok([d]) => Some(d),
-        Err(_) => None,
-    }
+/// The one warm scanner, if there is exactly one; Err when USB can't be listed.
+pub fn warm_device() -> Result<Option<DevInfo>, device::UsbError> {
+    let warm: Vec<DevInfo> = device::list()?.into_iter().filter(|d| device::is_warm_id(d.vid, d.pid)).collect();
+    Ok(<[DevInfo; 1]>::try_from(warm).ok().map(|[d]| d))
 }
 
 impl Loads {
@@ -66,7 +63,7 @@ impl Loads {
     /// Some(true) when the one warm scanner was started by other software;
     /// None without exactly one warm scanner.
     pub fn foreign(&self) -> Option<bool> {
-        warm_device().map(|d| !self.ours(&d))
+        warm_device().ok().flatten().map(|d| !self.ours(&d))
     }
 }
 

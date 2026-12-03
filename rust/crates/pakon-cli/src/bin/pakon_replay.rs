@@ -173,8 +173,8 @@ fn out_fn() -> impl FnMut(&str) {
 }
 
 fn open_device() -> Result<Device, i32> {
-    Device::open().map_err(|e| {
-        eprintln!("open device failed: {e} (need operational 0F05:F135 on the host)");
+    Device::open_for_use().map_err(|m| {
+        eprintln!("{m}");
         1
     })
 }

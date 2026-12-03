@@ -90,17 +90,6 @@ pub fn np_sum(a: &[f32]) -> f32 {
     pairwise_sum(a)
 }
 
-/// numpy's f32 reduction over the last two axes of a strided block
-/// (`x.sum(axis=(2, 3))` on a tiled view): 0, plus the pairwise sum of each
-/// inner row in turn.
-pub fn block_sum<'a>(rows: impl Iterator<Item = &'a [f32]>) -> f32 {
-    let mut out = 0.0f32;
-    for r in rows {
-        out += pairwise_sum(r);
-    }
-    out
-}
-
 /// numpy's f64 pairwise sum (`pairwise_sum_DOUBLE`).
 pub fn pairwise_sum_f64(a: &[f64]) -> f64 {
     let n = a.len();

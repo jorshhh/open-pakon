@@ -1,8 +1,8 @@
 // The page around the spaces: which one is shown, the scanner's status,
 // messages, the order and the folder browser, and what the browser
 // remembers.
-import { reactive, watch } from 'vue';
-import { getJSON, postJSON, report, store } from '../api';
+import { reactive, ref, watch, type Ref } from 'vue';
+import { getJSON, post, report, store } from '../api';
 
 export type Space = 'home' | 'scan' | 'process' | 'frames' | 'adjust' | 'export' | 'settings';
 
@@ -67,9 +67,8 @@ export function startPolling() {
 }
 
 export async function useWorkDir(path: string): Promise<string | null> {
-  const resp = await postJSON('/api/workdir', { path });
-  const d = await resp.json();
-  if (!resp.ok) return d.error || 'could not set the work folder';
+  const { data: d, error } = await post('/api/workdir', { path }, 'could not set the work folder');
+  if (error) return error;
   if (app.status) Object.assign(app.status, { work_dir: d.work_dir, next_order: d.next_order });
   return null;
 }
@@ -78,4 +77,11 @@ export async function useWorkDir(path: string): Promise<string | null> {
 export function remembered<T extends string>(key: string, fallback: T, ok: readonly T[]): T {
   const v = store.get(key) as T | null;
   return v && ok.includes(v) ? v : fallback;
+}
+
+// A ref that starts as [remembered] and is remembered again when it changes.
+export function rememberedRef<T extends string>(key: string, fallback: T, ok: readonly T[]): Ref<T> {
+  const r = ref(remembered(key, fallback, ok)) as Ref<T>;
+  watch(r, v => store.set(key, v));
+  return r;
 }

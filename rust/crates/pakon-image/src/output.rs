@@ -20,6 +20,50 @@ pub enum Picture16<'a> {
     Grey(ArrayView2<'a, u16>),
 }
 
+/// One TIFF tag: (tag, type, count, value bytes); types 1 BYTE, 2 ASCII,
+/// 3 SHORT, 4 LONG, 7 UNDEFINED.
+pub(crate) type Tag = (u16, u16, u32, Vec<u8>);
+
+/// Bytes an IFD of `n` entries takes: the count, the entries and the
+/// next-IFD offset.
+pub(crate) fn ifd_len(n: usize) -> usize {
+    2 + 12 * n + 4
+}
+
+/// `tags` as IFD entries, and the data area holding the values longer than
+/// 4 bytes (each started on a word boundary), which goes at file offset
+/// `data_at`.
+pub(crate) fn ifd_entries(tags: &[Tag], data_at: usize) -> (Vec<[u8; 12]>, Vec<u8>) {
+    let mut data = Vec::new();
+    let entries = tags
+        .iter()
+        .map(|(tag, ty, count, v)| {
+            let mut e = [0u8; 12];
+            e[0..2].copy_from_slice(&tag.to_le_bytes());
+            e[2..4].copy_from_slice(&ty.to_le_bytes());
+            e[4..8].copy_from_slice(&count.to_le_bytes());
+            if v.len() > 4 {
+                e[8..12].copy_from_slice(&((data_at + data.len()) as u32).to_le_bytes());
+                data.extend_from_slice(v);
+                if data.len() % 2 == 1 {
+                    data.push(0);
+                }
+            } else {
+                e[8..8 + v.len()].copy_from_slice(v);
+            }
+            e
+        })
+        .collect();
+    (entries, data)
+}
+
+/// `entries` as an IFD with no next IFD, onto `out`.
+pub(crate) fn push_ifd(out: &mut Vec<u8>, entries: &[[u8; 12]]) {
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    entries.iter().for_each(|e| out.extend_from_slice(e));
+    out.extend_from_slice(&0u32.to_le_bytes());
+}
+
 /// An uncompressed baseline TIFF, 16 bits per sample, one strip, little
 /// endian; with a film, its name as ImageDescription and the XMP packet
 /// (tag 700), as `dx.tiff_kwargs` gives tifffile.
@@ -35,8 +79,7 @@ pub fn tiff16_bytes(pic: &Picture16, film: Option<&Film>) -> Vec<u8> {
     }
     // ndarray iterates in logical (row-major) order whatever the layout
 
-    // (tag, type, count, value bytes); types 2 ASCII, 3 SHORT, 4 LONG, 7 UNDEFINED / 1 BYTE
-    let mut tags: Vec<(u16, u16, u32, Vec<u8>)> = Vec::new();
+    let mut tags: Vec<Tag> = Vec::new();
     let short = |v: u16| v.to_le_bytes().to_vec();
     let long = |v: u32| v.to_le_bytes().to_vec();
     tags.push((256, 4, 1, long(w as u32)));
@@ -60,42 +103,15 @@ pub fn tiff16_bytes(pic: &Picture16, film: Option<&Film>) -> Vec<u8> {
     }
 
     let ifd_at = 8usize;
-    let ifd_len = 2 + 12 * tags.len() + 4;
-    let mut extra = Vec::new(); // values longer than 4 bytes
-    let extra_at = ifd_at + ifd_len;
-    let mut entries = Vec::new();
-    for (tag, ty, count, v) in &tags {
-        let mut e = Vec::with_capacity(12);
-        e.extend_from_slice(&tag.to_le_bytes());
-        e.extend_from_slice(&ty.to_le_bytes());
-        e.extend_from_slice(&count.to_le_bytes());
-        if v.len() > 4 {
-            e.extend_from_slice(&((extra_at + extra.len()) as u32).to_le_bytes());
-            extra.extend_from_slice(v);
-            if extra.len() % 2 == 1 {
-                extra.push(0);
-            }
-        } else {
-            let mut v = v.clone();
-            v.resize(4, 0);
-            e.extend_from_slice(&v);
-        }
-        entries.push((*tag, e));
-    }
-    let strip_at = (extra_at + extra.len()) as u32;
-    for (tag, e) in entries.iter_mut() {
-        if *tag == 273 {
-            e[8..12].copy_from_slice(&strip_at.to_le_bytes());
-        }
+    let (mut entries, extra) = ifd_entries(&tags, ifd_at + ifd_len(tags.len()));
+    let strip_at = (ifd_at + ifd_len(tags.len()) + extra.len()) as u32;
+    if let Some(k) = tags.iter().position(|t| t.0 == 273) {
+        entries[k][8..12].copy_from_slice(&strip_at.to_le_bytes());
     }
     let mut out = Vec::with_capacity(strip_at as usize + pixels.len());
     out.extend_from_slice(b"II*\0");
     out.extend_from_slice(&(ifd_at as u32).to_le_bytes());
-    out.extend_from_slice(&(tags.len() as u16).to_le_bytes());
-    for (_, e) in entries {
-        out.extend_from_slice(&e);
-    }
-    out.extend_from_slice(&0u32.to_le_bytes());
+    push_ifd(&mut out, &entries);
     out.extend_from_slice(&extra);
     out.extend_from_slice(&pixels);
     out

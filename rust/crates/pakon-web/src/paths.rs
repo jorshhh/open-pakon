@@ -132,3 +132,45 @@ mod tests {
         assert_eq!(beside(Path::new("/a/scan.raw"), ".film"), PathBuf::from("/a/scan.raw.film"));
     }
 }
+
+/// A file's size in bytes, 0 when it can't be read.
+pub fn file_size(p: &Path) -> u64 {
+    p.metadata().map(|m| m.len()).unwrap_or(0)
+}
+
+/// The system's opener: `open` (macOS), `explorer` (Windows), `xdg-open`.
+fn opener() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    }
+}
+
+fn spawn(cmd: &str, args: &[&std::ffi::OsStr]) {
+    let _ = std::process::Command::new(cmd).args(args).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+}
+
+/// Open a link, file or folder with the system's opener, without waiting.
+pub fn open(target: &std::ffi::OsStr) {
+    spawn(opener(), &[target]);
+}
+
+/// Show `path` in the file manager: a file selected in its folder (macOS,
+/// Windows; `xdg-open` can't select, so elsewhere its folder opens), a
+/// folder opened.
+pub fn reveal(path: &Path) {
+    if !path.is_file() {
+        return open(path.as_os_str());
+    }
+    if cfg!(target_os = "macos") {
+        spawn("open", &["-R".as_ref(), path.as_os_str()]);
+    } else if cfg!(windows) {
+        let select = format!("/select,{}", path.display());
+        spawn("explorer", &[select.as_ref()]);
+    } else {
+        open(path.parent().unwrap_or(path).as_os_str());
+    }
+}

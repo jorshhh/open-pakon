@@ -2,6 +2,7 @@
 // A newer release is out (pakon-web update.rs). Shown until Later; it
 // comes back at the next launch.
 import { computed, ref, watch } from 'vue';
+import { postJSON } from '../api';
 import { app } from '../state/app';
 import Btn from '../ui/Btn.vue';
 
@@ -24,7 +25,7 @@ const text = computed(() => {
 });
 
 async function get() {
-  const d = await fetch('/api/update/open', { method: 'POST' }).then(r => r.json());
+  const d = await postJSON('/api/update/open').then(r => r.json());
   if (d.busy) { busyMsg.value = 'Finish the scan first.'; return; }
   if (d.installing) return;
   if (!d.opened) window.open(d.url, '_blank', 'noopener');

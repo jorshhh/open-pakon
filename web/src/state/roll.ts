@@ -1,7 +1,7 @@
 // The roll: its raw, processing it (which opens Frames), the boxes on it,
 // and the ways in (a scan, a raw opened, the work folder).
 import { reactive } from 'vue';
-import { postJSON, postSSE } from '../api';
+import { post, postJSON, postSSE } from '../api';
 import { app, browse, msg, remembered, setBusy, showSpace, splitPath, useWorkDir } from './app';
 import { editFrom, type Edit } from './edits';
 import { resetExport } from './exported';
@@ -130,9 +130,8 @@ function openRoll(m: RollMeta) {
 
 // Open a raw where it is on the host and process it in place.
 export async function openRaw(path: string): Promise<string | null> {
-  const resp = await postJSON('/api/open', { path });
-  const d = await resp.json();
-  if (!resp.ok) return d.error || 'could not open';
+  const { data: d, error } = await post('/api/open', { path }, 'could not open');
+  if (error) return error;
   showRaw(d.path, d.dx, d.film);
   browse.open = false;
   showSpace('process');      // the progress is there; Frames opens when done

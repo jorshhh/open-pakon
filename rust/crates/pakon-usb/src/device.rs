@@ -267,6 +267,21 @@ pub fn load_firmware_script(text: &str) -> Result<(), UsbError> {
     wait_for_warm(Duration::from_secs(5))
 }
 
+/// A firmware file's text.
+fn read_firmware(path: &std::path::Path) -> Result<String, UsbError> {
+    std::fs::read_to_string(path).map_err(|e| UsbError::Firmware(format!("cannot read '{}': {e}", path.display())))
+}
+
+/// [`load_firmware_hex`] from the two HEX files.
+pub fn load_firmware_hex_files(stage1: &std::path::Path, main_image: &std::path::Path) -> Result<(), UsbError> {
+    load_firmware_hex(&read_firmware(stage1)?, &read_firmware(main_image)?)
+}
+
+/// [`load_firmware_script`] from a `.pakfw` file.
+pub fn load_firmware_script_file(path: &std::path::Path) -> Result<(), UsbError> {
+    load_firmware_script(&read_firmware(path)?)
+}
+
 /// One endpoint's description.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EndpointInfo {
@@ -289,6 +304,12 @@ pub struct Device {
 }
 
 impl Device {
+    /// [`Device::open`] for a command that needs the scanner: the error as the
+    /// line to show, with what is needed.
+    pub fn open_for_use() -> Result<Device, String> {
+        Device::open().map_err(|e| format!("open device failed: {e} (need operational {VID:04X}:{WARM_PID:04X} on the host)"))
+    }
+
     /// Open the warm scanner and claim interface 0, alt setting 0.
     pub fn open() -> Result<Device, UsbError> {
         let info = nusb::list_devices().wait().map_err(usb)?.find(|d| is_warm_id(d.vendor_id(), d.product_id())).ok_or(UsbError::NoDevice)?;

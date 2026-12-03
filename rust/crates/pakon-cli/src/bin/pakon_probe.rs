@@ -48,8 +48,7 @@ fn run() -> i32 {
         };
     }
     if let Some((s1, main)) = hex {
-        let read = |p: &str| std::fs::read_to_string(p).map_err(|e| UsbError::Firmware(format!("cannot read '{p}': {e}")));
-        let r = read(&s1).and_then(|a| read(&main).map(|b| (a, b))).and_then(|(a, b)| device::load_firmware_hex(&a, &b));
+        let r = device::load_firmware_hex_files(s1.as_ref(), main.as_ref());
         return match r {
             Ok(()) => {
                 say("load-firmware-hex: firmware loaded from HEX, device is warm");
@@ -62,7 +61,7 @@ fn run() -> i32 {
         };
     }
     if let Some(p) = pakfw {
-        let r = std::fs::read_to_string(&p).map_err(|e| UsbError::Firmware(format!("cannot read '{p}': {e}"))).and_then(|t| device::load_firmware_script(&t));
+        let r = device::load_firmware_script_file(p.as_ref());
         return match r {
             Ok(()) => {
                 say("load-firmware: firmware sent");

@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use pakon_proto::eeprom::crc32;
 use pakon_scan::eeprom_read::{filename, read_sections, Sections, SECTIONS};
-use pakon_usb::device::{self, Device};
+use pakon_usb::device::Device;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
@@ -255,14 +255,14 @@ impl Eeprom {
             return self.status();
         }
         let _reading = self.reading.lock().unwrap_or_else(|e| e.into_inner());
-        let warm: Vec<device::DevInfo> = match device::list() {
-            Ok(all) => all.into_iter().filter(|d| device::is_warm_id(d.vid, d.pid)).collect(),
+        let dev = match crate::loads::warm_device() {
+            Ok(Some(d)) => d,
+            Ok(None) => return self.status(),
             Err(e) => {
                 self.session().error = Some(format!("USB detection failed: {e}"));
                 return self.status();
             }
         };
-        let [dev] = warm.as_slice() else { return self.status() };
         let key = (dev.bus.clone(), dev.address);
         if self.session().key.as_ref() == Some(&key) {
             return self.status();

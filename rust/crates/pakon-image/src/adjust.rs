@@ -12,8 +12,8 @@ use std::path::Path;
 use ndarray::{Array3, Axis};
 use rayon::prelude::*;
 
-use crate::colour::{Adjust, Table, Tone, CONTRAST_PIVOT};
-use crate::slide::Link;
+use crate::colour::{self, Adjust, Table, Tone, CONTRAST_PIVOT};
+use crate::slide::{icc_tag, Link};
 
 /// mft2-encoded Lab (ICC v2 lut16, [0, 1]) -> sRGB [0, 1] (D50, Bradford),
 /// in numpy's float32 steps.
@@ -55,12 +55,7 @@ impl Input {
             return Ok(Input::Link(l));
         }
         let be32 = |p: usize| d.get(p..p + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()));
-        let tag = |sig: &[u8]| -> Option<usize> {
-            (0..be32(128)? as usize).find_map(|k| {
-                let t = 132 + 12 * k;
-                (d.get(t..t + 4)? == sig).then(|| be32(t + 4)).flatten().map(|o| o as usize)
-            })
-        };
+        let tag = |sig: &[u8; 4]| icc_tag(&d, sig);
         let err = || format!("{}: neither a lut16 nor a matrix/TRC profile", path.display());
         let mut gamma = [0.0; 3];
         let mut m = [[0.0; 3]; 3];
@@ -84,11 +79,7 @@ impl Input {
             Input::Link(l) => l.apply(x),
             Input::MatrixTrc { gamma, m } => {
                 let lin: [f64; 3] = std::array::from_fn(|c| (x[c].clamp(0.0, 1.0) as f64).powf(gamma[c]));
-                let xyz: [f64; 3] = std::array::from_fn(|r| m[r][0] * lin[0] + m[r][1] * lin[1] + m[r][2] * lin[2]);
-                let f = |t: f64| if t > (6.0f64 / 29.0).powi(3) { t.cbrt() } else { t / (3.0 * (6.0f64 / 29.0).powi(2)) + 4.0 / 29.0 };
-                let (fx, fy, fz) = (f(xyz[0] / 0.9642), f(xyz[1]), f(xyz[2] / 0.8249));
-                let (l, a, b) = (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz));
-                [(l / 100.0 * 65280.0 / 65535.0) as f32, ((a + 128.0) * 256.0 / 65535.0) as f32, ((b + 128.0) * 256.0 / 65535.0) as f32]
+                xyz_to_mft2_lab(std::array::from_fn(|r| m[r][0] * lin[0] + m[r][1] * lin[1] + m[r][2] * lin[2]))
             }
         }
     }
@@ -115,7 +106,12 @@ pub fn srgb_to_lab(x: [f32; 3]) -> [f32; 3] {
         let v = x[c].clamp(0.0, 1.0) as f64;
         if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
     });
-    let xyz: [f64; 3] = std::array::from_fn(|r| inv(r, 0) * lin[0] + inv(r, 1) * lin[1] + inv(r, 2) * lin[2]);
+    xyz_to_mft2_lab(std::array::from_fn(|r| inv(r, 0) * lin[0] + inv(r, 1) * lin[1] + inv(r, 2) * lin[2]))
+}
+
+/// XYZ (D50, in units of the white) -> Lab, encoded as an ICC lut16 (mft2) input: L 0..100 on 0..65280/65535,
+/// a and b +128 on 0..256 * 256/65535.
+fn xyz_to_mft2_lab(xyz: [f64; 3]) -> [f32; 3] {
     let f = |t: f64| if t > (6.0f64 / 29.0).powi(3) { t.cbrt() } else { t / (3.0 * (6.0f64 / 29.0).powi(2)) + 4.0 / 29.0 };
     let (fx, fy, fz) = (f(xyz[0] / 0.9642), f(xyz[1]), f(xyz[2] / 0.8249));
     let (l, a, b) = (116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz));
@@ -150,7 +146,7 @@ pub fn apply_srgb_table(img: &mut Array3<u16>, t: &Table) {
         for p in row.chunks_exact_mut(3) {
             let o = t.lookup_tetra([p[0] as f32 / 65535.0, p[1] as f32 / 65535.0, p[2] as f32 / 65535.0]);
             for c in 0..3 {
-                p[c] = (o[c] * 65535.0 + 0.5).clamp(0.0, 65535.0) as u16;
+                p[c] = colour::to_u16(o[c]);
             }
         }
     });

@@ -1,13 +1,26 @@
 // Talking to the local service (rust/crates/pakon-web): JSON posts and the
 // event streams long jobs report on.
 
-// POST `body` as JSON; resolves to the Response.
-export function postJSON(url: string, body: unknown): Promise<Response> {
+// POST `body` as JSON (none: an empty object); resolves to the Response.
+export function postJSON(url: string, body: unknown = {}, init: RequestInit = {}): Promise<Response> {
   return fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    ...init,
   });
+}
+
+// The message a refused request's answer `d` carries (`error`, or `detail` for a
+// missing field), else `fallback`.
+export const errorOf = (d: any, fallback: string): string => d?.error || d?.detail || fallback;
+
+// POST `body` and read the JSON answer: `data` when the request worked, else the
+// `error` to show (`fallback` when the answer has none).
+export async function post(url: string, body: unknown, fallback: string): Promise<{ data: any; error: string | null }> {
+  const resp = await postJSON(url, body);
+  const d = await resp.json().catch(() => ({}));
+  return resp.ok ? { data: d, error: null } : { data: null, error: errorOf(d, fallback) };
 }
 
 // One event of a job's stream: `type` is log, progress, done, error, or a
@@ -24,7 +37,7 @@ export async function postSSE(url: string, body: unknown, onEvent: (ev: StreamEv
   const resp = await postJSON(url, body);
   if (!resp.ok || !resp.body) {
     const d = await resp.json().catch(() => ({}));
-    onEvent({ type: 'error', message: d.error || d.detail || `${resp.status} ${resp.statusText}` });
+    onEvent({ type: 'error', message: errorOf(d, `${resp.status} ${resp.statusText}`) });
     return;
   }
   const reader = resp.body.getReader();
@@ -57,8 +70,5 @@ export const store = {
 // Page switches and page errors go to the local service, which sends them
 // only when the user agreed (and never from a checkout).
 export function report(kind: 'page' | 'error', body: unknown) {
-  fetch('/api/telemetry/' + kind, {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body), keepalive: true,
-  }).catch(() => {});
+  postJSON('/api/telemetry/' + kind, body, { keepalive: true }).catch(() => {});
 }
