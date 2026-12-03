@@ -105,7 +105,9 @@ It's an independent project, not made or supported by Kodak.
 6. **Adjust.** Press **Adjust** to see every frame. Click one (Shift-click
    a run, **Select all** for the roll) and use the controls on the right for
    colour, density, contrast and saturation, or turn and flip it. The
-   previews change as you click. Above the frames, **Sharpen** (Low,
+   previews change as you click. **Colour** picks the look: PSI 3 (the
+   default) or PSI 2.4, the older Pakon software's, with deeper blacks and
+   stronger correction of under-exposed or tinted frames. Above the frames, **Sharpen** (Low,
    Medium, High; the stronger settings also sharpen the film grain) and
    **Remove dust** apply to the whole roll.
 7. **Save.** Press **Export**, then choose what to save: JPEGs, TIFFs, raw
@@ -196,7 +198,11 @@ pakon stands on other people's work:
   were measured with this project.
 - **Mats Fagerberg** ([thetalkingdrum](https://github.com/thetalkingdrum)):
   the base F-135 EEPROM dump (serial 2233) used as a test fixture, via
-  pakon-reference, and pointing us to nkscan for Digital ICE.
+  pakon-reference, pointing us to nkscan for Digital ICE, the contrast fix
+  ([#118](https://github.com/jorshhh/open-pakon/pull/118)) and the PSI 2.4
+  colour engine: its KCDFS balance under emulation and the EBP port
+  ([#119](https://github.com/jorshhh/open-pakon/pull/119),
+  [#122](https://github.com/jorshhh/open-pakon/pull/122)).
 - **Digital ICE** ([#37](https://github.com/jorshhh/open-pakon/pull/37)): a
   port of the dust removal in
   [nkscan](https://github.com/activexray/nkscan) (`src/dust.rs`, MIT OR
@@ -211,7 +217,8 @@ pakon stands on other people's work:
 - **Kodak / Pakon**: the original F-X35 software. Its F-135 engine `TLB.dll`
   was reverse-engineered for interoperability (`docs/PROTOCOL.md`,
   `docs/IMAGING.md`); the
-  colour engine `PakonIMAu.dll`, its scene-balance data, the DX
+  colour engine `PakonIMAu.dll` (PSI 3.x, and PSI 2.4's build for the
+  PSI 2.4 engine), its scene-balance and KCDFS data, the DX
   product-code table and the Digital ICE library `DMLDICELib.dll` (Applied
   Science Fiction) are used as-is (`oem/`), as are the colour profiles in
   `profiles/` (© Eastman Kodak Company).

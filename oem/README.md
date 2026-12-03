@@ -15,5 +15,9 @@ read as-is; nothing here is modified.
 | `ansel/sba/Sfs/sfsTable35` | Subject-failure-suppression hue table (35 mm) | Built by the DLL's `Makesfs` |
 | `ansel/common/common-ProdCodeTable.dpi` | DX product/generation code → ISO, with a product-line label per product (revised to 2006) | Film name and ISO in the exports' metadata (`rust/crates/pakon-image/src/film.rs`) |
 
+| `psi24/PakonIMAu.dll` | PSI 2.4's build of the colour engine (KCDFS), 32-bit x86 | Its plain-C KCDFS scene balance and SCP LUTs, run under emulation (`rust/crates/pakon-oem/src/kcdfs.rs`) |
+| `psi24/KCDFS/*` | KCDFS setup (`kcdfs.su`), LUTs, matrices, saturation and resolution data | Read by the KCDFS core through its `fopen` stub; its parameter tables are `ansel/sba/Pcode/pcode-dls_1.7` (same bytes) |
+
+The PSI 2.4 files come from the PSI F-X35 2.4 install (`fx35install`, `F-X35 COM SERVER`).
 Paths under `ansel/` mirror `anselinstalldir/dataPathItems/` in the OEM install.
 The Kodak ICC profiles (`rpd.pf` and others) live in `profiles/`.

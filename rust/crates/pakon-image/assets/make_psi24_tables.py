@@ -2,8 +2,8 @@
 """Provenance for the two Kodak-CMM tables the PSI 2.4 render uses (cmm65.u16, cmm65_u8.u8).
 
 Both are the real Kodak CMM (`SpCombineXforms(rpd.pf, srgb.pf)` + `SpEvaluate`) sampled on a 65^3
-grid with input levels round(i*4095/64), run by the Windows harness in
-~/pakon-re/windows_test/psi24-cmm (README there).  The harness writes planar output
+grid with input levels round(i*4095/64), run by the Windows harness psi24-cmm (not in this repo; see
+docs/IMAGING.md, "Capture harnesses").  The harness writes planar output
 (channel, b, g, r; R varies fastest); this script transposes it to R-major (r, g, b, channel):
 
   out/C65_u16_type5_16bit.bin  (SpEvaluate output type 5, u16 LE, 0..65535)  -> cmm65.u16
