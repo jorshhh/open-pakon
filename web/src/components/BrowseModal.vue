@@ -2,7 +2,7 @@
 // The page's folder browser (/api/browse), for a plain browser: picks the
 // work folder, or a .raw to open. The app window uses the system's dialog.
 import { ref, watch } from 'vue';
-import { getJSON, postJSON } from '../api';
+import { getJSON, post } from '../api';
 import { ask } from '../ask';
 import { app, browse, useWorkDir } from '../state/app';
 import { openRaw } from '../state/roll';
@@ -44,9 +44,8 @@ async function newFolder() {
   if (!list.value) return;
   const name = await ask({ label: 'New folder name', ok: 'Create' });
   if (!name) return;
-  const resp = await postJSON('/api/mkdir', { path: list.value.path, name });
-  const d = await resp.json();
-  if (!resp.ok) { error.value = d.error || 'mkdir failed'; return; }
+  const { data: d, error: e } = await post('/api/mkdir', { path: list.value.path, name }, 'mkdir failed');
+  if (e) { error.value = e; return; }
   go(d.path);   // into the new folder
 }
 

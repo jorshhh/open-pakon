@@ -1,6 +1,7 @@
 <script setup lang="ts">
 // Settings: the reports, troubleshooting, about.
 import { computed, ref } from 'vue';
+import { postJSON } from '../api';
 import { app, msg } from '../state/app';
 import { saveConsent } from '../telemetry';
 import Btn from '../ui/Btn.vue';
@@ -26,7 +27,7 @@ const reportMsg = ref(msg());
 async function reportProblem() {
   reportMsg.value = msg();
   try {
-    const d = await fetch('/api/report', { method: 'POST' }).then(r => r.json());
+    const d = await postJSON('/api/report').then(r => r.json());
     if (!d.opened) window.location.href = d.url;
     reportMsg.value = msg('Opening your mail app… attach pakon.log from Show log.', 'ok');
   } catch {
@@ -34,7 +35,7 @@ async function reportProblem() {
   }
 }
 
-const openLogs = () => fetch('/api/logs/open', { method: 'POST' });
+const openLogs = () => postJSON('/api/logs/open');
 
 const reports = [
   { key: 'crashes' as const, name: 'Crash reports', tip: 'When something fails: the error, and for a failed scan the scanner\'s last log lines.' },

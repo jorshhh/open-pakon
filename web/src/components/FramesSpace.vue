@@ -2,7 +2,7 @@
 // Frames: place the crop boxes on the film strip (minilab style); Adjust
 // takes them from there.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { postJSON } from '../api';
+import { post } from '../api';
 import { app, showSpace } from '../state/app';
 import { roll } from '../state/roll';
 import Btn from '../ui/Btn.vue';
@@ -138,9 +138,8 @@ async function autoFrame() {
   autoBusy.value = true;
   roll.framesError = '';
   try {
-    const resp = await postJSON('/api/autoframe', { format: format.value });
-    const d = await resp.json();
-    if (!resp.ok) throw new Error(d.error || 'auto-frame failed');
+    const { data: d, error } = await post('/api/autoframe', { format: format.value }, 'auto-frame failed');
+    if (error) throw new Error(error);
     m.format = d.format;
     m.pitch = d.pitch;
     roll.crops = d.centres.map((c: number) => ({ c, w: d.frame_w }));

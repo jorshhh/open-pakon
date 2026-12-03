@@ -6,7 +6,7 @@
 // fits the window: the frames shrink to fit, it never scrolls.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { postSSE, store } from '../api';
-import { app, remembered, setBusy, showSpace } from '../state/app';
+import { app, rememberedRef, setBusy, showSpace } from '../state/app';
 import { edited, editJSON, noEdit, type Edit, type Slider } from '../state/edits';
 import { loadFrames, resetExport } from '../state/exported';
 import { roll, type ColorEngine } from '../state/roll';
@@ -42,8 +42,7 @@ const shown = computed(() => app.space === 'adjust' && !!meta.value && n.value >
 // ── View: the whole roll, 4 or 2 at a time, or one ──────────────────────
 const VIEWS = ['roll', '4', '2', '1'] as const;
 type View = (typeof VIEWS)[number];
-const view = ref<View>(remembered('pakon-adjust-view', 'roll', VIEWS));
-watch(view, v => store.set('pakon-adjust-view', v));
+const view = rememberedRef<View>('pakon-adjust-view', 'roll', VIEWS);
 
 // ── Fit to the window ────────────────────────────────────────────────────
 // The frames' box runs from where it starts to the bottom bar; the frames
@@ -283,8 +282,7 @@ watch(ice, v => store.set('pakon-ice', v ? '1' : '0'));
 // Sharpening for the whole roll: the OEM's unsharp mask at 1 / 2 / 3 TLX
 // clicks; shown on the previews too.
 const SHARPEN = ['off', 'low', 'medium', 'high'] as const;
-const sharpen = ref(remembered('pakon-sharpen', 'off', SHARPEN));
-watch(sharpen, v => store.set('pakon-sharpen', v));
+const sharpen = rememberedRef('pakon-sharpen', 'off', SHARPEN);
 
 function engineChanged() { store.set('pakon-color-engine', roll.colorEngine); }
 

@@ -2,10 +2,10 @@
 // A warm scanner: the order and where it is saved, then the settings
 // (film, resolution, feed); scan, stop, advance film. In strip mode the
 // scan keeps running between cut strips until Finish roll.
-import { computed, ref, watch } from 'vue';
-import { postSSE, store } from '../api';
+import { computed, ref } from 'vue';
+import { errorOf, postJSON, postSSE } from '../api';
 import { ask } from '../ask';
-import { app, msg, order, remembered, setBusy, showSpace } from '../state/app';
+import { app, msg, order, rememberedRef, setBusy, showSpace } from '../state/app';
 import { FILMS, pick, processRaw, showRaw, type Film } from '../state/roll';
 import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
@@ -19,12 +19,9 @@ const BASES = ['16', '8', '4'] as const;
 const FEEDS = ['roll', 'strips'] as const;
 
 // The film type and resolution are remembered in this browser.
-const film = ref<Film>(remembered('pakon-scan-film', 'c41', FILMS.map(f => f.id)));
-const base = ref(remembered('pakon-scan-base', '16', BASES));
-watch(film, v => store.set('pakon-scan-film', v));
-watch(base, v => store.set('pakon-scan-base', v));
-const feedSel = ref(remembered('pakon-scan-feed', 'roll', FEEDS));
-watch(feedSel, v => store.set('pakon-scan-feed', v));
+const film = rememberedRef<Film>('pakon-scan-film', 'c41', FILMS.map(f => f.id));
+const base = rememberedRef('pakon-scan-base', '16', BASES);
+const feedSel = rememberedRef('pakon-scan-feed', 'roll', FEEDS);
 const stripMode = computed(() => feedSel.value === 'strips');
 
 const st = computed(() => app.status);
@@ -146,10 +143,10 @@ async function stop() {
   stopping.value = true;
   log(runStrips.value ? 'Finish roll pressed' : 'Stop pressed: ending the roll');
   try {
-    const r = await fetch('/api/scan/stop', { method: 'POST' });
+    const r = await postJSON('/api/scan/stop');
     if (!r.ok) {
       const d = await r.json().catch(() => ({}));
-      log(`Stop: ${d.error || r.status}`);
+      log(`Stop: ${errorOf(d, String(r.status))}`);
     }
   } catch (e) {
     log(`Stop failed: ${e}`);
