@@ -40,8 +40,7 @@ pub fn pos_matrix_default() -> Matrix {
 
 /// PSI 2.4's generic 3x4 linear negative matrix (`_ClientColNegMat.txt`,
 /// scaled by 1/4 from 14-bit to 12-bit RPD density space, with the standard
-/// F-135 RPD baseline intercepts so `sba-CN-psi24.dpi` balances cleanly when
-/// no per-unit EEPROM archive is present).
+/// F-135 RPD baseline intercepts), used when no per-unit EEPROM archive is present.
 pub fn psi24_neg_matrix_default() -> Matrix {
     [
         [1.11882 / 4.0, -0.10130 / 4.0, -0.01161 / 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 164.0],

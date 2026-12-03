@@ -76,13 +76,6 @@ impl ColorEngine {
             ColorEngine::Psi24 => pakon_image::RPD24_TABLE_U8,
         }
     }
-
-    pub fn sba_dpi_override(self) -> Option<&'static str> {
-        match self {
-            ColorEngine::Psi3 => None,
-            ColorEngine::Psi24 => Some("sba-CN-psi24.dpi"),
-        }
-    }
 }
 
 /// Export sharpening for the whole roll: the OEM's unsharp mask at 1, 2 and
@@ -440,7 +433,7 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
 }
 
 /// PSI 2.4 KCDFS per-frame RPD shifts and roll SCP LUTs; None when `oem/psi24/`
-/// is absent or fails (caller falls back to Ansel `sba-CN-psi24.dpi`).
+/// is absent or fails (PSI 2.4 then has no scene balance: the OEM 2.4 software has no other).
 fn kcdfs_balance(
     env: &Env,
     crops: &[ArrayView3<u16>],
@@ -461,7 +454,7 @@ fn kcdfs_balance(
     match run() {
         Ok(res) => Some(res),
         Err(e) => {
-            eprintln!("OEM KCDFS failed, falling back to Ansel SBA: {e}");
+            eprintln!("OEM KCDFS failed: {e}");
             None
         }
     }
@@ -863,22 +856,22 @@ impl Renderer {
         let mut shifts = None;
         let mut scp_luts = None;
         if slide.is_none() {
-            if oem.is_some() && (env.sba_on() || (engine == ColorEngine::Psi24 && env.kcdfs_on())) {
+            let balance_on = if engine == ColorEngine::Psi24 { env.kcdfs_on() } else { env.sba_on() };
+            if oem.is_some() && balance_on {
                 emit(progress, "OEM scene balance", 0.0);
             }
             if engine == ColorEngine::Psi24 {
+                // PSI 2.4 balances through KCDFS only, as the OEM 2.4 software does: no Ansel SBA in its place.
                 if let Some(res) = kcdfs_balance(env, crops, oem.as_ref(), roll, req.scene_dmin) {
                     shifts = Some(res.shifts);
                     scp_luts = res.scp_luts;
-                } else if oem.is_some() && env.kcdfs_on() {
-                    // PSI 2.4 always balances through KCDFS; there is no other 2.4 balance to fall back to.
+                } else if oem.is_some() && !crops.is_empty() {
                     static WARN: std::sync::Once = std::sync::Once::new();
-                    WARN.call_once(|| eprintln!("WARNING: PSI 2.4 KCDFS gave no scene balance; frames are rendered without one"));
+                    let instead = if req.rpd_balance.is_some() { "the prescan roll balance only" } else { "no scene balance" };
+                    WARN.call_once(|| eprintln!("WARNING: PSI 2.4 KCDFS did not run (oem/psi24/ missing, OEM SBA off, or it failed); using {instead}"));
                 }
-            }
-            if shifts.is_none() {
-                let dpi = engine.sba_dpi_override().or(req.sba_dpi.as_deref());
-                shifts = sba_shifts(env, crops, oem.as_ref(), roll, dpi, req.scene_dmin);
+            } else {
+                shifts = sba_shifts(env, crops, oem.as_ref(), roll, req.sba_dpi.as_deref(), req.scene_dmin);
             }
         }
         let rpd_balance = req.rpd_balance;
