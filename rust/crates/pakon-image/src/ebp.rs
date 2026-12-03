@@ -32,9 +32,177 @@ impl Planes {
     }
 }
 
+/// Samples per piece when a per-sample loop is split across threads.
+const PAR_CHUNK: usize = 1 << 16;
+
+/// `0..n` in pieces of [`PAR_CHUNK`], each folded by `f` from `T::default()` on some thread, the pieces'
+/// results then combined by `add`. For integer counts and sums only, whose total does not depend on the
+/// order they are added in (a float sum would).
+fn par_pieces<T: Send + Default>(n: usize, f: impl Fn(std::ops::Range<usize>) -> T + Sync, add: impl Fn(T, T) -> T + Sync + Send) -> T {
+    (0..n.div_ceil(PAR_CHUNK)).into_par_iter().map(|k| f(k * PAR_CHUNK..((k + 1) * PAR_CHUNK).min(n))).reduce(T::default, add)
+}
+
+/// The 256-bin histogram of `bin(i)` over `0..n`, counted on all threads.
+fn par_hist256(n: usize, bin: impl Fn(usize) -> usize + Sync) -> [u64; 256] {
+    par_pieces(
+        n,
+        |r| {
+            let mut h = Hist256([0u64; 256]);
+            for i in r {
+                h.0[bin(i)] += 1;
+            }
+            h
+        },
+        |mut a, b| {
+            for k in 0..256 {
+                a.0[k] += b.0[k];
+            }
+            a
+        },
+    )
+    .0
+}
+
+/// `[u64; 256]` with a `Default` (all zero), for [`par_pieces`].
+struct Hist256([u64; 256]);
+impl Default for Hist256 {
+    fn default() -> Self {
+        Hist256([0; 256])
+    }
+}
+
+/// The 5-tap and 3-tap kernels of the 8-bit instance's blurs (weights summing to `1 << 4`, `1 << 2`).
+const K5: [i32; 5] = [1, 4, 6, 4, 1];
+const K3: [i32; 3] = [1, 2, 1];
+
+/// What a blur keeps between its passes and returns: a blur of values in `0..=MAX` whose weights sum to
+/// `1 << shift` stays in `0..=MAX`, so 8-bit levels fit a `u8` and Q7 luma (`<= 255 << 7`) a `u16`.
+trait Px: Copy + Default + Send + Sync {
+    fn get(self) -> i32;
+    fn put(v: i32) -> Self;
+}
+impl Px for u8 {
+    #[inline]
+    fn get(self) -> i32 {
+        self as i32
+    }
+    #[inline]
+    fn put(v: i32) -> Self {
+        debug_assert!((0..=255).contains(&v));
+        v as u8
+    }
+}
+impl Px for u16 {
+    #[inline]
+    fn get(self) -> i32 {
+        self as i32
+    }
+    #[inline]
+    fn put(v: i32) -> Self {
+        debug_assert!((0..=65535).contains(&v));
+        v as u16
+    }
+}
+
+/// One row of [`blur_floor`]'s horizontal pass: `acc[x] = (sum_i k[i] * line[clamp(x + i - r)]) >> shift`. The
+/// interior runs tap by tap over the whole row (no index clamping, so it vectorises); integer sums, so the
+/// order does not matter.
+#[inline]
+fn blur_line(line: &[i32], k: &[i32], shift: u32, acc: &mut [i32]) {
+    let (w, r) = (line.len(), k.len() / 2);
+    acc.fill(0);
+    if w > 2 * r {
+        for (i, &wt) in k.iter().enumerate() {
+            for (a, &v) in acc[r..w - r].iter_mut().zip(&line[i..i + w - 2 * r]) {
+                *a += wt * v;
+            }
+        }
+    }
+    for x in (0..w).filter(|&x| x < r || x + r >= w) {
+        acc[x] = k.iter().enumerate().map(|(i, &wt)| wt * line[(x + i).saturating_sub(r).min(w - 1)]).sum();
+    }
+    for a in acc.iter_mut() {
+        *a >>= shift;
+    }
+}
+
+/// [`blur_floor`]'s horizontal pass, row `y` of the input written into its `line` by `fill`.
+fn blur_h<D: Px>(w: usize, h: usize, k: &[i32], shift: u32, fill: impl Fn(usize, &mut [i32]) + Sync) -> Vec<D> {
+    let mut out = vec![D::default(); w * h];
+    out.par_chunks_mut(w).enumerate().for_each_init(
+        || (vec![0i32; w], vec![0i32; w]),
+        |(line, acc), (y, o)| {
+            fill(y, line);
+            blur_line(line, k, shift, acc);
+            for (o, &a) in o.iter_mut().zip(acc.iter()) {
+                *o = D::put(a);
+            }
+        },
+    );
+    out
+}
+
+/// Row `y` of [`blur_floor`]'s vertical pass over `tmp` (rows clamped at the edges), tap by tap.
+#[inline]
+fn blur_v_row<S: Px>(tmp: &[S], w: usize, h: usize, k: &[i32], shift: u32, y: usize, acc: &mut [i32]) {
+    let r = k.len() / 2;
+    acc.fill(0);
+    for (i, &wt) in k.iter().enumerate() {
+        let yy = (y + i).saturating_sub(r).min(h - 1);
+        for (a, &v) in acc.iter_mut().zip(&tmp[yy * w..(yy + 1) * w]) {
+            *a += wt * v.get();
+        }
+    }
+    for a in acc.iter_mut() {
+        *a >>= shift;
+    }
+}
+
+/// [`blur_floor`]'s vertical pass.
+fn blur_v<S: Px, D: Px>(tmp: &[S], w: usize, h: usize, k: &[i32], shift: u32) -> Vec<D> {
+    let mut out = vec![D::default(); w * h];
+    out.par_chunks_mut(w).enumerate().for_each_init(
+        || vec![0i32; w],
+        |acc, (y, o)| {
+            blur_v_row(tmp, w, h, k, shift, y, acc);
+            for (o, &a) in o.iter_mut().zip(acc.iter()) {
+                *o = D::put(a);
+            }
+        },
+    );
+    out
+}
+
+/// The 256-bin histogram of `bin(v)` over [`blur_floor`]'s vertical pass of `tmp`, binned as the rows are made
+/// (the blurred image is never stored). Integer counts, so the same on any number of threads.
+fn blur_v_hist<S: Px>(tmp: &[S], w: usize, h: usize, k: &[i32], shift: u32, bin: impl Fn(i32) -> usize + Sync) -> [u64; 256] {
+    (0..h)
+        .into_par_iter()
+        .fold(
+            || (Hist256::default(), vec![0i32; w]),
+            |(mut hist, mut acc), y| {
+                blur_v_row(tmp, w, h, k, shift, y, &mut acc);
+                for &a in &acc {
+                    hist.0[bin(a)] += 1;
+                }
+                (hist, acc)
+            },
+        )
+        .map(|(hist, _)| hist)
+        .reduce(Hist256::default, |mut a, b| {
+            for k in 0..256 {
+                a.0[k] += b.0[k];
+            }
+            a
+        })
+        .0
+}
+
 /// The 8-bit instance's blurs: horizontal pass then vertical pass, each divided
 /// by its weight sum with truncation (`>> 4` for [1 4 6 4 1], `>> 2` for
 /// [1 2 1]); reproduces the DLL's dumped histograms bit for bit. Returns 8-bit values.
+/// The reference for [`blur_h`] / [`blur_v`] / [`blur_v_hist`], which the stages use.
+#[cfg(test)]
 fn blur_floor(src: &[i32], w: usize, h: usize, k: &[i32], shift: u32) -> Vec<i32> {
     let r = k.len() / 2;
     let mut tmp = vec![0i32; w * h];
@@ -91,10 +259,13 @@ pub fn gain_and_offset(img: &mut Planes) -> GainInfo {
     let n = w * h;
     let mut hist = [[0u64; 256]; 3];
     for c in 0..3 {
-        let x8: Vec<i32> = img.p[c].iter().map(|&v| (v >> 4) as i32).collect();
-        for v in blur_floor(&x8, w, h, &[1, 4, 6, 4, 1], 4) {
-            hist[c][v.clamp(0, 255) as usize] += 1;
-        }
+        let p = &img.p[c];
+        let tmp: Vec<u8> = blur_h(w, h, &K5, 4, |y, line| {
+            for (l, &v) in line.iter_mut().zip(&p[y * w..(y + 1) * w]) {
+                *l = (v >> 4) as i32;
+            }
+        });
+        hist[c] = blur_v_hist(&tmp, w, h, &K5, 4, |v| v.clamp(0, 255) as usize);
     }
     let nb = (n as f64 * BLACK_PCT * 0.01 + 0.5) as u64;
     let nw = (n as f64 * WHITE_PCT * 0.01 + 0.5) as u64;
@@ -151,11 +322,10 @@ pub fn gain_and_offset(img: &mut Planes) -> GainInfo {
     let off: [i32; 3] = std::array::from_fn(|c| if r2[c] > 0 { lo[c] } else { 0 });
     let lut8: [Vec<i32>; 3] = std::array::from_fn(|c| (0..256).map(|v| ((((v - off[c]) as f64 * s[c]) + 0.5).floor() as i32).clamp(0, 255)).collect());
     // Luma histogram of the stage-1 image (unblurred).
-    let mut h2 = [0u64; 256];
-    for i in 0..n {
+    let h2 = par_hist256(n, |i| {
         let m: i32 = (0..3).map(|c| lut8[c][(img.p[c][i] >> 4) as usize]).sum();
-        h2[((3 + 2 * m) / 6) as usize] += 1;
-    }
+        ((3 + 2 * m) / 6) as usize
+    });
     let cnt2 = (n as f64 * SH_PCT * 0.03 + 0.5) as u64;
     let mut b = 3usize;
     let mut acc = h2[2] + h2[3] + h2[4];
@@ -211,12 +381,9 @@ pub fn gain_and_offset(img: &mut Planes) -> GainInfo {
         }
     }
     for c in 0..3 {
-        let l = &luts[c];
+        // the DLL stores a byte: keep no fractional bits of the 12-bit stage-1 LUT (folded into the LUT, one pass)
+        let l: Vec<u16> = luts[c].iter().map(|&v| (((v as u32 + 8) >> 4).min(255) << 4) as u16).collect();
         img.p[c].par_iter_mut().for_each(|v| *v = l[(*v as usize).min(MAXV)]);
-    }
-    // the DLL stores a byte: keep no fractional bits of the 12-bit stage-1 LUT
-    for c in 0..3 {
-        img.p[c].par_iter_mut().for_each(|v| *v = (((*v as u32 + 8) >> 4).min(255) << 4) as u16);
     }
     GainInfo { lo, hi, lo2, hi2, k1, p: k1 * gain_avg, off, s, knee }
 }
@@ -254,17 +421,17 @@ pub fn estimate_gamma(img: &Planes) -> GammaEstimate {
     let n = w * h;
     let t_lo = (MEAN_LO_PCT * 2.56).ceil();
     let t_hi = (MEAN_HI_PCT * 2.56).ceil();
-    let l8: Vec<i32> = (0..n).map(|i| ((img.p[0][i] >> 4) as i32 + (img.p[1][i] >> 4) as i32 + (img.p[2][i] >> 4) as i32 + 1) / 3).collect();
+    let l8 = |i: usize| ((img.p[0][i] >> 4) as i32 + (img.p[1][i] >> 4) as i32 + (img.p[2][i] >> 4) as i32 + 1) / 3;
     // The DLL runs the luma through 5-tap blurs in Q7 (l8 << 7, `>> 4` per pass) = b5 and rounds once when
     // binning: (b5 + 64) >> 7 (reproduces the DLL's gamma, struct +0x58, on all frames).
-    let q7: Vec<i32> = l8.iter().map(|v| v << 7).collect();
-    drop(l8);
-    let b5 = blur_floor(&q7, w, h, &[1, 4, 6, 4, 1], 4);
-    drop(q7);
-    let mut hist = [0i64; 256];
-    for &s in &b5 {
-        hist[((s + 64) >> 7).clamp(0, 255) as usize] += 1;
-    }
+    let tmp: Vec<u16> = blur_h(w, h, &K5, 4, |y, line| {
+        for (x, l) in line.iter_mut().enumerate() {
+            *l = l8(y * w + x) << 7;
+        }
+    });
+    let b5: Vec<u16> = blur_v(&tmp, w, h, &K5, 4);
+    drop(tmp);
+    let hist: [i64; 256] = par_hist256(n, |i| ((b5[i] as i32 + 64) >> 7).clamp(0, 255) as usize).map(|c| c as i64);
     let (mut i, mut seen, mut cnt_lo, mut sum_lo) = (0usize, 0, 0i64, 0i64);
     while i < 255 && seen < 2 {
         if hist[i] > 0 {
@@ -300,17 +467,30 @@ pub fn estimate_gamma(img: &Planes) -> GammaEstimate {
         if mean >= t_lo {
             // DLL (0x10181245..0x10181405): b35 = [1 2 1] blur of b5 (`>> 2` per pass); diff = b35 - b5;
             // threshold round(0.75 * sigma) in Q7, two-sided; the edge mean averages round(b5 / 128).
-            let b35 = blur_floor(&b5, w, h, &[1, 2, 1], 2);
-            let ss: u64 = (0..n).into_par_iter().map(|i| { let d = (b35[i] - b5[i]) as i64; (d * d) as u64 }).sum();
+            let tmp: Vec<u16> = blur_h(w, h, &K3, 2, |y, line| {
+                for (l, &v) in line.iter_mut().zip(&b5[y * w..(y + 1) * w]) {
+                    *l = v as i32;
+                }
+            });
+            let b35: Vec<u16> = blur_v(&tmp, w, h, &K3, 2);
+            drop(tmp);
+            let ss: u64 = (0..n).into_par_iter().map(|i| { let d = b35[i] as i64 - b5[i] as i64; (d * d) as u64 }).sum();
             let sig = (ss as f64 / (n.max(2) - 1) as f64).sqrt();
             let thr = (sig * EDGE_THR + 0.5) as i32;
-            let (mut sum, mut cnt) = (0u64, 0u64);
-            for i in 0..n {
-                if (b35[i] - b5[i]).abs() > thr {
-                    sum += ((b5[i] + 64) >> 7) as u64;
-                    cnt += 1;
-                }
-            }
+            let (sum, cnt) = par_pieces(
+                n,
+                |r| {
+                    let (mut sum, mut cnt) = (0u64, 0u64);
+                    for i in r {
+                        if (b35[i] as i32 - b5[i] as i32).abs() > thr {
+                            sum += ((b5[i] as i32 + 64) >> 7) as u64;
+                            cnt += 1;
+                        }
+                    }
+                    (sum, cnt)
+                },
+                |a, b| (a.0 + b.0, a.1 + b.1),
+            );
             if cnt > 0 {
                 let e = sum as f64 / cnt as f64 / 255.0;
                 if e.ln() != 0.0 {
@@ -898,6 +1078,37 @@ mod tests {
             }
         }
         p
+    }
+
+    /// The stages' blurs (narrow types, tap-by-tap interior, histogram binned in the vertical pass) equal
+    /// [`blur_floor`] value for value, on noise over the full range of each type and on frames narrower or
+    /// shorter than the kernel.
+    #[test]
+    fn fast_blurs_equal_blur_floor() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move |m: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % (m as u64 + 1)) as i32
+        };
+        for (w, h) in [(37, 23), (5, 9), (4, 3), (1, 6), (7, 1), (2, 2), (300, 7)] {
+            for (k, shift) in [(&K5[..], 4u32), (&K3[..], 2)] {
+                let v8: Vec<i32> = (0..w * h).map(|_| rnd(255)).collect();
+                let want = blur_floor(&v8, w, h, k, shift);
+                let tmp: Vec<u8> = blur_h(w, h, k, shift, |y, line| line.copy_from_slice(&v8[y * w..(y + 1) * w]));
+                let got: Vec<u8> = blur_v(&tmp, w, h, k, shift);
+                assert!(got.iter().map(|&v| v as i32).eq(want.iter().copied()), "u8 {w}x{h} {k:?}");
+                let mut hist = [0u64; 256];
+                want.iter().for_each(|&v| hist[v as usize] += 1);
+                assert_eq!(blur_v_hist(&tmp, w, h, k, shift, |v| v as usize), hist, "hist {w}x{h} {k:?}");
+                let q7: Vec<i32> = (0..w * h).map(|_| rnd(255) << 7).collect();
+                let want = blur_floor(&q7, w, h, k, shift);
+                let tmp: Vec<u16> = blur_h(w, h, k, shift, |y, line| line.copy_from_slice(&q7[y * w..(y + 1) * w]));
+                let got: Vec<u16> = blur_v(&tmp, w, h, k, shift);
+                assert!(got.iter().map(|&v| v as i32).eq(want.iter().copied()), "u16 {w}x{h} {k:?}");
+            }
+        }
     }
 
     #[test]
