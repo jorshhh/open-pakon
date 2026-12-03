@@ -9,7 +9,7 @@ import { postSSE, store } from '../api';
 import { app, remembered, setBusy, showSpace } from '../state/app';
 import { edited, editJSON, noEdit, type Edit, type Slider } from '../state/edits';
 import { loadFrames, resetExport } from '../state/exported';
-import { COLOR_ENGINES, roll, type ColorEngine } from '../state/roll';
+import { roll, type ColorEngine } from '../state/roll';
 import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
 import EmptyCard from '../ui/EmptyCard.vue';
@@ -27,9 +27,14 @@ const KEYS = [
   { keys: ['←', '→'], what: 'previous / next' },
 ];
 const n = computed(() => roll.crops.length);
-// Colour edits and sharpening need the OEM colour path (the scanner's
-// EEPROM archive and rpd.pf) or a slide; without them only turn and flip.
-const adjustable = computed(() => !!(colorEngine.value === 'psi24' ? meta.value?.adjustable_psi24 : meta.value?.adjustable));
+// Colour edits and sharpening need the chosen engine's colour path (the
+// scanner's EEPROM archive and its profile) or a slide; without them only
+// turn and flip.
+const engines = computed(() => meta.value?.engines ?? []);
+const engineTip = computed(() => engines.value.map((e) => `${e.name}: ${e.about}`).join(' '));
+const adjustable = computed(() => !!(isSlide.value
+  ? meta.value?.adjustable
+  : engines.value.find((e) => e.id === colorEngine.value)?.adjustable ?? meta.value?.adjustable));
 const isSlide = computed(() => meta.value?.film === 'slide');
 const colorEngine = computed<ColorEngine>(() => (isSlide.value ? 'psi3' : roll.colorEngine));
 const shown = computed(() => app.space === 'adjust' && !!meta.value && n.value > 0);
@@ -381,13 +386,13 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
                      @change="ice = ($event.target as HTMLInputElement).checked"> Remove dust</label>
             <InfoTip :tip="iceTip" label="About dust removal" place="left" />
           </span>
-          <label v-if="!isSlide" class="flex w-full items-center justify-between gap-2 font-mono font-semibold">
+          <label v-if="!isSlide && engines.length" class="flex w-full items-center justify-between gap-2 font-mono font-semibold">
             <span class="flex items-center gap-1.5">Colour
-              <InfoTip tip="PSI 3: Kodak Ansel (default). PSI 2.4: classic Pakon KCDFS colour and scene balance." label="About colour engine" place="left" />
+              <InfoTip :tip="engineTip" label="About colour engine" place="left" />
             </span>
             <select v-model="roll.colorEngine" aria-label="Colour engine" :disabled="exporting || preparing"
                     @change="engineChanged">
-              <option v-for="e in COLOR_ENGINES" :key="e.id" :value="e.id">{{ e.name }}</option>
+              <option v-for="e in engines" :key="e.id" :value="e.id">{{ e.name }}</option>
             </select>
           </label>
         </div>

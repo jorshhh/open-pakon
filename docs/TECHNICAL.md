@@ -257,9 +257,10 @@ missing required field answers 422.
 | `/api/process` | POST, stream | Prescan: builds and caches the ribbon, renders the preview strip |
 | `/api/autoframe` | POST, stream | Places a crop on every picture with the OEM framing (`full`, `half`, `pano`) |
 | `/api/preview` | GET | The preview strip (JPEG) |
-| `/api/adjust/open` | POST, stream | Adjust: renders the boxes small and works out the roll's scene balance, for the previews |
+| `/api/engines` | GET | The colour engines for `film` (default `c41`; none for `slide`), the default first: `id` (what `color_engine` takes), `name`, `about`, `adjustable` (the edits render with it here). The prescan's `done` event carries the same list as `engines` |
+| `/api/adjust/open` | POST, stream | Adjust: renders the boxes small and works out the roll's scene balance, for the previews; `color_engine` (an engine's `id`, default `psi3`) |
 | `/api/adjust/{n}` | GET | Frame `n`'s preview (JPEG), its long side at `px` or under, with the edits in the query: `red`, `green`, `blue`, `brightness`, `contrast`, `saturation` (TLX units), `rotate` (degrees clockwise), `flip_h`, `flip_v`, and the roll's `sharpen` (`off`, `low`, `medium`, `high`) |
-| `/api/export_frames` | POST, stream | Exports the confirmed crops at full resolution, each with its edits (`edits`, one object per box, the preview's keys) and the roll's `sharpen` and `ice` |
+| `/api/export_frames` | POST, stream | Exports the confirmed crops at full resolution, each with its edits (`edits`, one object per box, the preview's keys), the roll's `sharpen` and `ice`, and `color_engine` |
 | `/api/frames` | GET | The exported frames |
 | `/api/frames/{n}/thumb` | GET | One frame's thumbnail |
 | `/api/save` | POST, stream | Saves a format (raw negative TIFF, TIFF, JPEG, contact sheet) into the order folder |

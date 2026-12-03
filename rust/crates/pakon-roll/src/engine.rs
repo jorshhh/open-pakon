@@ -37,6 +37,12 @@ pub(crate) struct SceneBalance {
 }
 
 pub(crate) trait Engine: Sync {
+    /// The name the page shows.
+    fn name(&self) -> &'static str;
+
+    /// One line on what it does, for the page and the API.
+    fn about(&self) -> &'static str;
+
     /// The RPD input profile's file name in `profiles/`.
     fn rpd_profile(&self) -> &'static str;
 

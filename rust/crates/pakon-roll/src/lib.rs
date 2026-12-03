@@ -37,6 +37,33 @@ fn emit(p: Option<Progress>, step: &str, pct: f64) {
     }
 }
 
+/// One colour engine as the API lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineInfo {
+    pub id: ColorEngine,
+    pub name: String,
+    pub about: String,
+    /// The per-picture adjustments and sharpening render with it here (its
+    /// profile is present and the unit's archive decodes, or it renders
+    /// without one); else only the turn and flips.
+    pub adjustable: bool,
+}
+
+/// The colour engines `film` can use, the default first: none for slide
+/// film, which has its own path whichever is chosen.
+pub fn engines(env: &Env, film: FilmKind) -> Vec<EngineInfo> {
+    if film == FilmKind::Slide {
+        return vec![];
+    }
+    ColorEngine::ALL
+        .iter()
+        .map(|&id| {
+            let e = id.engine();
+            EngineInfo { id, name: e.name().into(), about: e.about().into(), adjustable: env.adjustable(id) }
+        })
+        .collect()
+}
+
 /// Film kinds: colour negative, silver B&W, chromogenic B&W, slide (E-6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,6 +93,9 @@ pub enum ColorEngine {
 }
 
 impl ColorEngine {
+    /// Every engine, in the order the page lists them (the default first).
+    pub const ALL: [ColorEngine; 2] = [ColorEngine::Psi3, ColorEngine::Psi24];
+
     fn engine(self) -> &'static dyn Engine {
         match self {
             ColorEngine::Psi3 => &engine::Psi3,
@@ -400,15 +430,14 @@ pub struct Meta {
     /// the boxes saved on it.
     #[serde(skip)]
     pub moved: Option<strips::RowMap>,
-    /// The per-picture adjustments and sharpening render: the OEM colour
-    /// path or the slide path. The fallback (no EEPROM archive or rpd.pf)
+    /// The per-picture adjustments and sharpening render with the default
+    /// engine or the slide path. The fallback (no EEPROM archive or rpd.pf)
     /// has none, only the turn and flips.
     #[serde(default)]
     pub adjustable: bool,
-    /// The same on PSI 2.4 colour negative: its profile is here and the
-    /// unit's archive decodes (or there is none: the generic matrix).
+    /// The colour engines this roll can use ([`engines`]); none for slide.
     #[serde(default)]
-    pub adjustable_psi24: bool,
+    pub engines: Vec<EngineInfo>,
 }
 
 /// The SBA parameter file for the raw's DX code, and the strip's film base
@@ -655,7 +684,7 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
         moved: plan.and_then(|p| p.moved),
         strips: strip_list,
         adjustable: film == FilmKind::Slide || oem.is_some(),
-        adjustable_psi24: film != FilmKind::Slide && env.adjustable(ColorEngine::Psi24),
+        engines: engines(env, film),
     })
 }
 

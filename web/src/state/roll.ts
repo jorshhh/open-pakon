@@ -14,12 +14,14 @@ export const FILMS: readonly { id: Film; name: string }[] = [
   { id: 'bwc41', name: 'B&W C41' },
   { id: 'slide', name: 'Slide (E-6)' },
 ];
-export type ColorEngine = 'psi3' | 'psi24';
-export const COLOR_ENGINES: readonly { id: ColorEngine; name: string }[] = [
-  { id: 'psi3', name: 'PSI 3' },
-  { id: 'psi24', name: 'PSI 2.4' },
-];
-const COLOR_ENGINE_IDS = ['psi3', 'psi24'] as const;
+// A colour engine's id ('psi3', 'psi24', ...): the server lists them (RollMeta.engines, GET /api/engines).
+export type ColorEngine = string;
+export interface EngineInfo {
+  id: ColorEngine;
+  name: string;
+  about: string;
+  adjustable: boolean;  // colour edits and sharpening render with it for this roll
+}
 export interface Dx { name?: string; iso: number }
 
 // The prescan's `done` event: the long preview and what framing needs.
@@ -38,8 +40,8 @@ export interface RollMeta {
   strips?: Strip[];      // strip mode: the strips in film order
   dx_order?: boolean;    // put in that order from their DX codes
   first_frame?: number | null;  // row where the first picture found starts
-  adjustable?: boolean;  // colour edits and sharpening render (OEM or slide path)
-  adjustable_psi24?: boolean;  // the same on PSI 2.4
+  adjustable?: boolean;  // colour edits and sharpening render (default engine or slide path)
+  engines?: EngineInfo[];  // the colour engines this roll can use, the default first (none for slide)
 }
 // One cut strip on the ribbon: full rows [start, end), fed = its place in the feed.
 export interface Strip { start: number; end: number; fed: number }
@@ -50,7 +52,7 @@ export const roll = reactive({
   path: '',
   dx: null as Dx | null,
   film: 'c41' as Film,
-  colorEngine: remembered('pakon-color-engine', 'psi3', COLOR_ENGINE_IDS) as ColorEngine,
+  colorEngine: 'psi3' as ColorEngine,  // set from the roll's engines when it opens
   processing: false,
   pct: 0,
   step: '',
@@ -115,11 +117,12 @@ export async function processRaw() {
 function openRoll(m: RollMeta) {
   const saved = m.saved;
   roll.crops = saved ? saved.centres.map((c, i) => ({ c, w: saved.widths?.[i] || m.frame_w, e: editFrom(saved.edits?.[i]) })) : [];
-  roll.colorEngine = m.film === 'slide'
-    ? 'psi3'
-    : saved
-      ? (saved.color_engine === 'psi24' ? 'psi24' : 'psi3')
-      : remembered('pakon-color-engine', 'psi3', COLOR_ENGINE_IDS);
+  // the engine saved with the boxes (none saved: the default), else the one chosen last, if this roll has it
+  const ids = (m.engines ?? []).map((e) => e.id);
+  const fallback = ids[0] ?? 'psi3';
+  roll.colorEngine = saved
+    ? (saved.color_engine && ids.includes(saved.color_engine) ? saved.color_engine : fallback)
+    : remembered('pakon-color-engine', fallback, ids);
   roll.cur = 0;
   roll.previewStamp = Date.now();
   roll.meta = m;

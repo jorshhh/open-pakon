@@ -11,6 +11,14 @@ use crate::{sba_shifts, Env, ExportRequest, Oem, Renderer};
 pub(crate) struct Psi3;
 
 impl Engine for Psi3 {
+    fn name(&self) -> &'static str {
+        "PSI 3"
+    }
+
+    fn about(&self) -> &'static str {
+        "Kodak Ansel colour and scene balance (default)."
+    }
+
     fn rpd_profile(&self) -> &'static str {
         "rpd.pf"
     }

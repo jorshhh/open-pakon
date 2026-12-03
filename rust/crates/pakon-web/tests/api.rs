@@ -87,6 +87,18 @@ async fn routes_without_a_scanner() {
     let (s, v) = call(&r, "POST", "/api/mkdir", Some(json!({"path": work, "name": ".."}))).await;
     assert_eq!((s, v), (StatusCode::BAD_REQUEST, json!({"error": "invalid folder name"})));
 
+    // the colour engines, the default first; none for slide; adjustable depends on the archive here
+    let (s, v) = call(&r, "GET", "/api/engines", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let ids: Vec<&str> = v.as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
+    assert_eq!(ids, ["psi3", "psi24"]);
+    assert_eq!(v[1]["name"], json!("PSI 2.4"));
+    assert!(v.as_array().unwrap().iter().all(|e| e["about"].is_string() && e["adjustable"].is_boolean()));
+    let (_, v) = call(&r, "GET", "/api/engines?film=slide", None).await;
+    assert_eq!(v, json!([]));
+    let (s, v) = call(&r, "GET", "/api/engines?film=kodachrome", None).await;
+    assert_eq!((s, v), (StatusCode::BAD_REQUEST, json!({"error": "unknown film: kodachrome"})));
+
     // nothing to work on yet
     let (_, v) = call(&r, "POST", "/api/process", Some(json!({}))).await;
     assert_eq!(v, json!([{"type": "error", "message": "No raw file — run a scan or open a .raw file"}]));

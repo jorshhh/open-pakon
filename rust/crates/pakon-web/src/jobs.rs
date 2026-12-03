@@ -249,7 +249,7 @@ pub async fn api_process(State(app): State<Arc<App>>, body: Bytes) -> Response {
             // hand the browser everything it needs to place crops (no ribbon path)
             let all = serde_json::to_value(&meta).unwrap_or_default();
             let mut event = json!({"type": "done", "saved": load_crops(&raw, meta.rows, meta.moved.as_ref())});
-            for key in ["rows", "cols", "pitch", "frame_w", "box_w", "preview_w", "preview_h", "scale", "film", "format", "ice", "strips", "dx_order", "adjustable", "adjustable_psi24", "first_frame"] {
+            for key in ["rows", "cols", "pitch", "frame_w", "box_w", "preview_w", "preview_h", "scale", "film", "format", "ice", "strips", "dx_order", "adjustable", "engines", "first_frame"] {
                 event[key] = all[key].clone();
             }
             app.roll().prescan = Some(meta);
@@ -309,6 +309,18 @@ fn jpeg(path: &Path) -> Option<Response> {
 
 pub async fn api_preview(State(app): State<Arc<App>>) -> Response {
     jpeg(&app.env().preview_path()).unwrap_or_else(|| error(StatusCode::NOT_FOUND, "no preview"))
+}
+
+/// The colour engines, the default first, for `?film=` (default c41):
+/// each one's id (what `color_engine` takes), name, one line about it, and
+/// whether the adjustments render with it here (the scanner's archive or a
+/// raw's). None for slide film, which has its own path.
+pub async fn api_engines(State(app): State<Arc<App>>, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let film = q.get("film").map_or("c41", String::as_str);
+    if !FILMS.contains(&film) {
+        return error(StatusCode::BAD_REQUEST, format!("unknown film: {film}"));
+    }
+    Json(pakon_roll::engines(&app.env(), film_kind(film))).into_response()
 }
 
 /// One box's edits from the page: colour, brightness, contrast and

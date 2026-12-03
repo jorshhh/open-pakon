@@ -19,6 +19,14 @@ pub(crate) struct Psi24;
 const GAMMA: Gamma = Gamma::Auto { cap: psi24::GAMMA_CAP };
 
 impl Engine for Psi24 {
+    fn name(&self) -> &'static str {
+        "PSI 2.4"
+    }
+
+    fn about(&self) -> &'static str {
+        "Classic Pakon KCDFS colour and scene balance."
+    }
+
     fn rpd_profile(&self) -> &'static str {
         "rpd_24.pf"
     }
