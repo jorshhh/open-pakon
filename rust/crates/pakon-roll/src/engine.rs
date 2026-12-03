@@ -34,6 +34,8 @@ pub(crate) type Rendered = (Picture16Owned, Array3<u8>);
 pub(crate) struct SceneBalance {
     pub shifts: Option<Vec<[f32; 3]>>,
     pub scp_luts: Option<Box<[[u16; 4096]; 3]>>,
+    /// Per-frame tone scales on the neutral after the shift (the OEM CNA stage).
+    pub tones: Option<Vec<Box<[f32; 4096]>>>,
 }
 
 pub(crate) trait Engine: Sync {
@@ -51,6 +53,11 @@ pub(crate) trait Engine: Sync {
 
     /// The NegMatrix to use when there is no EEPROM archive; None: the engine needs the unit's archive.
     fn generic_neg_matrix(&self) -> Option<Matrix> {
+        None
+    }
+
+    /// The OEM lens falloff the render adds after the scene balance, if the engine has one.
+    fn falloff(&self, _env: &Env) -> Option<pakon_image::colour::Falloff> {
         None
     }
 
@@ -89,7 +96,7 @@ pub(crate) fn render_table(r: &Renderer, o: &Oem, i: usize, part: ArrayView3<u16
         Some(a) if a.saturation != 0 || a.tone != Tone::None => Some(r.table_for(&o.table, &r.profiles.join(r.engine.rpd_profile()), a)?),
         _ => None,
     };
-    let out = colour::render_oem_scp(part, &o.negmat, &o.lut, t.as_deref().unwrap_or(&o.table), r.scp_luts.as_deref(), r.balance_of(i).as_ref(), adj, r.grey);
+    let out = colour::render_oem_scp(part, &o.negmat, &o.lut, t.as_deref().unwrap_or(&o.table), r.scp_luts.as_deref(), r.balance_of(i).as_ref(), r.falloff.as_ref(), r.tones.as_ref().and_then(|t| t.get(i)).map(|t| &**t), adj, r.grey);
     let keep_colour = adj.is_some_and(|a| a.tone != Tone::None);
     let pos = if r.grey && !keep_colour { Picture16Owned::Grey(colour::to_grey(out.view())) } else { Picture16Owned::Rgb(out) };
     let u8s = output::to_u8(&pos.picture());

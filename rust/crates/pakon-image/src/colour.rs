@@ -302,8 +302,60 @@ impl ScpTable for [[f32; 4096]; 3] {
     }
 }
 
+/// Kodak Ansel's lens falloff (`ImaLensFalloffOp`, PSI 3's `falloff` stage): a cos⁴ vignetting
+/// correction added to every RPD channel by distance from the picture's centre, after the scene
+/// balance. Read from `falloff-srcType-SUC-<source>-<YES|NO>.dpi` (`scale`, `max`, `stops`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Falloff {
+    /// RPD per decade of `1 + r²/f²`.
+    pub scale: f32,
+    /// The ceiling (12-bit).
+    pub max: f32,
+    /// The light lost in the corner, in stops: sets the focal length `f`.
+    pub stops: f32,
+}
+
+/// A [`Falloff`] laid over one picture: the offset per whole-pixel radius.
+pub struct FalloffField {
+    by_radius: Vec<f32>,
+    cx: i64,
+    cy: i64,
+}
+
+impl Falloff {
+    /// The offsets for a `w` x `h` picture, as `ImaLensFalloffOp` builds them (`FUN_102de380`):
+    /// `f = diag / (2 tan(acos(0.5^(stops/4))))` truncated, and the offset at radius `i`
+    /// `trunc(scale * log10(1 + i²/f²))`, for `i` up to the half-diagonal.
+    pub fn field(&self, w: usize, h: usize) -> FalloffField {
+        let (w, h) = (w as i64, h as i64);
+        let (cx, cy) = (w / 2, h / 2);
+        let diag = ((w * w + h * h) as f64).sqrt();
+        let theta = 0.5f64.powf(self.stops as f64 * 0.25).acos();
+        let f = (diag / (2.0 * theta.tan())).trunc().max(1.0);
+        let n = (((cx * cx + cy * cy) as f64).sqrt() + 1.0) as usize;
+        let by_radius = (0..n)
+            .map(|i| {
+                let i2 = (i * i) as f64;
+                (self.scale as f64 * ((f * f + i2) / (f * f)).log10()).trunc() as f32
+            })
+            .collect();
+        FalloffField { by_radius, cx, cy }
+    }
+}
+
+impl FalloffField {
+    /// The offset at pixel (`x`, `y`).
+    #[inline]
+    pub fn at(&self, x: usize, y: usize) -> f32 {
+        let (dx, dy) = (x as i64 - self.cx, y as i64 - self.cy);
+        let r = ((dx * dx + dy * dy) as f64).sqrt() as usize;
+        self.by_radius[r.min(self.by_radius.len() - 1)]
+    }
+}
+
 /// RPD plus the 12-bit adjustments, all but the unsharp mask (C `rpd_pixel`).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn rpd_adjusted<S: ScpTable + ?Sized>(
     px: &[u16],
     m: &Matrix,
@@ -311,10 +363,12 @@ fn rpd_adjusted<S: ScpTable + ?Sized>(
     contrast: f32,
     scp_luts: Option<&S>,
     bal: Option<&Balance>,
+    fall: f32,
+    tone: Option<&[f32; 4096]>,
     off: Option<&[f32; 3]>,
 ) -> [f32; 3] {
     let d: [f32; 3] = std::array::from_fn(|c| density_lut(px[c] as f32, lut));
-    std::array::from_fn(|c| {
+    let mut o: [f32; 3] = std::array::from_fn(|c| {
         let mut o = poly(&m[c], d[0], d[1], d[2]).clamp(0.0, 4095.0);
         if let Some(scp) = scp_luts {
             let i0 = (o as usize).min(4094);
@@ -324,6 +378,19 @@ fn rpd_adjusted<S: ScpTable + ?Sized>(
         if let Some(b) = bal {
             o = (o * b.gain[c] + b.offset[c]).clamp(0.0, 4095.0);
         }
+        (o + fall).min(4095.0)
+    });
+    // A tone scale on the neutral (the mean of R, G, B), the colour differences kept: the OEM CNA
+    // stage's cnaFwdMat -> cnaLut -> cnaInvMat.
+    if let Some(t) = tone {
+        let n = (o[0] + o[1] + o[2]) / 3.0;
+        let i0 = (n as usize).min(4094);
+        let frac = n - i0 as f32;
+        let dn = t[i0] + frac * (t[i0 + 1] - t[i0]) - n;
+        o = o.map(|v| (v + dn).clamp(0.0, 4095.0));
+    }
+    std::array::from_fn(|c| {
+        let mut o = o[c];
         // after the balance: a neutral has equal RPD in the three channels only once the scene balance is
         // in, so a slope about one fixed pivot leaves greys grey. Before it, lowering contrast tinted warm
         // and raising it cool (the balance shifts differ per channel by up to ~170 RPD).
@@ -356,7 +423,7 @@ pub fn render_oem(
     adj: Option<&Adjust>,
     grey: bool,
 ) -> Array3<u16> {
-    render_oem_scp(rgb, m, lut, table, None, bal, adj, grey)
+    render_oem_scp(rgb, m, lut, table, None, bal, None, None, adj, grey)
 }
 
 /// Like [`render_oem`], applying optional KCDFS per-channel 12-bit SCP LUTs
@@ -369,10 +436,14 @@ pub fn render_oem_scp(
     table: &Table,
     scp_luts: Option<&[[u16; 4096]; 3]>,
     bal: Option<&Balance>,
+    falloff: Option<&Falloff>,
+    tone: Option<&[f32; 4096]>,
     adj: Option<&Adjust>,
     grey: bool,
 ) -> Array3<u16> {
     let (h, w, _) = rgb.dim();
+    let fall = falloff.map(|f| f.field(w, h));
+    let fall = fall.as_ref();
     let contrast = adj.map_or(0.0, |a| a.contrast_slope());
     let off = adj.map(|a| a.offsets());
     let sharp = adj.map_or(0.0, |a| a.sharp());
@@ -388,7 +459,7 @@ pub fn render_oem_scp(
         let mut v = Vec::with_capacity(3 * w);
         for x in 0..w {
             let p = row.index_axis(Axis(0), x);
-            v.extend(rpd_adjusted(p.as_slice().unwrap(), m, lut, contrast, scp_luts, bal, off.as_ref()));
+            v.extend(rpd_adjusted(p.as_slice().unwrap(), m, lut, contrast, scp_luts, bal, fall.map_or(0.0, |f| f.at(x, y)), tone, off.as_ref()));
         }
         v
     };
@@ -463,7 +534,7 @@ pub fn rpd_field<S: ScpTable + ?Sized>(
         let mut v = Vec::with_capacity(3 * w);
         for x in 0..w {
             let p = row.index_axis(Axis(0), x);
-            v.extend(rpd_adjusted(p.as_slice().unwrap(), m, lut, contrast, scp_luts, bal, off.as_ref()));
+            v.extend(rpd_adjusted(p.as_slice().unwrap(), m, lut, contrast, scp_luts, bal, 0.0, None, off.as_ref()));
         }
         v
     };
@@ -489,6 +560,18 @@ pub fn to_grey(rgb: ArrayView3<u16>) -> Array2<u16> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn lens_falloff_offsets() {
+        // falloff-srcType-SUC-NEGATIVE_35-NO.dpi on a 3000 x 2000 picture: f = 3440, 1803 radii.
+        let f = Falloff { scale: 1250.0, max: 4095.0, stops: 0.70 }.field(3000, 2000);
+        assert_eq!(f.by_radius.len(), 1803);
+        assert_eq!(f.at(1500, 1000), 0.0);
+        assert_eq!(f.at(0, 0), 131.0);
+        assert_eq!(f.at(0, 1000), 94.0);
+        assert_eq!(f.at(1500, 0), 44.0);
+        assert_eq!(f.at(2999, 1999), f.at(1, 1));
+    }
+
     /// A matrix whose output is the constant `base + 100 * c` per channel, whatever the pixel.
     fn flat_matrix(base: f32) -> Matrix {
         let mut m: Matrix = [[0.0; 10]; 3];
@@ -509,12 +592,12 @@ mod tests {
             let slope = Adjust { contrast: slider, ..Default::default() }.contrast_slope();
             assert!((500.0..=1500.0).contains(&slope) && slope != 1000.0, "slider {slider}: slope {slope}");
             // balanced neutral exactly at the pivot
-            let o = rpd_adjusted(&[8000; 3], &flat_matrix(1000.0), &lut, slope, None::<&[[f32; 4096]; 3]>, Some(&bal), None);
+            let o = rpd_adjusted(&[8000; 3], &flat_matrix(1000.0), &lut, slope, None::<&[[f32; 4096]; 3]>, Some(&bal), 0.0, None, None);
             for c in 0..3 {
                 assert!((o[c] - CONTRAST_PIVOT).abs() < 1e-3, "slider {slider} channel {c}: {}", o[c]);
             }
             // balanced neutral 200 above the pivot: equal in all channels, scaled about the pivot
-            let o = rpd_adjusted(&[8000; 3], &flat_matrix(1200.0), &lut, slope, None::<&[[f32; 4096]; 3]>, Some(&bal), None);
+            let o = rpd_adjusted(&[8000; 3], &flat_matrix(1200.0), &lut, slope, None::<&[[f32; 4096]; 3]>, Some(&bal), 0.0, None, None);
             let want = CONTRAST_PIVOT + 200.0 * slope / 1000.0;
             for c in 0..3 {
                 assert!((o[c] - want).abs() < 1e-2, "slider {slider} channel {c}: {} want {want}", o[c]);

@@ -573,8 +573,31 @@ Ours, input by input:
   not against the pictures picked. The preview strip gets the roll's mean
   shift.
 
-Not modelled: the SCP stage (configured on, applied before SBA), each strip
-as its own Ansel roll, and the positive mode. Not yet compared against OEM
+**SCP stage** (on, as in the OEM; `PAKON_OEM_SCP=0` turns it off; not yet
+checked against OEM output). The OEM's one SCP file,
+`SCPLut-scanner-prod-gen-default-default-default.dpi` (`oem/ansel/SCPLut/`),
+holds parameters, not a table: zero pivot, visual weighting, Dmin modified,
+`proportionalCorrection` 0.7, `slopeDeltaThreshold` 0.30
+(`AnsSCPLutDPI::readAscii`, `FUN_101d03b0`). After the roll's FOS,
+`AnsSCPLutCapabilityImpl` (`FUN_100fd190` → `FUN_102127d0`) calls
+`SbaBuildSCPLuts` (`0x10287eb0`) with the FOS output's shorts 9–12 then 6–8
+and the block {offsetOption, visualWeighting, proportionalCorrection,
+slopeDeltaThreshold}: three 4096-entry LUTs, per channel a gain about 0
+correcting the roll's grey axis (its slope across channels), clipped to
+0…4095. The scene `dmin` goes through them, and the balance runs again on the
+LUT-mapped images (the OEM's "afterSCPLutSba" / "afterSCPLutFos"); the render
+applies the LUTs to the RPD before each frame's shift. It is the same Ansel C
+as PSI 2.4's `SbaBuildSCPLuts` (`0x1022b250`): on the same inputs the two
+build identical LUTs (`kcdfs::tests::psi3_scp_builder_matches_psi24`). When
+FOS finds too few near-neutral samples it reports no grey axis (shorts 9 and
+11 are 0) and the LUTs stay near the identity; a roll too short for FOS has
+no SCP stage. The order of the second pass is inferred from the OEM's names
+and `ntdChoice` / `ctdChoice` (`ANS_LUT_FIRST_PASS` / `ANS_SECOND_PASS`),
+which are not traced further [INF]. On one 24-frame roll (serial 138) the
+LUTs' gains were R 1.15, G 0.91, B 0.96, and frames came out a little darker
+and less green (mean −2.5 / −10.8 / −8.4 levels in 8-bit).
+
+Not modelled: each strip as its own Ansel roll, and the positive mode. Not yet compared against OEM
 output for the same film. By eye (serial 3054): a roll whose film base was
 off-nominal (red ~0.15 D low), which the roll balance below left strongly
 blue, comes out neutral with natural skin and whites; a warm roll keeps its
@@ -620,7 +643,7 @@ stages of ASCII LUT and parameter files (333 files in the install, under
 | # | Stage | Role |
 |---|---|---|
 | 1 | `filmLut/` | film density → scene; ships as identity |
-| 2 | `SCPLut/` | Scan Color Processing: a per-channel affine `out = i·slope − offset` (`AnsSCPLut`, `FUN_10287eb0`), a balance step, not the inversion |
+| 2 | `SCPLut/` | Scan Color Processing: per-channel LUTs built from the roll's FOS grey axis (`SbaBuildSCPLuts`, `0x10287eb0`; above), a balance step, not the inversion |
 | 3 | `dsba/`, `sba/` | Digital Scene Balance: per-scene colour and density balance |
 | 4 | `flesh/` | flesh-tone correction |
 | 5 | `toneHelper/`, `contrast/`, `lighting/` | tone rendering per path (`CN-Enhanced`, `CN-Premium`, `DC-Premium`, `CP-Balance`) |
@@ -684,6 +707,148 @@ page asks for (shrunk from the ribbon, up to the full crop), with the same scene
 and adjustments as the export but no dust removal. The 3×3 sharpening
 mask reaches f times further across a picture shrunk f times, so a preview
 divides the amount by f: close to the full frame, not the same.
+
+### EBP on PSI 3 (experiment)
+
+`PAKON_PSI3_EBP=1` runs PSI 2.4's EBP port (`ebp::apply_to_srgb16`: decisions from the 8-bit rounding, the
+float chain on the 16-bit levels) on PSI 3's finished colour render; B&W is left out, as in PSI 2.4. It is
+not what PSI 3 does [C]: PSI 3's `PakonIMAu.dll` has the same `ImaEBP*Op` templates (8- and 16-bit) and the
+same Gamma estimator (`FUN_102ee850`: the `<< 7` blur, two outer bins dropped, the 63.75-bin span, thresholds
+`ceil(x * 2.56)`, written for a 255 or 4095 top), but only the digital-camera path drives them:
+`AnsDcEnhancedPath::initialize` (`FUN_1007e560`) declares `AnsGainOffset`, `AnsNeutralGammaAdjust`,
+`AnsNoiseFiltering` and `AnsBlackPrinting` (12-bit settings in `gainOffset/`, `neutralGammaAdjust/`,
+`noiseFiltering/`, `blackPrinting/`: white clip 0.02 %, black 0 %, Gamma mean limits 30.07 / 50 %, Black Print
+luma 0.3 / chroma 0.1, max 400 / 160). `AnsCnEnhancedPath::initialize` (`FUN_10066b00`), the path PSI 3 uses
+for colour negative (modes 1 and 2), declares none of them; it has `AnsCna`, `AnsCitras`, `AnsToneHelper`,
+`AnsContrastAdjust`, `AnsDra`, `AnsDtt`, `AnsFugc`, `AnsFlesh` and others instead.
+
+**CN-Enhanced tone (not modelled) [INF].** Pakon's `ColorSceneBalancePlanar` (`FUN_10002c40`) does not take
+shifts alone: it asks Ansel for the scene's whole transform (`AnsScene::getTransform`, then
+`AnsImaBuilder::getImaTransformGroup`, `FUN_100346a0`) and runs it on the RPD picture before `rpd.pf`. The builder
+turns each operand of the parameter pack into an Ima stage, by operand type: 0x322 matrix, 0x324 kernel, 0x326 LUT
+(`handleLutForTransformGroup`), 0x328 falloff, 0x32a AST, 0x32b Citras, 0x32c adaptive sharpening, 0x32d NRA,
+0x32e PNR, 0x32f profile, 0x330 ASEA, 0x333 / 0x334 de- / re-render, 0x336 BBAS, 0x338-0x33c blemish, date, dust,
+red-eye, scratch, 0x33d area, 0x33e-0x341 EBP. `AnsCnEnhancedPath::exportParameterPack` (`FUN_10065990`) exports
+the SBA, FUGC, falloff, then `ColorNegativePath::exportAutoTone` (`FUN_10106f30`; ASEA instead in mode 7), which
+reads the `cna`, `dra`, `contrast`, `ast`, `pfd` and `citras` capabilities. CNA is a per-picture adaptive tone
+scale from the histogram (`cnaLut`; `ansel-cna-default-default.dpi`: slope 0.3-2 about 1550, dark / light
+contrast gain up to 1.33 / 2, target sigma 190 / 270), and `contrast-CNEnhanced.dpi` limits its slopes about
+1550. So real PSI 3 stretches each picture's tone in RPD.
+
+**CNA stage** (off; `PAKON_OEM_CNA=1`, a Premium Color Path stage) [C for the curve, INF for its use]. `pakon_oem::cna` runs the
+analysis core (`FUN_1022ddc0`, thiscall on `AnsCnaCapabilityImpl`: parameters at +0x0C as `AnsCnaParams`
+prints them, work buffers from +0x88, the curve at +0xDC) under the emulator on each frame's SBA analysis
+image after the SCP LUTs, with the frame's SBA shift as `redShift` / `greenShift` / `blueShift`. It averages
+R, G, B (plus the shifts) to a neutral, histograms the neutral and its Laplacian (edge pixels, the threshold
+lowered until enough pass), smooths them and builds a curve with slopes between `minSlope` and `maxSlope`,
+pinned at the pivot (1550, or the pivot percentile). The render applies the first 4096 entries to the mean of
+R, G, B after the shift and adds the change to each channel (`cnaFwdMat` -> `cnaLut` -> `cnaInvMat` read as a
+neutral / colour-difference split; the matrices' values are not read). Not modelled: what
+`exportAutoTone` combines with it (DRA, ContrastAdjust, AST, PFD, Citras) and the analysis image size the OEM
+gives CNA. The preview strip has no CNA. On a 35-frame flash roll (serial 138) the 5-95 % luma spread went
+from 140 to 163 (PSI 2.4: 190), the mean luma from 137 to 140.
+
+**AutoTone: the module map [C unless marked].** `ColorNegativePath::exportAutoTone` (`FUN_10106f30`) does not
+stack the tone modules: it exports **one** tone result, chosen by the frame's aggressiveness (CN context
+`+0x64d4`: 0 none, 1 low, 2 high) and by which capabilities are live (a flag at capability `+0x0D`, meaning not
+traced) [INF for the order]:
+
+- aggressiveness 0, or a manual tone setting (context `+0x44` = 1): no AutoTone at all;
+- 2 (high): Citras, else AST, else DRA, else CNA, else ContrastAdjust (`FUN_1010ad20` with 100.0 / 100.0);
+- 1 (low): AST, else Citras, then the same fallbacks;
+- the chosen module's result goes to context `+0x64d0`; only when it is non-zero is its pack appended
+  (`FUN_100d4240`, `apuAppendParamPack`).
+
+Aggressiveness comes from `ColorNegativePath::resolveContrastAggressiveNess` (`FUN_101049d0`): it starts at 1;
+ToneHelper's decision tree sets it; CNA's ELMO test (more than `elmoCriticalPercent` 5 % of pixels dark and
+saturated past the `elmo*Limit`s) caps it at CNA's `elmoAggressiveness` (low); with a ContrastAdjust capability
+DRA backlit / flash scenes force high. ToneHelper (`AnsToneHelperCapabilityImpl::analyze`, `FUN_101db890` maps
+the tree's terminal class: below 3 -> (1, class), else (2, 3)) reads `toneHelper-default.dpi` for CN-Enhanced:
+`decisionTree = AllOnTree1`, whose root splits luma standard deviation at 1.0, so every picture with any
+detail lands on class 4, high. The other trees (`dTree1`, `deiTree1`) split at 285 and lead to classes 0, 2, 3.
+
+| Module | What it is | OEM settings | Output | Modelled |
+|---|---|---|---|---|
+| CNA | Histogram tone scale on the neutral | `cna/ansel-cna-default-default.dpi` | `cnaFwdMat`, `cnaLut`, `cnaInvMat` | yes (`pakon_oem::cna`) |
+| Citras | Tone LUT with a scalar (`citrasScalar`, `AnsCitrasOperand::setToneLut`), operand 0x32B | built-in (no data file) | Ima stage | no |
+| AST | Per-channel LUTs (`AnsAstOperand::getLuts`), operand 0x32A | built-in | Ima stage | no |
+| PFD | Pyramid frequency decomposition: local (spatial) tone, 8 levels, edge thresholds `7 82 82 74 65 57 49 49`, with a tone LUT (`AnsPfdOperand::setToneLut`) | `pfd/pfd-CN-35-default.dpi` | Ima aggregate | no |
+| DRA | Dynamic range to paper 1200-2000 about 1550, slope 0.8-1.5, curves by scene | `dra/*.dpi`, `*.ttc` (identity but `lowBacklit`, a shadow lift) | `draFwdMat`, `draLut`, `draInvMat` | no |
+| ContrastAdjust | Slope about 1550, limited per level (`aUpperMinSlope` ...); also takes the user's contrast (`COMBINE_WITH_SLOPE`) | `contrast/contrast-CNEnhanced.dpi` | LUT | no (our Contrast slider is a plain slope) |
+| ToneHelper | Picks the aggressiveness | `toneHelper/toneHelper-default.dpi`, `AllOnTree1` | none | no |
+| FUGC | Under-exposure correction per film | `fugc/fugc-defaultParams.dpi`: all range multipliers 0, so no change | LUT | not needed |
+| Falloff | Lens falloff, 0.7 stop | `falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi` | operand 0x328 | yes (`colour::Falloff`) |
+| FilmLut | Per-film 3-band LUT | `filmLut/filmLut-scanner-prod-gen-default-default-default.lut`: all 4096 rows identity | LUT | not needed |
+| ASEA | Archive mode (7) instead of AutoTone: flare, contrast, falloff LUTs | | operand 0x330 | not used for 35 mm |
+| DTT | Records which tools ran (metadata) | `dtt/*.dpi` | none | not needed |
+
+So with every module live, a typical CN-Enhanced frame would take Citras, not CNA.
+
+**Which modules run: Standard vs Premium Color Path [C].** The capability flags are `IsAnalysisEnabled` (+0x0C)
+and `IsExportEnabled` (+0x0D), both set to 1 by every capability's constructor. Pakon sets them per mode in
+`FUN_100043f0` (called through `FUN_10005e50`, after `FUN_10003fc0` has looked for an override list under
+`HKLM\SOFTWARE\Pakon\PakonIma\{Digital, ColorNegStandard, ColorNegPremium, ColorNegLockBeam, ColorPos}`):
+
+| Capability | 1 ColorNegStandard | 2 ColorNegPremium |
+|---|---|---|
+| sba, fos, scplut, afterSCPLutSba / Fos, flesh, filmlut, falloff, fugc, nra, noiseTable | on | on |
+| ast, citras, cna, dra, pfd, toneHelper | **off** | on |
+| area, orderOrientation, pan, sharpenAdjust | off | on |
+| arf, dtt | off | off |
+
+Both modes take the `CN-Enhanced` path (`FUN_10001e70`, `PIAnselStartNewRoll`). TLB.dll chooses the mode in
+`FUN_10034a60`: colour negative gets `(flags & 0x100000 ? 2 : 1)` (3 when its LockBeam setting is 1), the flags
+being the scan request's option word (`this + 0x300`, set at TLB `+0x32128`). That bit is the TLX scan dialog's
+**Premium Color Path** checkbox; Pakon's own automation script (`XPanPreScan.au3`) leaves it off
+(`$UsePremiumColorPath = False`). So a default PSI 3 scan has no AutoTone stage at all: its tone is SBA + SCP
+and `rpd.pf`, and the flat look on dim negatives is PSI 3 Standard's own. Standard stages still not modelled:
+flesh and NRA (FUGC and filmLut change nothing; falloff is below).
+
+**Lens falloff [C] (on; `PAKON_OEM_FALLOFF=0` turns it off).** A cos⁴ vignetting correction added to every RPD
+channel after the scene balance, by distance from the picture's centre. Analysis (`AnsFalloffCapabilityImpl::
+applyFalloff`, `FUN_10203470`) and render (`ImaLensFalloffOp`, `FUN_102de380`) build the same vector; we follow the
+render's:
+
+- `f = trunc(diag / (2 tan(acos(0.5^(stops/4)))))`: the focal length, in pixels, that loses `stops` in the corner.
+- offset at whole-pixel radius `i` = `trunc(scale * log10(1 + i²/f²))`, `i` up to the half-diagonal (the
+  analysis copy indexes it one pixel further out).
+- per channel: `v < max - offset ? v + offset : max`.
+
+The file is `falloff-srcType-SUC-NEGATIVE_35-NO.dpi` (`scale = 1250`, `max = 4095`, `stops = 0.70`): `-YES` is
+for a single-use camera, a camera ID in 800000000..998999999 (`FUN_10202b50`), which a scan never carries.
+`scale` is 1000 RPD per density × film gamma 0.625 × 2 (cos⁴ = (1 + tan²)⁻²), so the corner of a 3:2 frame gets
+131 RPD, the full 0.7 stop. It runs only for an exposure level in `(exposure_min, exposure_max]` = (-0.5, 7.0];
+the level is the CN context's `+0x4BC`, which starts at 0.0 (`FUN_1004f610` from the constructor
+`FUN_1004fc20`) and is written only through the AutoTone stage (`FUN_100fb730`), so in Standard it always runs.
+On roll 000028 it lifts the corners of the JPEGs by 33 luma levels on average (centre unchanged), which makes
+dark corners of flash pictures greyer.
+
+**Premium Color Path: what porting it takes [C for the code read, INF for the effort].** Premium turns on the
+AutoTone modules, so a PSI 3 Premium engine needs the choice above (aggressiveness from ToneHelper and CNA's
+ELMO test, then one module by priority) and each module it can pick:
+
+- CNA: done (`pakon_oem::cna`, `PAKON_OEM_CNA=1`), checked only for shape, not against OEM output.
+- AST: easy. `AnsAstCapabilityImpl::analyze` (`FUN_10227160`) reads no picture: it builds one slope curve
+  from its settings (`AnsAstDPI::readAscii`, `FUN_10225630`: `maxValue`, `nominalSlope`, `slopeDelta`,
+  `minSlope`, `maxSlope`, `lowSlopeResponse`, `highSlopeResponse`, `slopeFactor`) with no outside calls. There
+  is no AST file in the install, so the defaults are the DPI constructor's (not yet read).
+- Citras: hard. `AnsCitrasCapabilityImpl::analyze` (`FUN_10223a20`) only checks its settings
+  (`FUN_10223180`) and allocates a tone LUT (`FUN_10223810`); the settings (`AnsCitrasDPI::readAscii`,
+  `FUN_10222410`: `sigma`, `blockSize`, `minAvoidance`, `maxGradient`, `lowGradientThreshold`,
+  `highGradientThreshold`, `minValue`, `maxValue`) describe a block-wise, edge-avoiding spatial filter, which
+  runs at render time as the Ima stage for operand 0x32B (not located). No Citras file in the install either.
+- DRA, ContrastAdjust: curve stages with settings files, of CNA's kind.
+- PFD: a spatial pyramid filter (local tone), as hard as Citras.
+- The Premium-only area, orderOrientation, pan and sharpenAdjust stages.
+
+With aggressiveness high (every picture under `AllOnTree1`), Citras comes first, so a Premium engine without
+Citras would not be Premium. A Premium scan from the OEM software, of a strip we can rescan, is needed to check
+any of it.
+
+With the switch, the sliders act before EBP (contrast in RPD is partly absorbed by Gain & Offset), the preview
+strip has no EBP, and the Adjust previews take decisions from the shrunk picture (Gamma capped at 2.0). On a
+35-frame flash roll (serial 138), the 5-95 % luma spread went from 139 to 182 (PSI 2.4: 190) and the mean luma
+from 131 to 98 (PSI 2.4: 99), with PSI 3's colour.
 
 ## Colour: the PSI 2.4 engine [C]
 
@@ -1247,7 +1412,7 @@ on a real roll (`pakon-image/tests/golden.rs`, `pakon-oem/tests/dice.rs`,
 | OEM DICE and SBA under Unicorn | bit-exact |
 | fallback `invert_c41` | bit-exact |
 | fallback `render_jpeg` | mean 0.43 codes (see above) |
-| prescan and export of a whole 36-frame roll (DICE, SBA with FOS and scene film base, adjustments, B&W) | every TIFF bit-identical |
+| prescan and export of a whole 36-frame roll (DICE, SBA with FOS and scene film base, adjustments, B&W; no SCP stage) | every TIFF bit-identical |
 
 Measured speed (Apple M4 Pro): decode of a whole 1.9 GB roll 2.0 s; OEM
 render 38 ms per Base 16 frame; native ICE 0.7 s and OEM DICE 1.9 s per
@@ -1266,6 +1431,10 @@ to the core count while each fits in half the RAM (`workers_for`, budget
 | `PAKON_EEPROM_DIR`, `PAKON_DATA` | where the EEPROM archive (NegMatrix, PosMatrix, flat fields) is found |
 | `PAKON_OEM_SBA=0` | roll balance instead of the OEM scene balance |
 | `PAKON_SBA_DMIN=0` | no scene film base for the SBA |
+| `PAKON_OEM_SCP=0` | no OEM SCP stage before the SBA (PSI 3) |
+| `PAKON_OEM_CNA=1` | the OEM CNA tone scale after the SBA (PSI 3; a Premium Color Path stage, off in Standard) |
+| `PAKON_OEM_FALLOFF=0` | no OEM lens falloff (PSI 3) |
+| `PAKON_PSI3_EBP=1` | PSI 2.4's EBP stages on PSI 3's colour render (an experiment; PSI 3 has no EBP for negatives) |
 | `PAKON_OEM_DICE=0`, `PAKON_DICE_DLL` | native dust removal / another DICE DLL |
 | `PAKON_EXPORT_THREADS` | frames exported at once |
 
@@ -1275,8 +1444,9 @@ to the core count while each fits in half the RAM (`workers_for`, budget
   bright-line interpolation, or the OEM's `CLEANING_REQUIRED` test), or
   refuse the calibration.
 - **SBA against OEM output**: no TLX reference scan of a strip we can
-  rescan yet; SCPLut, the OEM's analysis image size, per-strip Ansel rolls,
-  and the positive mode are not modelled.
+  rescan yet (the SCP stage is not checked against it either); the OEM's
+  analysis image size, per-strip Ansel rolls, and the
+  positive mode are not modelled.
 - **Ansel mode for B&W**: one `TLB.dll` path gives the balance mode word as
   1 for odd film types and 4 otherwise (so 4 for silver B&W and B&W C-41),
   another maps colour negative and both B&W types to 1/2/3 and positive to

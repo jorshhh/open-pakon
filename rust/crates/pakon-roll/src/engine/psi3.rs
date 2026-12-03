@@ -1,12 +1,15 @@
-//! PSI 3.x: the Kodak Ansel scene balance and PSI 3's `rpd.pf`. Sliders act on the RPD image before the
+//! PSI 3.x: the Kodak Ansel scene balance (with its SCP stage; `PAKON_OEM_CNA=1` adds each frame's CNA tone scale, a Premium Color Path stage) and PSI 3's `rpd.pf`
+//! (followed by PSI 2.4's EBP stages when `PAKON_PSI3_EBP=1`: an experiment, PSI 3 itself runs no EBP on
+//! colour negative). Sliders act on the RPD image before the
 //! table; the render is the table render. Needs the unit's EEPROM archive.
 
 use ndarray::ArrayView3;
 use pakon_image::colour::Adjust;
-use pakon_image::ebp::HqParams;
+use pakon_image::ebp::{self, Gamma, HqParams};
+use pakon_image::psi24;
 
 use super::{render_table, Engine, Rendered, SceneBalance};
-use crate::{sba_shifts, Env, ExportRequest, Oem, Renderer};
+use crate::{sba_shifts, Env, ExportRequest, Oem, Picture16Owned, Renderer};
 
 pub(crate) struct Psi3;
 
@@ -27,15 +30,34 @@ impl Engine for Psi3 {
         pakon_image::RPD_TABLE_U8
     }
 
+    fn falloff(&self, env: &Env) -> Option<pakon_image::colour::Falloff> {
+        crate::lens_falloff(env)
+    }
+
     fn balance_on(&self, env: &Env) -> bool {
         env.sba_on()
     }
 
     fn balance(&self, env: &Env, req: &ExportRequest, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Option<&[ArrayView3<u16>]>) -> SceneBalance {
-        SceneBalance { shifts: sba_shifts(env, crops, oem, roll, req.sba_dpi.as_deref(), req.scene_dmin), scp_luts: None }
+        match sba_shifts(env, crops, oem, roll, req.sba_dpi.as_deref(), req.scene_dmin) {
+            Some(b) => SceneBalance { shifts: Some(b.shifts), scp_luts: b.scp, tones: b.tones },
+            None => SceneBalance::default(),
+        }
     }
 
+    /// The table render; with `PAKON_PSI3_EBP=1`, PSI 2.4's EBP stages on its colour output (decisions from
+    /// the picture rendered, so a shrunk preview's gamma is capped as PSI 2.4's previews are).
     fn render(&self, r: &Renderer, o: &Oem, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>, _decisions: Option<&HqParams>) -> Result<Rendered, String> {
-        render_table(r, o, i, part, adj)
+        let (pos, u8s) = render_table(r, o, i, part, adj)?;
+        match pos {
+            Picture16Owned::Rgb(mut img) if r.psi3_ebp => {
+                let (h, w, _) = img.dim();
+                let gamma = Gamma::Auto { cap: psi24::GAMMA_CAP };
+                ebp::apply_to_srgb16(img.as_slice_mut().ok_or("render not contiguous")?, w, h, gamma);
+                let u8s = img.mapv(|v| ((v as u32 + 128) / 257) as u8);
+                Ok((Picture16Owned::Rgb(img), u8s))
+            }
+            pos => Ok((pos, u8s)),
+        }
     }
 }

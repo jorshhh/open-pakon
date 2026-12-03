@@ -13,6 +13,9 @@ read as-is; nothing here is modified.
 | `ansel/sba/SbaDPI/sba.map` | Selects the `.dpi` by source type and DX code | DPI selection |
 | `ansel/sba/Pcode/pcode-dls_1.7` | SBA parameter tables (binary) | Decoded by the DLL's `SbaDecodePcode` |
 | `ansel/sba/Sfs/sfsTable35` | Subject-failure-suppression hue table (35 mm) | Built by the DLL's `Makesfs` |
+| `ansel/cna/ansel-cna-default-default.dpi` | The CNA tone scale's parameters | `AnsCnaCapabilityImpl` analysis after the scene balance (Premium Color Path only; `PAKON_OEM_CNA=1`) |
+| `ansel/falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi` | The lens falloff for 35 mm colour negative | PSI 3's falloff after the scene balance (`PAKON_OEM_FALLOFF=0` turns it off) |
+| `ansel/SCPLut/SCPLut-scanner-prod-gen-default-default-default.dpi` | The SCP stage's parameters (the OEM's only SCP file) | `SbaBuildSCPLuts` before the scene balance (`PAKON_OEM_SCP=0` turns it off) |
 | `ansel/common/common-ProdCodeTable.dpi` | DX product/generation code → ISO, with a product-line label per product (revised to 2006) | Film name and ISO in the exports' metadata (`rust/crates/pakon-image/src/film.rs`) |
 
 | `psi24/PakonIMAu.dll` | PSI 2.4's build of the colour engine (KCDFS), 32-bit x86 | Its plain-C KCDFS scene balance and SCP LUTs, run under emulation (`rust/crates/pakon-oem/src/kcdfs.rs`) |

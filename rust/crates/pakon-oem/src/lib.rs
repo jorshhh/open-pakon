@@ -4,6 +4,7 @@
 //! (`oem/PakonIMAu.dll`), 32-bit x86 run in an emulator with stubbed imports.
 //! Running them is for interoperability; the DLLs stay as shipped.
 
+pub mod cna;
 pub mod dice;
 mod emu;
 pub mod kcdfs;
