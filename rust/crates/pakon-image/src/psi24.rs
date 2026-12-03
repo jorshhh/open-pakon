@@ -26,15 +26,28 @@ pub struct Tables {
     pub cmm: Table,
     /// `cmm` in linear light, with the nodes the sRGB clip cut at 0 extended below 0 ([`linear_with_cliff`])
     pub cmm_lin: Table,
-    /// per node and channel: 1 where the node is clipped to 0 or next to such a node, else 0 (a table so
-    /// that the weight is interpolated and therefore continuous across cells)
-    pub cliff_w: Table,
     /// type 1 (u8), the DLL's 8-bit output
     pub cmm8: Table,
     /// `cmm8` in linear light; nodes the u8 table rounds to 0 take the type-5 table's (signed) linear value,
     /// capped at 0, so a node that is only rounded down is not mistaken for a clipped one
     pub cmm8_lin: Table,
+    /// Per node: `cmm8`'s R, G, B bytes and the clip-edge weights ([`cliff_weights`]: per channel 1 where the
+    /// node is clipped to 0 or next to such a node, else 0, interpolated so the weight is continuous across
+    /// cells) as bits (bit c for channel c), so the per-pixel lookup reads 4 bytes per corner (1 MB in all)
+    /// instead of two 3.3 MB f32 tables.
+    packed8: Vec<[u8; 4]>,
 }
+
+/// `b as f32 / 255.0` as f64: what `cmm8`'s entries are, as `Table::lookup_tetra` reads them.
+static U8_F64: [f64; 256] = {
+    let mut t = [0f64; 256];
+    let mut b = 0;
+    while b < 256 {
+        t[b] = (b as f32 / 255.0f32) as f64;
+        b += 1;
+    }
+    t
+};
 
 pub fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
@@ -47,12 +60,22 @@ pub fn tables() -> &'static Tables {
             n: cmm8.n,
             data: cmm8.data.iter().zip(&cmm_lin.data).map(|(&v, &l)| if v > 0.0 { srgb_to_lin(v) } else { l.min(0.0) }).collect(),
         };
+        let packed8 = (0..65 * 65 * 65)
+            .map(|k| {
+                let bits = (0..3).fold(0u8, |m, c| {
+                    let w = cliff_w.data[3 * k + c];
+                    assert!(w == 0.0 || w == 1.0, "cliff weights are 0 or 1");
+                    m | (u8::from(w == 1.0) << c)
+                });
+                [CMM65_U8[3 * k], CMM65_U8[3 * k + 1], CMM65_U8[3 * k + 2], bits]
+            })
+            .collect();
         Tables {
             cmm,
             cmm_lin,
-            cliff_w,
             cmm8,
             cmm8_lin,
+            packed8,
         }
     })
 }
@@ -148,32 +171,108 @@ const CLIFF_SKIP: f32 = 0.5;
 /// linear-light interpolation ([`linear_with_cliff`]) around the 0-clip edge.
 #[inline]
 pub fn cmm_float(rpd: [f32; 3], cliff: bool) -> [f32; 3] {
-    let t = tables();
-    blend_cliff(&t.cmm, &t.cmm_lin, &t.cliff_w, rpd, cliff)
+    cmm_float_in(tables(), rpd, cliff)
 }
 
 /// The same lookup on the DLL's 8-bit table (type 1), 0..1 (not yet rounded).
 #[inline]
 pub fn cmm8_float(rpd: [f32; 3], cliff: bool) -> [f32; 3] {
-    let t = tables();
-    blend_cliff(&t.cmm8, &t.cmm8_lin, &t.cliff_w, rpd, cliff)
+    cmm8_float_in(tables(), rpd, cliff)
+}
+
+/// The cell of a 65^3 grid lookup as [`Table::lookup_tetra`] walks it: the 4 corner nodes in walk order and
+/// the 3 weights. Worked out once per pixel and shared by the tables on that grid.
+struct Tetra {
+    node: [usize; 4],
+    wgt: [f64; 3],
+}
+
+/// [`Table::lookup_tetra`]'s cell and weights for `x01` on an `n`-node grid (the same float operations, and
+/// the same NaN-safe compare-and-swaps).
+#[inline]
+#[allow(clippy::neg_cmp_op_on_partial_ord)]
+fn tetra(n: usize, x01: [f32; 3]) -> Tetra {
+    let mut i = [0usize; 3];
+    let mut fr = [0f64; 3];
+    for c in 0..3 {
+        let f = x01[c].clamp(0.0, 1.0) * (n - 1) as f32;
+        let k = (f as i32).min(n as i32 - 2);
+        i[c] = k as usize;
+        fr[c] = f as f64 - k as f64;
+    }
+    let mut ord = [0usize, 1, 2];
+    if !(fr[ord[0]] >= fr[ord[1]]) {
+        ord.swap(0, 1);
+    }
+    if !(fr[ord[1]] >= fr[ord[2]]) {
+        ord.swap(1, 2);
+    }
+    if !(fr[ord[0]] >= fr[ord[1]]) {
+        ord.swap(0, 1);
+    }
+    let stride = [n * n, n, 1];
+    let mut node = [(i[0] * n + i[1]) * n + i[2]; 4];
+    for k in 0..3 {
+        node[k + 1] = node[k] + stride[ord[k]];
+    }
+    Tetra { node, wgt: [fr[ord[0]], fr[ord[1]], fr[ord[2]]] }
+}
+
+/// `v(corner, channel)` interpolated over `t`, in [`Table::lookup_tetra`]'s order of operations, so the
+/// result is bit-identical to a lookup in a table holding those values.
+#[inline]
+fn tetra_eval(t: &Tetra, v: impl Fn(usize, usize) -> f64) -> [f32; 3] {
+    std::array::from_fn(|c| {
+        let p: [f64; 4] = std::array::from_fn(|k| v(k, c));
+        let mut acc = p[0];
+        for k in 0..3 {
+            acc += t.wgt[k] * (p[k + 1] - p[k]);
+        }
+        acc as f32
+    })
 }
 
 #[inline]
-fn blend_cliff(plain: &Table, lin: &Table, wt: &Table, rpd: [f32; 3], cliff: bool) -> [f32; 3] {
+fn cmm_float_in(t: &Tables, rpd: [f32; 3], cliff: bool) -> [f32; 3] {
     let x01 = [rpd[0] / 4095.0, rpd[1] / 4095.0, rpd[2] / 4095.0];
-    let mut s = plain.lookup_tetra(x01);
+    let tt = tetra(t.cmm.n, x01);
+    let s = tetra_eval(&tt, |k, c| t.cmm.data[3 * tt.node[k] + c] as f64);
     if !cliff {
         return s;
     }
-    // Blend to the linear-light interpolation by the interpolated clip-edge indicator: continuous over the
-    // whole cube, so there is no jump across cell faces (a per-cell switch left up to 7.8 levels).
-    if s.iter().any(|&v| v < CLIFF_SKIP) {
-        let w = wt.lookup_tetra(x01);
+    blend_cliff(&tt, || tt.node.map(|k| t.packed8[k][3]), &t.cmm_lin, s)
+}
+
+#[inline]
+fn cmm8_float_in(t: &Tables, rpd: [f32; 3], cliff: bool) -> [f32; 3] {
+    let x01 = [rpd[0] / 4095.0, rpd[1] / 4095.0, rpd[2] / 4095.0];
+    let tt = tetra(65, x01);
+    let px = tt.node.map(|k| t.packed8[k]);
+    let s = tetra_eval(&tt, |k, c| U8_F64[px[k][c] as usize]);
+    if !cliff {
+        return s;
+    }
+    blend_cliff(&tt, || px.map(|p| p[3]), &t.cmm8_lin, s)
+}
+
+/// Blend `s` (the plain lookup) to the linear-light interpolation `lin` by the interpolated clip-edge
+/// indicator (`bits`: the corners' clip-edge bits, read only for a pixel near the edge): continuous over the whole cube, so there is no jump across
+/// cell faces (a per-cell switch left up to 7.8 levels). A channel whose weight is exactly 0 keeps `s`, as
+/// `(1 - 0) * s + 0 * x` (x finite, >= 0) does; with no bit set on any corner every weight is 0.
+#[inline]
+fn blend_cliff(tt: &Tetra, bits: impl FnOnce() -> [u8; 4], lin: &Table, mut s: [f32; 3]) -> [f32; 3] {
+    if !s.iter().any(|&v| v < CLIFF_SKIP) {
+        return s;
+    }
+    let bits = bits();
+    if (bits[0] | bits[1] | bits[2] | bits[3]) != 0 {
+        let w = tetra_eval(tt, |k, c| if bits[k] >> c & 1 != 0 { 1.0 } else { 0.0 });
         if w.iter().any(|&v| v > 0.0) {
-            let l = lin.lookup_tetra(x01);
+            let l = tetra_eval(tt, |k, c| lin.data[3 * tt.node[k] + c] as f64);
             for c in 0..3 {
-                s[c] = (1.0 - w[c]) * s[c] + w[c] * lin_to_srgb(l[c].max(0.0));
+                if w[c] != 0.0 {
+                    s[c] = (1.0 - w[c]) * s[c] + w[c] * lin_to_srgb(l[c].max(0.0));
+                }
             }
         }
     }
@@ -201,40 +300,64 @@ fn q8(v: f32) -> u16 {
 /// through the sampled Kodak CMM, rounded to 8 bit. `psi24_stage`/analysis code compares this with the
 /// real `s0` dumps.
 pub fn pre_ebp(rpd: &[Vec<f32>]) -> Planes {
-    pre_ebp_planes(rpd, false).0
+    pre_ebp_planes(rpd, None, true, false).0.unwrap()
 }
 
-/// [`pre_ebp`] plus, when `float` is set, the same image from the type-5 table without rounding
-/// (0..255 scale), for the HQ path.
-fn pre_ebp_planes(rpd: &[Vec<f32>], float: bool) -> (Planes, Option<FPlanes>) {
+/// [`pre_ebp`] of `base` with `off` added to each channel and clamped to 0..4095 first: the field the
+/// R / G / B + brightness sliders make (the last step of `colour::rpd_field`, `(v + off).clamp(0, 4095)`), so
+/// equal bit for bit to [`pre_ebp`] of that field, without building it.
+pub fn pre_ebp_shifted(base: &[Vec<f32>], off: [f32; 3]) -> Planes {
+    pre_ebp_planes(base, Some(off), true, false).0.unwrap()
+}
+
+/// The CMM pass over `rpd` (each sample shifted by `off` and clamped first, when given): the 8-bit planes
+/// entering EBP when `q8_on` ([`pre_ebp`]), and the same image from the type-5 table without rounding (0..255
+/// scale) when `f_on`, for the HQ path.
+fn pre_ebp_planes(rpd: &[Vec<f32>], off: Option<[f32; 3]>, q8_on: bool, f_on: bool) -> (Option<Planes>, Option<FPlanes>) {
     let h = rpd.len();
     let w = if h > 0 { rpd[0].len() / 3 } else { 0 };
-    let mut q = Planes::new(w, h);
-    let mut f = float.then(|| FPlanes { w, h, p: std::array::from_fn(|_| vec![0f32; w * h]) });
+    let mut q = q8_on.then(|| Planes::new(w, h));
+    let mut f = f_on.then(|| FPlanes { w, h, p: std::array::from_fn(|_| vec![0f32; w * h]) });
     if w == 0 {
         return (q, f);
     }
-    let [qr, qg, qb] = &mut q.p;
-    let rows = qr.par_chunks_mut(w).zip(qg.par_chunks_mut(w)).zip(qb.par_chunks_mut(w));
-    match f.as_mut() {
-        None => rows.enumerate().for_each(|(y, ((qr, qg), qb))| {
-            for x in 0..w {
-                let s8 = cmm8_float([rpd[y][3 * x], rpd[y][3 * x + 1], rpd[y][3 * x + 2]], true);
-                (qr[x], qg[x], qb[x]) = (q8(s8[0]), q8(s8[1]), q8(s8[2]));
-            }
-        }),
-        Some(f) => {
-            let [fr, fg, fb] = &mut f.p;
-            rows.zip(fr.par_chunks_mut(w).zip(fg.par_chunks_mut(w)).zip(fb.par_chunks_mut(w))).enumerate().for_each(|(y, (((qr, qg), qb), ((fr, fg), fb)))| {
-                for x in 0..w {
-                    let s = cmm_float([rpd[y][3 * x], rpd[y][3 * x + 1], rpd[y][3 * x + 2]], true);
-                    let s8 = cmm8_float([rpd[y][3 * x], rpd[y][3 * x + 1], rpd[y][3 * x + 2]], true);
-                    (qr[x], qg[x], qb[x]) = (q8(s8[0]), q8(s8[1]), q8(s8[2]));
-                    (fr[x], fg[x], fb[x]) = ((s[0] * 255.0).clamp(0.0, 255.0), (s[1] * 255.0).clamp(0.0, 255.0), (s[2] * 255.0).clamp(0.0, 255.0));
-                }
-            });
+    let t = tables();
+    let mut q_rows: Vec<Option<[&mut [u16]; 3]>> = match q.as_mut() {
+        Some(q) => {
+            let [r, g, b] = &mut q.p;
+            r.chunks_mut(w).zip(g.chunks_mut(w)).zip(b.chunks_mut(w)).map(|((r, g), b)| Some([r, g, b])).collect()
         }
-    }
+        None => (0..h).map(|_| None).collect(),
+    };
+    let mut f_rows: Vec<Option<[&mut [f32]; 3]>> = match f.as_mut() {
+        Some(f) => {
+            let [r, g, b] = &mut f.p;
+            r.chunks_mut(w).zip(g.chunks_mut(w)).zip(b.chunks_mut(w)).map(|((r, g), b)| Some([r, g, b])).collect()
+        }
+        None => (0..h).map(|_| None).collect(),
+    };
+    q_rows.par_iter_mut().zip(f_rows.par_iter_mut()).enumerate().for_each(|(y, (qrow, frow))| {
+        let row = &rpd[y];
+        for x in 0..w {
+            let mut p = [row[3 * x], row[3 * x + 1], row[3 * x + 2]];
+            if let Some(o) = off {
+                p = std::array::from_fn(|c| (p[c] + o[c]).clamp(0.0, 4095.0));
+            }
+            if let Some(qr) = qrow {
+                let s8 = cmm8_float_in(t, p, true);
+                for c in 0..3 {
+                    qr[c][x] = q8(s8[c]);
+                }
+            }
+            if let Some(fr) = frow {
+                let s = cmm_float_in(t, p, true);
+                for c in 0..3 {
+                    fr[c][x] = (s[c] * 255.0).clamp(0.0, 255.0);
+                }
+            }
+        }
+    });
+    drop((q_rows, f_rows));
     (q, f)
 }
 
@@ -270,8 +393,8 @@ pub fn render_hq_f32_with(rpd: &[Vec<f32>], gamma: Gamma, opts: HqOptions) -> (V
     if w == 0 {
         return (vec![], 0, h, 1.0);
     }
-    let (mut q, f) = pre_ebp_planes(rpd, true);
-    let mut f = f.unwrap();
+    let (q, f) = pre_ebp_planes(rpd, None, true, true);
+    let (mut q, mut f) = (q.unwrap(), f.unwrap());
     let params = ebp::hq_params(&mut q, gamma);
     drop(q);
     ebp::hq_apply(&mut f, &params, opts);
@@ -319,7 +442,17 @@ pub fn apply_contrast(img: &mut Array3<u16>, c: i32) {
 /// them from the full-resolution frame, because the estimators (above all Gamma's edge statistic) depend
 /// on the grain, which a shrunk copy no longer has.
 pub fn hq_decisions(rpd: &[Vec<f32>], gamma: Gamma) -> ebp::HqParams {
-    let mut q = pre_ebp_planes(rpd, false).0;
+    let mut q = pre_ebp(rpd);
+    ebp::hq_params_fast(&mut q, gamma)
+}
+
+/// [`hq_decisions`] of `base` shifted by `off` ([`pre_ebp_shifted`]): the decisions for a slider setting
+/// from the frame's unshifted field, bit-identical to building the shifted field first.
+pub fn hq_decisions_shifted(base: &[Vec<f32>], off: Option<[f32; 3]>, gamma: Gamma) -> ebp::HqParams {
+    let mut q = match off {
+        Some(o) => pre_ebp_shifted(base, o),
+        None => pre_ebp(base),
+    };
     ebp::hq_params_fast(&mut q, gamma)
 }
 
@@ -331,7 +464,8 @@ pub fn render_hq_given(rpd: &[Vec<f32>], params: &ebp::HqParams) -> Array3<u16> 
     if w == 0 {
         return out;
     }
-    let mut f = pre_ebp_planes(rpd, true).1.unwrap();
+    // the 8-bit planes are only for making decisions, which are given: the type-5 pass alone
+    let mut f = pre_ebp_planes(rpd, None, false, true).1.unwrap();
     ebp::hq_apply(&mut f, params, HqOptions::default());
     out.axis_iter_mut(ndarray::Axis(0)).into_par_iter().enumerate().for_each(|(y, mut orow)| {
         for x in 0..w {
@@ -526,7 +660,7 @@ mod tests {
         for kind in 0..3 {
             let rpd = synth(kind);
             let gm = Gamma::Auto { cap: GAMMA_CAP };
-            let mut q = pre_ebp_planes(&rpd, false).0;
+            let mut q = pre_ebp(&rpd);
             let d = ebp::hq_params(&mut q, gm);
             assert_eq!(render_hq_given(&rpd, &d), render_hq(&rpd, gm).0, "field {kind}");
         }
@@ -540,7 +674,7 @@ mod tests {
         for kind in 0..3 {
             let rpd = synth(kind);
             let gm = Gamma::Auto { cap: GAMMA_CAP };
-            let mut q = pre_ebp_planes(&rpd, false).0;
+            let mut q = pre_ebp(&rpd);
             let e = ebp::hq_params(&mut q, gm);
             let f = hq_decisions(&rpd, gm);
             darkest = darkest.min(e.bp_mean);

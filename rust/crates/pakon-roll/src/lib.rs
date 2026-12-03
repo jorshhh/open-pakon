@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 use ndarray::{s, Array2, Array3, ArrayView2, ArrayView3, Axis};
 use ndarray_npy::{ViewNpyExt, WriteNpyExt};
@@ -849,19 +849,24 @@ struct Lru<K, V> {
     cap: usize,
 }
 
-impl<K: std::hash::Hash + Eq + Copy, V: Copy> Lru<K, V> {
+impl<K: std::hash::Hash + Eq + Copy, V: Clone> Lru<K, V> {
     fn new(cap: usize) -> Self {
         Lru { map: HashMap::new(), order: std::collections::VecDeque::new(), cap }
     }
 
     /// The value of `k`, which becomes the most recently used.
     fn get(&mut self, k: &K) -> Option<V> {
-        let v = *self.map.get(k)?;
+        let v = self.map.get(k)?.clone();
         if let Some(p) = self.order.iter().position(|o| o == k) {
             self.order.remove(p);
             self.order.push_back(*k);
         }
         Some(v)
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
     }
 
     /// Store `v` under `k` (two threads may compute the same key: the second one only overwrites).
@@ -875,6 +880,62 @@ impl<K: std::hash::Hash + Eq + Copy, V: Copy> Lru<K, V> {
             }
         }
     }
+}
+
+/// The keys some thread is computing right now, so a second thread that misses the same key waits for the
+/// first one's result instead of computing it again ([`cached`]).
+struct InFlight<K> {
+    keys: Mutex<std::collections::HashSet<K>>,
+    done: Condvar,
+}
+
+/// A key claimed in an [`InFlight`]: released, and the threads waiting on it woken, when dropped (also when the
+/// computation fails or panics, so nobody waits forever).
+struct Claim<'a, K: std::hash::Hash + Eq + Copy> {
+    of: &'a InFlight<K>,
+    key: K,
+}
+
+impl<K: std::hash::Hash + Eq + Copy> InFlight<K> {
+    fn new() -> Self {
+        InFlight { keys: Mutex::new(std::collections::HashSet::new()), done: Condvar::new() }
+    }
+
+    /// Wait while another thread holds `key`, then claim it.
+    fn claim(&self, key: K) -> Claim<'_, K> {
+        let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        while keys.contains(&key) {
+            keys = self.done.wait(keys).unwrap_or_else(|e| e.into_inner());
+        }
+        keys.insert(key);
+        Claim { of: self, key }
+    }
+}
+
+impl<K: std::hash::Hash + Eq + Copy> Drop for Claim<'_, K> {
+    fn drop(&mut self) {
+        self.of.keys.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        self.of.done.notify_all();
+    }
+}
+
+/// `k`'s value in `cache`, else `compute`d and kept. Threads that miss the same key at once compute it once:
+/// the others wait for that result (and compute it themselves only if it failed). No lock is held while
+/// computing.
+fn cached<K: std::hash::Hash + Eq + Copy, V: Clone, E>(cache: &Mutex<Lru<K, V>>, busy: &InFlight<K>, k: K, compute: impl FnOnce() -> Result<V, E>) -> Result<V, E> {
+    let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = lock().get(&k) {
+        return Ok(v);
+    }
+    let _claim = busy.claim(k);
+    // the thread this one waited for kept it before releasing the key, so this finds it (unless that one
+    // failed, or the value was already dropped from a small cache)
+    if let Some(v) = lock().get(&k) {
+        return Ok(v);
+    }
+    let v = compute()?;
+    lock().insert(k, v.clone());
+    Ok(v)
 }
 
 impl Renderer {
@@ -983,10 +1044,20 @@ impl Renderer {
     }
 
     /// The EBP decisions of frame `i`'s full-resolution `part` (None when this render has no EBP), for
-    /// previews of the same frame ([`Renderer::render_with`]).
+    /// previews of the same frame ([`Renderer::render_with`]). The previewer goes through
+    /// [`Renderer::psi24_decisions_from`] with a kept field instead; this is its reference.
+    #[cfg(test)]
     fn psi24_decisions(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>) -> Option<pakon_image::ebp::HqParams> {
         let field = self.psi24_field(i, part, adj)?;
         Some(pakon_image::psi24::hq_decisions(&field, pakon_image::ebp::Gamma::Auto { cap: pakon_image::psi24::GAMMA_CAP }))
+    }
+
+    /// [`Renderer::psi24_decisions`] from `base`, the frame's field with no adjustment
+    /// (`psi24_field(i, part, None)`), and `adj`'s red / green / blue + brightness offsets (`adj` holds nothing
+    /// else, see [`Previewer::decisions_for`]): the offsets are the last step of the field, added while the CMM
+    /// reads it, so this gives the same decisions bit for bit without a shifted copy of the field.
+    fn psi24_decisions_from(&self, base: &[Vec<f32>], adj: Option<&Adjust>) -> pakon_image::ebp::HqParams {
+        pakon_image::psi24::hq_decisions_shifted(base, adj.map(|a| a.offsets()), pakon_image::ebp::Gamma::Auto { cap: pakon_image::psi24::GAMMA_CAP })
     }
 
     /// [`Renderer::render`], with the EBP decisions taken from `decisions` when given (and the render has EBP).
@@ -1209,6 +1280,21 @@ type BigCrop = (usize, usize, std::sync::Arc<Array3<u16>>);
 /// few more for paging back and forth (~9 MB each at Base 16, factor 2).
 const BIG_KEPT: usize = 8;
 
+/// PSI 2.4: full-resolution RPD fields kept by the previewer, one per frame (~72 MB each as f32, about twice
+/// that for a panorama): 2 with 8 GB of RAM or less (or unknown), 3 under 16 GB, 4 from 16 GB (a 2x2 view
+/// then cycles through its frames without reading them again). Linux and Windows report a 16 GB machine as
+/// ~15.3-15.8 GiB (firmware and GPU carve-outs), hence the 15 GiB threshold.
+fn fields_kept(ram: Option<u64>) -> usize {
+    match ram {
+        Some(r) if r >= 15 << 30 => 4,
+        Some(r) if r > 8 << 30 => 3,
+        _ => 2,
+    }
+}
+
+/// A frame's full-resolution RPD field (rows of interleaved R, G, B), shared between threads.
+type Field = std::sync::Arc<Vec<Vec<f32>>>;
+
 /// Renders of the export's frames, for adjusting them live: the crops
 /// shrunk once, the scene balance of the roll worked out once, then any
 /// frame rendered with any adjustment in milliseconds. No dust removal.
@@ -1229,6 +1315,12 @@ pub struct Previewer {
     /// than the export.
     /// At most [`DECISIONS_KEPT`], least recently used dropped first.
     decisions: Mutex<Lru<(usize, Adjust), Option<pakon_image::ebp::HqParams>>>,
+    /// The (frame, adjustment) decisions being computed right now.
+    decisions_busy: InFlight<(usize, Adjust)>,
+    /// PSI 2.4: each frame's full-resolution RPD field before the slider offsets (density, matrix, SCP LUT
+    /// and KCDFS shift: the slow part, and the ribbon read), for the last [`fields_kept`] frames.
+    fields: Mutex<Lru<usize, Option<Field>>>,
+    fields_busy: InFlight<usize>,
 }
 
 /// The previews of `req`'s frames.
@@ -1267,6 +1359,9 @@ pub fn previewer(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> 
         big: Mutex::new(Vec::new()),
         base_k: rot_k(req.rotate),
         decisions: Mutex::new(Lru::new(DECISIONS_KEPT)),
+        decisions_busy: InFlight::new(),
+        fields: Mutex::new(Lru::new(fields_kept(total_ram()))),
+        fields_busy: InFlight::new(),
     })
 }
 
@@ -1276,6 +1371,13 @@ impl Previewer {
     }
     pub fn is_empty(&self) -> bool {
         self.small.is_empty()
+    }
+
+    /// Drop the full-resolution fields and the larger crops kept for previews (an export is about to need the
+    /// memory); they are made again when a preview asks for them.
+    pub fn release_kept(&self) {
+        self.fields.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.big.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Frame `i`'s negative with its long side at `px` or under: the kept
@@ -1324,18 +1426,24 @@ impl Previewer {
         let adj = adj.as_ref();
         let key = (i, adj.copied().unwrap_or_default());
         // A decision is ~160 bytes: keep many, and drop the least recently used first (a settled frame stays
-        // while drag steps age out).
-        if let Some(d) = self.decisions.lock().unwrap().get(&key) {
-            return Ok(d);
-        }
-        let (a, b) = self.rows[i];
-        let npy = Npy::open(&self.ribbon)?;
-        let rgb = npy.view3()?;
-        let full = rgb.slice(s![a..b, .., ..]);
-        let part = Orient::default().apply(full, self.base_k).as_standard_layout().into_owned();
-        let d = self.renderer.psi24_decisions(i, part.view(), adj);
-        self.decisions.lock().unwrap().insert(key, d);
-        Ok(d)
+        // while drag steps age out). The main pane and the filmstrip ask for the same key at once: one computes.
+        cached(&self.decisions, &self.decisions_busy, key, || {
+            let Some(base) = self.field_for(i)? else { return Ok(None) };
+            Ok(Some(self.renderer.psi24_decisions_from(&base, adj)))
+        })
+    }
+
+    /// Frame `i`'s full-resolution PSI 2.4 RPD field with no adjustment, which [`Previewer::decisions_for`]
+    /// shifts by the sliders' offsets: read from the ribbon once per frame (while kept).
+    fn field_for(&self, i: usize) -> Result<Option<Field>, String> {
+        cached(&self.fields, &self.fields_busy, i, || {
+            let (a, b) = self.rows[i];
+            let npy = Npy::open(&self.ribbon)?;
+            let rgb = npy.view3()?;
+            let full = rgb.slice(s![a..b, .., ..]);
+            let part = Orient::default().apply(full, self.base_k).as_standard_layout().into_owned();
+            Ok(self.renderer.psi24_field(i, part.view(), None).map(std::sync::Arc::new))
+        })
     }
 
     /// Frame `i` (0-based) rendered with `adj` and `orient`, its long side
@@ -1377,6 +1485,177 @@ mod tests {
         c.insert(3, 30); // drops 1, the least recently used
         assert_eq!((c.get(&1), c.get(&0), c.get(&2), c.get(&3)), (None, Some(0), Some(20), Some(30)));
         assert_eq!((c.map.len(), c.order.len()), (3, 3));
+    }
+
+    /// A second thread that misses a key the first one is computing waits for that result (no second
+    /// compute); when the first one fails or panics, the second computes it itself instead of waiting forever.
+    #[test]
+    fn cached_computes_a_key_once_for_threads_that_miss_it_at_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::sync::mpsc;
+        use std::time::Duration;
+        // how the first computation ends: 0 its value, 1 an error, 2 a panic
+        for ending in 0..3 {
+            let (cache, busy, calls) = (Mutex::new(Lru::new(4)), InFlight::new(), AtomicUsize::new(0));
+            let (cache, busy, calls) = (&cache, &busy, &calls);
+            let (started_tx, started_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            std::thread::scope(|s| {
+                let first = s.spawn(move || {
+                    cached(cache, busy, 7, || {
+                        calls.fetch_add(1, SeqCst);
+                        started_tx.send(()).unwrap();
+                        go_rx.recv().unwrap();
+                        match ending {
+                            0 => Ok(70),
+                            1 => Err("failed".to_string()),
+                            _ => panic!("first computation panics (expected by the test)"),
+                        }
+                    })
+                });
+                started_rx.recv().unwrap();
+                let second = s.spawn(move || {
+                    cached(cache, busy, 7, || {
+                        calls.fetch_add(1, SeqCst);
+                        Ok::<i32, String>(71)
+                    })
+                });
+                // the second one waits on the key, it does not compute
+                std::thread::sleep(Duration::from_millis(200));
+                assert!(!second.is_finished(), "ending {ending}: the second request did not wait");
+                assert_eq!(calls.load(SeqCst), 1);
+                go_tx.send(()).unwrap();
+                let first = first.join();
+                let second = second.join().expect("the second request returns");
+                match ending {
+                    0 => {
+                        assert_eq!(first.unwrap(), Ok(70));
+                        assert_eq!((second, calls.load(SeqCst)), (Ok(70), 1));
+                    }
+                    1 => {
+                        assert_eq!(first.unwrap(), Err("failed".to_string()));
+                        assert_eq!((second, calls.load(SeqCst)), (Ok(71), 2));
+                    }
+                    _ => {
+                        assert!(first.is_err());
+                        assert_eq!((second, calls.load(SeqCst)), (Ok(71), 2));
+                    }
+                }
+            });
+            assert!(busy.keys.lock().unwrap().is_empty(), "ending {ending}: a key is left claimed");
+            // and now it is kept
+            assert_eq!(cached(cache, busy, 7, || Err("not again".to_string())), Ok(if ending == 0 { 70 } else { 71 }));
+        }
+    }
+
+    /// A PSI 2.4 renderer on made-up OEM data (a curved matrix, SCP LUTs, per-frame KCDFS shifts), enough
+    /// to run its field and decisions.
+    fn psi24_test_renderer(frames: usize) -> Renderer {
+        let mut negmat: Matrix = [[0.0; 10]; 3];
+        for c in 0..3 {
+            negmat[c][c] = 0.55 + 0.05 * c as f32;
+            negmat[c][(c + 1) % 3] = -0.04;
+            negmat[c][3 + c] = 0.000_02;
+            negmat[c][9] = -600.0 + 150.0 * c as f32;
+        }
+        let mut scp = Box::new([[0u16; 4096]; 3]);
+        for c in 0..3 {
+            for (i, v) in scp[c].iter_mut().enumerate() {
+                let x = i as f64 / 4095.0;
+                *v = (4095.0 * x.powf(0.8 + 0.1 * c as f64)).round() as u16;
+            }
+        }
+        let shifts = (0..frames).map(|i| [40.0 * i as f32 - 90.0, 25.5, 130.25 - 10.0 * i as f32]).collect();
+        Renderer {
+            engine: ColorEngine::Psi24,
+            grey: false,
+            base: [60000.0, 50000.0, 40000.0],
+            flare: None,
+            rpd_balance: None,
+            profiles: PathBuf::new(),
+            rpd_profile_name: ColorEngine::Psi24.rpd_profile_name(),
+            slide: None,
+            oem: Some(Oem { negmat, lut: colour::c41_lut(), table: Table::from_u8(52, ColorEngine::Psi24.rpd_table_bytes()).unwrap() }),
+            lut: colour::c41_lut(),
+            rpd_jpeg: None,
+            shifts: Some(shifts),
+            scp_smooth: Some(colour::smooth_scp(&scp, 9)),
+            scp_luts: Some(scp),
+            tables: Mutex::new(HashMap::new()),
+            srgb_tables: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The previewer's decisions, from a kept per-frame field shifted by the sliders, are bit-identical to
+    /// computing the field with the offsets in from the ribbon (what it did before), including offsets that
+    /// push the field into both clamps.
+    #[test]
+    fn psi24_decisions_from_a_kept_field_are_bit_identical() {
+        let (frame_h, cols, frames) = (140, 96, 2);
+        let ribbon = Array3::from_shape_fn((frame_h * frames, cols, 3), |(y, x, c)| {
+            // a gradient across the full raw range, with a hash for texture
+            let h = (y * 7919 + x * 104_729 + c * 1_299_709) % 9973;
+            (300 + (y * 230 + x * 410 + c * 3000) % 60000 + h) as u16
+        });
+        let dir = std::env::temp_dir().join(format!("pakon-roll-test-{}-psi24-fields", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("ribbon.npy");
+        write_npy(&path, &ribbon).unwrap();
+        let base_k = 1;
+        let p = Previewer {
+            renderer: psi24_test_renderer(frames),
+            ribbon: path.clone(),
+            rows: (0..frames).map(|i| (i * frame_h, (i + 1) * frame_h)).collect(),
+            cols,
+            small: (0..frames).map(|_| (std::sync::Arc::new(Array3::zeros((1, 1, 3))), 1)).collect(),
+            big: Mutex::new(Vec::new()),
+            base_k,
+            decisions: Mutex::new(Lru::new(DECISIONS_KEPT)),
+            decisions_busy: InFlight::new(),
+            fields: Mutex::new(Lru::new(2)),
+            fields_busy: InFlight::new(),
+        };
+        let adjs = [
+            None,
+            Some(Adjust { red: 100, ..Default::default() }),
+            Some(Adjust { red: 900, green: -40, blue: 3, brightness: 1000, ..Default::default() }),
+            Some(Adjust { red: -1000, green: -1000, blue: -1000, brightness: -1000, ..Default::default() }),
+            Some(Adjust { green: 7, brightness: -350, ..Default::default() }),
+            Some(Adjust { red: 50, brightness: -50, ..Default::default() }), // no offset at all
+        ];
+        for i in 0..frames {
+            let (a, b) = p.rows[i];
+            let part = Orient::default().apply(ribbon.slice(s![a..b, .., ..]), base_k).as_standard_layout().into_owned();
+            for adj in &adjs {
+                // decisions_for's key: the offsets alone
+                let folded = adj
+                    .map(|a| Adjust { red: a.red + a.brightness, green: a.green + a.brightness, blue: a.blue + a.brightness, ..Adjust::default() })
+                    .filter(|a| *a != Adjust::default());
+                // the 8-bit planes entering EBP, value for value: from the field with the offsets in, and from
+                // the unshifted field shifted while the CMM reads it
+                let direct = pakon_image::psi24::pre_ebp(&p.renderer.psi24_field(i, part.view(), folded.as_ref()).unwrap());
+                let base = p.renderer.psi24_field(i, part.view(), None).unwrap();
+                let shifted = match &folded {
+                    Some(f) => pakon_image::psi24::pre_ebp_shifted(&base, f.offsets()),
+                    None => pakon_image::psi24::pre_ebp(&base),
+                };
+                assert!(direct.p == shifted.p, "frame {i} {adj:?}: the 8-bit planes differ");
+                // and the decisions, through the previewer (kept field, cache) against the reference
+                let want = p.renderer.psi24_decisions(i, part.view(), folded.as_ref()).unwrap();
+                let got = p.decisions_for(i, adj.as_ref()).unwrap().unwrap();
+                assert_eq!(format!("{got:?}"), format!("{want:?}"), "frame {i} {adj:?}");
+                assert_eq!((got.gamma.to_bits(), got.nv.to_bits(), got.bp_mean.to_bits()), (want.gamma.to_bits(), want.nv.to_bits(), want.bp_mean.to_bits()));
+            }
+        }
+        // one field per frame, read once
+        assert_eq!(p.fields.lock().unwrap().map.len(), frames);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fields_kept_by_memory() {
+        let gb = |n: u64| Some(n << 30);
+        assert_eq!([None, gb(4), gb(8), gb(12), gb(15), gb(16), gb(64)].map(fields_kept), [2, 2, 2, 3, 4, 4, 4]);
     }
 
     #[test]

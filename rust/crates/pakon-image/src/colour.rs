@@ -249,8 +249,8 @@ impl Adjust {
         if self.contrast != 0 { (1000.0 + self.contrast as f64 / 2.0) as f32 } else { 0.0 }
     }
 
-    /// The red / green / blue + brightness offsets: `x 4096 / 4000` in f32.
-    fn offsets(&self) -> [f32; 3] {
+    /// The red / green / blue + brightness offsets: `x 4096 / 4000` in f32 (added to the RPD field last).
+    pub fn offsets(&self) -> [f32; 3] {
         [self.red, self.green, self.blue].map(|v| (v + self.brightness) as f32 * 4096.0f32 / 4000.0f32)
     }
 
