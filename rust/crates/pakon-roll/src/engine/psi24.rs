@@ -24,7 +24,7 @@ impl Engine for Psi24 {
     }
 
     fn about(&self) -> &'static str {
-        "Classic Pakon KCDFS colour and scene balance."
+        "Better for non traditional rolls like Phoenix or expired film."
     }
 
     fn rpd_profile(&self) -> &'static str {
