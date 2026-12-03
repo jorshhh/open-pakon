@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, Mutex, MutexGuard};
 
 use ndarray::{s, Array2, Array3, ArrayView2, ArrayView3, Axis};
 use ndarray_npy::{ViewNpyExt, WriteNpyExt};
@@ -27,6 +27,13 @@ mod engine;
 pub mod strips;
 use engine::Engine;
 pub use strips::StripInfo;
+
+/// `m`'s guard, also when a thread panicked holding it: the caches and key
+/// sets it guards stay consistent (a panic leaves at most an entry missing),
+/// so one failed render does not fail every later one.
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Progress: (step, fraction 0..1).
 pub type Progress<'a> = &'a (dyn Fn(&str, f64) + Sync);
@@ -277,20 +284,22 @@ impl Env {
     /// for `engine`. When no EEPROM archive is present, an engine with a
     /// generic matrix (PSI 2.4: `_ClientColNegMat.txt`) uses it, so offline
     /// `.raw` rolls still render; the others have no OEM path.
+    /// The unit's EEPROM archive decoded: None without one, `Err(dir)` when
+    /// it does not decode.
+    fn eeprom(&self) -> Option<Result<pakon_proto::eeprom::Eeprom, String>> {
+        let dir = self.eeprom_dir.as_ref()?;
+        let copies = pakon_proto::eeprom::load_dir(dir);
+        let e = pakon_proto::eeprom::decode(pakon_proto::eeprom::as_refs(&copies));
+        Some(if e.decodable { Ok(e) } else { Err(dir.display().to_string()) })
+    }
+
     pub fn oem_path_for(&self, engine: ColorEngine) -> Option<Oem> {
         let engine = engine.engine();
         if !self.profiles().join(engine.rpd_profile()).is_file() {
             return None;
         }
-        let negmat = match &self.eeprom_dir {
-            Some(dir) => {
-                let copies = pakon_proto::eeprom::load_dir(dir);
-                let e = pakon_proto::eeprom::decode(pakon_proto::eeprom::as_refs(&copies));
-                if !e.decodable {
-                    return None;
-                }
-                e.neg_matrix
-            }
+        let negmat = match self.eeprom() {
+            Some(e) => e.ok()?.neg_matrix,
             None => {
                 let m = engine.generic_neg_matrix()?;
                 // The generic matrix has different G/B cross terms from a real F135+ and moves
@@ -308,11 +317,8 @@ impl Env {
     pub fn adjustable(&self, engine: ColorEngine) -> bool {
         let engine = engine.engine();
         self.profiles().join(engine.rpd_profile()).is_file()
-            && match &self.eeprom_dir {
-                Some(dir) => {
-                    let copies = pakon_proto::eeprom::load_dir(dir);
-                    pakon_proto::eeprom::decode(pakon_proto::eeprom::as_refs(&copies)).decodable
-                }
+            && match self.eeprom() {
+                Some(e) => e.is_ok(),
                 None => engine.generic_neg_matrix().is_some(),
             }
     }
@@ -320,16 +326,9 @@ impl Env {
     /// The slide path: the unit's PosMatrix when its archive decodes, else
     /// the factory one (`_slide_path`).
     pub fn slide_path(&self) -> Result<slide::SlidePath, String> {
-        let posmat = match &self.eeprom_dir {
+        let posmat = match self.eeprom() {
             None => colour::pos_matrix_default(),
-            Some(dir) => {
-                let copies = pakon_proto::eeprom::load_dir(dir);
-                let e = pakon_proto::eeprom::decode(pakon_proto::eeprom::as_refs(&copies));
-                if !e.decodable {
-                    return Err(format!("no usable positive_matrix in {}", dir.display()));
-                }
-                e.pos_matrix
-            }
+            Some(e) => e.map_err(|dir| format!("no usable positive_matrix in {dir}"))?.pos_matrix,
         };
         slide::SlidePath::load(posmat, &self.profiles())
     }
@@ -752,6 +751,11 @@ pub fn adjust_from_json(v: &serde_json::Value) -> Option<Adjust> {
     a.clean()
 }
 
+/// `rgb`'s rows `[a, b)` for each of `rows`.
+fn row_views<'a>(rgb: ArrayView3<'a, u16>, rows: &[(usize, usize)]) -> Vec<ArrayView3<'a, u16>> {
+    rows.iter().map(|&(a, b)| rgb.slice_move(s![a..b, .., ..])).collect()
+}
+
 /// What `export_frames` takes (the prescan's meta plus the operator's
 /// boxes and choices).
 #[derive(Debug, Clone, Default)]
@@ -779,6 +783,21 @@ pub struct ExportRequest {
     pub orient: Option<Vec<Orient>>,
     /// Colour engine (PSI 3.x Ansel or PSI 2.4 KCDFS).
     pub color_engine: ColorEngine,
+}
+
+impl ExportRequest {
+    /// Each box's rows on a ribbon of `rows` rows: its own width, else
+    /// `frame_w`.
+    fn frame_rows(&self, rows: usize) -> Vec<(usize, usize)> {
+        let width = |i: usize| self.widths.as_ref().and_then(|w| w.get(i).copied()).unwrap_or(self.frame_w);
+        self.centres.iter().enumerate().map(|(i, &c)| crop_rows(rows, c, width(i))).collect()
+    }
+
+    /// The rows of the prescan's frames, which the scene balance weighs the
+    /// boxes against.
+    fn roll_rows(&self, rows: usize) -> Option<Vec<(usize, usize)>> {
+        self.roll_centres.as_ref().map(|rc| rc.iter().map(|&c| crop_rows(rows, c, self.frame_w)).collect())
+    }
 }
 
 /// The files written for one frame.
@@ -856,10 +875,31 @@ struct Renderer {
     scp_luts: Option<Box<[[u16; 4096]; 3]>>,
     /// The same LUTs with their integer rounding removed, for the 16-bit PSI 2.4 render.
     scp_smooth: Option<Box<[[f32; 4096]; 3]>>,
-    /// Saturation / tone tables, built once per (saturation, tone).
-    tables: Mutex<HashMap<(i32, Tone), std::sync::Arc<Table>>>,
-    /// PSI 2.4 saturation / tone as an sRGB -> sRGB correction after EBP, built once per (saturation, tone).
-    srgb_tables: Mutex<HashMap<(i32, Tone), std::sync::Arc<Table>>>,
+    /// Saturation / tone tables, built once per (saturation, tone) (the last [`TABLES_KEPT`]).
+    tables: TableCache,
+    /// PSI 2.4 saturation / tone as an sRGB -> sRGB correction after EBP, the same way.
+    srgb_tables: TableCache,
+}
+
+/// Saturation / tone tables a renderer keeps of each kind (least recently used dropped first): ~1.7 MB each,
+/// and a slider drag goes through a handful.
+const TABLES_KEPT: usize = 16;
+
+/// Tables per (saturation, tone), and the keys being built right now.
+struct TableCache {
+    kept: Mutex<Lru<(i32, Tone), std::sync::Arc<Table>>>,
+    busy: InFlight<(i32, Tone)>,
+}
+
+impl TableCache {
+    fn new() -> Self {
+        TableCache { kept: Mutex::new(Lru::new(TABLES_KEPT)), busy: InFlight::new() }
+    }
+
+    /// `a`'s table, built by `make` once.
+    fn get(&self, a: &Adjust, make: impl FnOnce() -> Result<Table, String>) -> Result<std::sync::Arc<Table>, String> {
+        cached(&self.kept, &self.busy, (a.saturation, a.tone), || make().map(std::sync::Arc::new))
+    }
 }
 
 /// Decisions kept by the previewer (least recently used dropped first).
@@ -926,7 +966,7 @@ impl<K: std::hash::Hash + Eq + Copy> InFlight<K> {
 
     /// Wait while another thread holds `key`, then claim it.
     fn claim(&self, key: K) -> Claim<'_, K> {
-        let mut keys = self.keys.lock().unwrap_or_else(|e| e.into_inner());
+        let mut keys = lock(&self.keys);
         while keys.contains(&key) {
             keys = self.done.wait(keys).unwrap_or_else(|e| e.into_inner());
         }
@@ -937,7 +977,7 @@ impl<K: std::hash::Hash + Eq + Copy> InFlight<K> {
 
 impl<K: std::hash::Hash + Eq + Copy> Drop for Claim<'_, K> {
     fn drop(&mut self) {
-        self.of.keys.lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        lock(&self.of.keys).remove(&self.key);
         self.of.done.notify_all();
     }
 }
@@ -946,18 +986,17 @@ impl<K: std::hash::Hash + Eq + Copy> Drop for Claim<'_, K> {
 /// the others wait for that result (and compute it themselves only if it failed). No lock is held while
 /// computing.
 fn cached<K: std::hash::Hash + Eq + Copy, V: Clone, E>(cache: &Mutex<Lru<K, V>>, busy: &InFlight<K>, k: K, compute: impl FnOnce() -> Result<V, E>) -> Result<V, E> {
-    let lock = || cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(v) = lock().get(&k) {
+    if let Some(v) = lock(cache).get(&k) {
         return Ok(v);
     }
     let _claim = busy.claim(k);
     // the thread this one waited for kept it before releasing the key, so this finds it (unless that one
     // failed, or the value was already dropped from a small cache)
-    if let Some(v) = lock().get(&k) {
+    if let Some(v) = lock(cache).get(&k) {
         return Ok(v);
     }
     let v = compute()?;
-    lock().insert(k, v.clone());
+    lock(cache).insert(k, v.clone());
     Ok(v)
 }
 
@@ -996,30 +1035,20 @@ impl Renderer {
             shifts,
             scp_smooth: scp_luts.as_deref().map(|l| colour::smooth_scp(l, 9)),
             scp_luts,
-            tables: Mutex::new(HashMap::new()),
-            srgb_tables: Mutex::new(HashMap::new()),
+            tables: TableCache::new(),
+            srgb_tables: TableCache::new(),
         })
     }
 
     /// The saturation / tone chain on finished sRGB (PSI 2.4 float render).
     fn srgb_table_for(&self, a: &Adjust) -> Result<std::sync::Arc<Table>, String> {
-        let key = (a.saturation, a.tone);
-        if let Some(t) = self.srgb_tables.lock().unwrap().get(&key) {
-            return Ok(t.clone());
-        }
-        let t = std::sync::Arc::new(adjust::srgb_adjust_table(&self.profiles, a.saturation, a.tone, 33)?);
-        self.srgb_tables.lock().unwrap().insert(key, t.clone());
-        Ok(t)
+        self.srgb_tables.get(a, || adjust::srgb_adjust_table(&self.profiles, a.saturation, a.tone, 33))
     }
 
+    /// `base` (the render's RPD or ROMM table, from `profile`) re-linked for `a`'s saturation and tone. One
+    /// renderer has one base (the film's path), so the cache keys on the adjustment alone.
     fn table_for(&self, base: &Table, profile: &Path, a: &Adjust) -> Result<std::sync::Arc<Table>, String> {
-        let key = (a.saturation, a.tone);
-        if let Some(t) = self.tables.lock().unwrap().get(&key) {
-            return Ok(t.clone());
-        }
-        let t = std::sync::Arc::new(adjust::adjusted_table(base, profile, a.saturation, a.tone)?);
-        self.tables.lock().unwrap().insert(key, t.clone());
-        Ok(t)
+        self.tables.get(a, || adjust::adjusted_table(base, profile, a.saturation, a.tone))
     }
 
     /// Frame `i`'s negative `part` (turned) -> the 16-bit positive and its
@@ -1104,15 +1133,10 @@ pub fn export_frames(env: &Env, req: &ExportRequest, progress: Option<Progress>)
 
     let npy = Npy::open(&req.ribbon)?;
     let rgb = npy.view3()?;
-    let rows = rgb.len_of(Axis(0));
     let base_k = rot_k(req.rotate);
     let n = req.centres.len();
-    let width_of = |i: usize| req.widths.as_ref().and_then(|w| w.get(i).copied()).unwrap_or(req.frame_w);
-    let crop_at = |c: i64, fw: usize| {
-        let (a, b) = crop_rows(rows, c, fw);
-        rgb.slice_move(s![a..b, .., ..])
-    };
-    let crop = |i: usize| crop_at(req.centres[i], width_of(i));
+    let frame_rows = req.frame_rows(rgb.len_of(Axis(0)));
+    let crops = row_views(rgb, &frame_rows);
 
     let ir_npy = if req.ice && env.ir_ribbon_path().is_file() { Some(Npy::open(&env.ir_ribbon_path())?) } else { None };
     let ir_rib = ir_npy.as_ref().map(|n| n.view2()).transpose()?;
@@ -1125,14 +1149,12 @@ pub fn export_frames(env: &Env, req: &ExportRequest, progress: Option<Progress>)
     let use_dice = ir_rib.is_some() && env.dice_on();
 
     // OEM scene balance of the confirmed frames against the whole roll.
-    let roll: Option<Vec<ArrayView3<u16>>> = req.roll_centres.as_ref().map(|rc| rc.iter().map(|&c| crop_at(c, req.frame_w)).collect());
-    let crops: Vec<ArrayView3<u16>> = (0..n).map(crop).collect();
+    let roll = req.roll_rows(rgb.len_of(Axis(0))).map(|r| row_views(rgb, &r));
     let renderer = Renderer::new(env, req, &crops, roll.as_deref(), progress)?;
 
     let clean = |i: usize, part: ArrayView3<u16>| -> Result<Array3<u16>, String> {
         let Some(ir_rib) = &ir_rib else { return Ok(part.to_owned()) };
-        let fw = width_of(i);
-        let (a, b) = crop_rows(rows, req.centres[i], fw);
+        let (a, b) = frame_rows[i];
         let ir = ir_rib.slice(s![a..b, ..]);
         let (out, mask) = if use_dice {
             dice::with_thread_dice(&env.dice_dll, |d| dice::clean_frame(d, part, ir, req.film != FilmKind::Slide))?
@@ -1145,7 +1167,7 @@ pub fn export_frames(env: &Env, req: &ExportRequest, progress: Option<Progress>)
     };
 
     let render = |i: usize| -> Result<FrameFiles, String> {
-        let cleaned = clean(i, crop(i))?;
+        let cleaned = clean(i, crops[i])?;
         let orient = req.orient.as_ref().and_then(|o| o.get(i).copied()).unwrap_or_default();
         let part = orient.apply(cleaned.view(), base_k).as_standard_layout().into_owned();
         let adj = req.adjustments.as_ref().and_then(|a| a.get(i).copied().flatten());
@@ -1233,9 +1255,6 @@ fn factor(dim: (usize, usize, usize), px: usize) -> usize {
     dim.0.max(dim.1).div_ceil(px.max(1)).max(1)
 }
 
-/// A crop shrunk from the ribbon for a large preview: (frame, factor, crop).
-type BigCrop = (usize, usize, std::sync::Arc<Array3<u16>>);
-
 /// How many larger crops a [`Previewer`] keeps: a 2×2 page of them and a
 /// few more for paging back and forth (~9 MB each at Base 16, factor 2).
 const BIG_KEPT: usize = 8;
@@ -1267,8 +1286,10 @@ pub struct Previewer {
     cols: usize,
     /// Each crop shrunk to [`PREVIEW_PX`], and by what factor.
     small: Vec<(std::sync::Arc<Array3<u16>>, usize)>,
-    /// The larger crops asked for last, newest first.
-    big: Mutex<Vec<BigCrop>>,
+    /// The larger crops asked for last, per (frame, factor) (the last [`BIG_KEPT`]).
+    big: Mutex<Lru<(usize, usize), std::sync::Arc<Array3<u16>>>>,
+    /// The (frame, factor) crops being shrunk right now.
+    big_busy: InFlight<(usize, usize)>,
     base_k: usize,
     /// PSI 2.4: the EBP decisions of each frame's full-resolution render, per adjustment (lazily, once):
     /// a preview shrunk f times has no grain, so estimating on it gives other gamma / noise decisions
@@ -1287,19 +1308,9 @@ pub struct Previewer {
 pub fn previewer(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> Result<Previewer, String> {
     let npy = Npy::open(&req.ribbon)?;
     let rgb = npy.view3()?;
-    let n_rows = rgb.len_of(Axis(0));
-    let n = req.centres.len();
-    let widths: Vec<usize> = (0..n).map(|i| req.widths.as_ref().and_then(|w| w.get(i).copied()).unwrap_or(req.frame_w)).collect();
-    let rows: Vec<(usize, usize)> = (0..n).map(|i| crop_rows(n_rows, req.centres[i], widths[i])).collect();
-    let crops: Vec<ArrayView3<u16>> = rows.iter().map(|&(a, b)| rgb.slice(s![a..b, .., ..])).collect();
-    let roll: Option<Vec<ArrayView3<u16>>> = req.roll_centres.as_ref().map(|rc| {
-        rc.iter()
-            .map(|&c| {
-                let (a, b) = crop_rows(n_rows, c, req.frame_w);
-                rgb.slice(s![a..b, .., ..])
-            })
-            .collect()
-    });
+    let rows = req.frame_rows(rgb.len_of(Axis(0)));
+    let crops = row_views(rgb, &rows);
+    let roll = req.roll_rows(rgb.len_of(Axis(0))).map(|r| row_views(rgb, &r));
     let renderer = Renderer::new(env, req, &crops, roll.as_deref(), progress)?;
     emit(progress, "Preparing the previews", 0.5);
     let small = crops
@@ -1316,7 +1327,8 @@ pub fn previewer(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> 
         cols: rgb.len_of(Axis(1)),
         rows,
         small,
-        big: Mutex::new(Vec::new()),
+        big: Mutex::new(Lru::new(BIG_KEPT)),
+        big_busy: InFlight::new(),
         base_k: rot_k(req.rotate),
         decisions: Mutex::new(Lru::new(DECISIONS_KEPT)),
         decisions_busy: InFlight::new(),
@@ -1336,14 +1348,14 @@ impl Previewer {
     /// Drop the full-resolution fields and the larger crops kept for previews (an export is about to need the
     /// memory); they are made again when a preview asks for them.
     pub fn release_kept(&self) {
-        self.fields.lock().unwrap_or_else(|e| e.into_inner()).clear();
-        self.big.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        lock(&self.fields).clear();
+        lock(&self.big).clear();
     }
 
     /// Frame `i`'s negative with its long side at `px` or under: the kept
     /// one when that is enough, else shrunk from the ribbon (the last
     /// [`BIG_KEPT`] of those kept). The shrinking runs outside the lock, so
-    /// frames shrink side by side.
+    /// frames shrink side by side; two asks for the same one shrink it once.
     fn crop(&self, i: usize, px: usize) -> Result<(std::sync::Arc<Array3<u16>>, usize), String> {
         let (small, small_f) = self.small.get(i).ok_or_else(|| format!("no frame {}", i + 1))?;
         let (a, b) = self.rows[i];
@@ -1351,22 +1363,11 @@ impl Previewer {
         if f >= *small_f {
             return Ok((small.clone(), *small_f));
         }
-        {
-            let mut big = self.big.lock().unwrap();
-            if let Some(k) = big.iter().position(|(bi, bf, _)| *bi == i && *bf == f) {
-                let hit = big.remove(k);
-                let c = hit.2.clone();
-                big.insert(0, hit);
-                return Ok((c, f));
-            }
-        }
-        let npy = Npy::open(&self.ribbon)?;
-        let rgb = npy.view3()?;
-        let c = std::sync::Arc::new(shrink(rgb.slice(s![a..b, .., ..]), f));
-        let mut big = self.big.lock().unwrap();
-        big.retain(|(bi, bf, _)| !(*bi == i && *bf == f));
-        big.insert(0, (i, f, c.clone()));
-        big.truncate(BIG_KEPT);
+        let c = cached(&self.big, &self.big_busy, (i, f), || {
+            let npy = Npy::open(&self.ribbon)?;
+            let rgb = npy.view3()?;
+            Ok::<_, String>(std::sync::Arc::new(shrink(rgb.slice(s![a..b, .., ..]), f)))
+        })?;
         Ok((c, f))
     }
 
@@ -1540,8 +1541,8 @@ mod tests {
             shifts: Some(shifts),
             scp_smooth: Some(colour::smooth_scp(&scp, 9)),
             scp_luts: Some(scp),
-            tables: Mutex::new(HashMap::new()),
-            srgb_tables: Mutex::new(HashMap::new()),
+            tables: TableCache::new(),
+            srgb_tables: TableCache::new(),
         }
     }
 
@@ -1567,7 +1568,8 @@ mod tests {
             rows: (0..frames).map(|i| (i * frame_h, (i + 1) * frame_h)).collect(),
             cols,
             small: (0..frames).map(|_| (std::sync::Arc::new(Array3::zeros((1, 1, 3))), 1)).collect(),
-            big: Mutex::new(Vec::new()),
+            big: Mutex::new(Lru::new(BIG_KEPT)),
+        big_busy: InFlight::new(),
             base_k,
             decisions: Mutex::new(Lru::new(DECISIONS_KEPT)),
             decisions_busy: InFlight::new(),
@@ -1627,6 +1629,24 @@ mod tests {
             assert!(!env.adjustable(e) && env.oem_path_for(e).is_none(), "{e:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A thread that panics while holding a cache leaves it usable: the next ask computes and keeps as usual.
+    #[test]
+    fn cached_works_after_a_panic_poisoned_the_cache() {
+        let cache = Mutex::new(Lru::new(4));
+        let busy = InFlight::new();
+        cached(&cache, &busy, 1, || Ok::<_, String>(10)).unwrap();
+        std::thread::scope(|t| {
+            let r = t.spawn(|| {
+                let _g = cache.lock().unwrap();
+                panic!("a render failed");
+            });
+            assert!(r.join().is_err());
+        });
+        assert!(cache.is_poisoned());
+        assert_eq!(cached(&cache, &busy, 1, || Err("kept".to_string())), Ok(10));
+        assert_eq!(cached(&cache, &busy, 2, || Ok::<_, String>(20)), Ok(20));
     }
 
     #[test]
