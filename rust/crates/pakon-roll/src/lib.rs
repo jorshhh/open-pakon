@@ -1255,6 +1255,9 @@ fn factor(dim: (usize, usize, usize), px: usize) -> usize {
     dim.0.max(dim.1).div_ceil(px.max(1)).max(1)
 }
 
+/// A crop shrunk from the ribbon for a large preview.
+type BigCrop = std::sync::Arc<Array3<u16>>;
+
 /// How many larger crops a [`Previewer`] keeps: a 2×2 page of them and a
 /// few more for paging back and forth (~9 MB each at Base 16, factor 2).
 const BIG_KEPT: usize = 8;
@@ -1287,7 +1290,7 @@ pub struct Previewer {
     /// Each crop shrunk to [`PREVIEW_PX`], and by what factor.
     small: Vec<(std::sync::Arc<Array3<u16>>, usize)>,
     /// The larger crops asked for last, per (frame, factor) (the last [`BIG_KEPT`]).
-    big: Mutex<Lru<(usize, usize), std::sync::Arc<Array3<u16>>>>,
+    big: Mutex<Lru<(usize, usize), BigCrop>>,
     /// The (frame, factor) crops being shrunk right now.
     big_busy: InFlight<(usize, usize)>,
     base_k: usize,
