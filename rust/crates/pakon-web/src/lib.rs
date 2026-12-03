@@ -266,6 +266,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/process", post(jobs::api_process))
         .route("/api/autoframe", post(jobs::api_autoframe))
         .route("/api/preview", get(jobs::api_preview))
+        .route("/api/engines", get(jobs::api_engines))
         .route("/api/adjust/open", post(jobs::api_adjust_open))
         .route("/api/adjust/{n}", get(jobs::api_adjust_preview))
         .route("/api/export_frames", post(jobs::api_export_frames))

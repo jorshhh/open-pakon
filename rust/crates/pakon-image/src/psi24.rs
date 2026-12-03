@@ -13,7 +13,7 @@ use crate::ebp::{self, FPlanes, Gamma, HqOptions, Planes};
 
 /// The real Kodak CMM, `SpCombineXforms(rpd.pf, srgb.pf)` sampled with `SpEvaluate` (output type 5,
 /// u16 full range) on a 65^3 grid of 12-bit inputs: cmm_in (SCP LUT + shifts) -> sRGB, R-major
-/// (`assets/make_psi24_tables.py`, Windows `psi24-cmm`). Used for the float planes of the HQ path.
+/// (Windows `psi24-cmm`, reordered by `examples/psi24_tables.rs`). Used for the float planes of the HQ path.
 pub const CMM65_U16: &[u8] = include_bytes!("../assets/cmm65.u16");
 
 /// The same grid with `SpEvaluate` output type 1 (u8, what the DLL's render uses). Type 5 lifts the

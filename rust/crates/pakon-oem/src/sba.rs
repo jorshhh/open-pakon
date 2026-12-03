@@ -18,10 +18,9 @@ use std::path::{Path, PathBuf};
 use ndarray::{s, Array3, ArrayView3, Axis};
 use pakon_image::colour::{self, Matrix};
 use pakon_image::stats;
-use unicorn_engine::{Arch, Mode, Prot, RegisterX86, Unicorn};
+use unicorn_engine::Unicorn;
 
-use crate::emu::{self, arg, set_eax, uc_err, Host};
-use crate::pe::Pe;
+use crate::emu::{self, check, fail, le_i16s, le_u32s, set_eax, AnselState, Crt};
 
 const F_DECODE_PCODE: u32 = 0x1028_84B0;
 const F_MAKESFS: u32 = 0x102A_C820;
@@ -135,248 +134,18 @@ const CMD_DEFAULTS: [u8; 20] =
 /// Ansel sourceType for 35 mm colour neg and B&W (sba.map).
 pub const SOURCE_NEGATIVE_35: i32 = 1;
 
-// -- x87 80-bit values -----------------------------------------------------------
-
-/// An x87 register (10 bytes, mantissa then sign/exponent) as the nearest
-/// f64 (`_f80_to_float`).
-fn f80_to_f64(b: &[u8]) -> f64 {
-    let mant = u64::from_le_bytes(b[..8].try_into().unwrap());
-    let se = u16::from_le_bytes([b[8], b[9]]);
-    let (neg, exp) = (se >> 15 != 0, (se & 0x7FFF) as i32);
-    if exp == 0 && mant == 0 {
-        return if neg { -0.0 } else { 0.0 };
-    }
-    if exp == 0x7FFF {
-        return if mant << 1 != 0 {
-            f64::NAN
-        } else if neg {
-            f64::NEG_INFINITY
-        } else {
-            f64::INFINITY
-        };
-    }
-    let x = ldexp(mant as f64, exp - 16383 - 63);
-    if neg {
-        -x
-    } else {
-        x
-    }
-}
-
-fn ldexp(mut x: f64, mut e: i32) -> f64 {
-    while e > 1000 {
-        x *= 2f64.powi(1000);
-        e -= 1000;
-    }
-    while e < -1000 {
-        x *= 2f64.powi(-1000);
-        e += 1000;
-    }
-    x * 2f64.powi(e)
-}
-
-fn f64_to_f80(x: f64) -> [u8; 10] {
-    let (mant, se): (u64, u16) = if x == 0.0 {
-        (0, if x.is_sign_negative() { 0x8000 } else { 0 })
-    } else if x.is_nan() {
-        (3 << 62, 0x7FFF)
-    } else if x.is_infinite() {
-        (1 << 63, if x < 0.0 { 0xFFFF } else { 0x7FFF })
-    } else {
-        // |x| = m 2^e with 0.5 <= m < 1 (frexp)
-        let bits = x.abs().to_bits();
-        let (mut e, mut frac) = (((bits >> 52) & 0x7FF) as i32, bits & ((1 << 52) - 1));
-        if e == 0 {
-            // subnormal: normalise
-            let shift = frac.leading_zeros() as i32 - 11;
-            frac <<= shift;
-            e = 1 - shift;
-            frac &= (1 << 52) - 1;
-        }
-        let m = (1u64 << 63) | (frac << 11);
-        let exp = (e - 1023 + 16383) as u16;
-        (m, exp | if x < 0.0 { 0x8000 } else { 0 })
-    };
-    let mut b = [0u8; 10];
-    b[..8].copy_from_slice(&mant.to_le_bytes());
-    b[8..].copy_from_slice(&se.to_le_bytes());
-    b
-}
-
 // -- the emulator ----------------------------------------------------------------
 
-const STUB_BASE: u32 = 0x7F00_0000;
-const STUB_SPAN: u32 = 0x0100_0000;
-const STACK_TOP: u32 = 0x7E00_0000;
-const STACK_SIZE: u32 = 0x0080_0000;
-const HEAP_BASE: u32 = 0x6000_0000;
-const HEAP_SIZE: u32 = 0x1000_0000;
-const RET_MAGIC: u32 = 0x7F7F_FFF0;
-/// The f64 a floor/ceil stub loads.
-const SCRATCH: u32 = STUB_BASE + 0x00F0_1000;
+/// `PakonIMAu.dll` in a Unicorn machine; memory comes from a bump heap (one
+/// emulator per roll, so nothing is freed).
+type Emulator = emu::Machine<AnselState>;
 
-#[derive(Default)]
-struct State {
-    stubs: HashMap<u32, String>,
-    heap: u32,
-    fault: Option<String>,
-}
-
-impl Host for State {
-    fn fault(&mut self) -> &mut Option<String> {
-        &mut self.fault
-    }
-}
-
-/// The code at each import's stub. The hook runs before it and leaves the
-/// x87 stack as the instructions expect: `_CIpow` and `_ftol` pop one
-/// value, floor/ceil push the result the hook put at SCRATCH.
-fn stub_code(name: &str) -> Vec<u8> {
-    match name {
-        "_CIpow" | "_ftol" => vec![0xDD, 0xD8, 0xC3], // fstp st(0); ret
-        "floor" | "ceil" => {
-            let mut v = vec![0xDD, 0x05]; // fld qword [SCRATCH]; ret
-            v.extend_from_slice(&SCRATCH.to_le_bytes());
-            v.push(0xC3);
-            v
-        }
-        _ => vec![0xC3], // ret (cdecl: the caller cleans)
-    }
-}
-
-fn st<D>(uc: &Unicorn<D>, i: i32) -> f64 {
-    let r = RegisterX86::ST0 as i32 + i;
-    uc.reg_read_long(r).map(|b| f80_to_f64(&b)).unwrap_or(f64::NAN)
-}
-
-fn set_st<D>(uc: &Unicorn<D>, i: i32, x: f64) {
-    let _ = uc.reg_write_long(RegisterX86::ST0 as i32 + i, &f64_to_f80(x));
-}
-
-fn bump(uc: &mut Unicorn<State>, n: u32, data: Option<&[u8]>) -> Result<u32, String> {
-    let st = uc.get_data_mut();
-    let p = (st.heap + 15) & !15;
-    st.heap = p + n.max(1);
-    if st.heap > HEAP_BASE + HEAP_SIZE - 0x40000 {
-        return Err("emulated heap exhausted".into());
-    }
-    match data {
-        Some(d) => uc.mem_write(p as u64, d),
-        None => uc.mem_write(p as u64, &vec![0u8; n.max(1) as usize]),
-    }
-    .map_err(uc_err)?;
-    Ok(p)
-}
-
-fn fail(uc: &mut Unicorn<State>, msg: String) {
-    uc.get_data_mut().fault = Some(msg);
-    let _ = uc.emu_stop();
-}
-
-fn stub(uc: &mut Unicorn<State>, addr: u32) {
-    let Some(name) = uc.get_data().stubs.get(&addr).cloned() else { return };
-    let r: u32 = match name.as_str() {
-        "calloc" => match bump(uc, arg(uc, 0).wrapping_mul(arg(uc, 1)), None) {
-            Ok(p) => p,
-            Err(e) => return fail(uc, e),
-        },
-        "malloc" | "??2@YAPAXI@Z" => match bump(uc, arg(uc, 0), None) {
-            Ok(p) => p,
-            Err(e) => return fail(uc, e),
-        },
-        "free" | "??3@YAXPAX@Z" => 0,
-        "memset" => {
-            let (d, c, n) = (arg(uc, 0), arg(uc, 1), arg(uc, 2));
-            let _ = uc.mem_write(d as u64, &vec![c as u8; n as usize]);
-            d
-        }
-        "memcpy" | "memmove" => {
-            let (d, s, n) = (arg(uc, 0), arg(uc, 1), arg(uc, 2));
-            let b = emu::read(uc, s, n as usize);
-            let _ = uc.mem_write(d as u64, &b);
-            d
-        }
-        "_setjmp3" => 0, // the normal path
-        "longjmp" => return fail(uc, "OEM code took its longjmp error path".into()),
-        "_CIacos" | "_CIasin" | "_CItanh" => {
-            // argument and result in ST0
-            let x = st(uc, 0);
-            let y = match name.as_str() {
-                "_CIacos" => x.acos(),
-                "_CIasin" => x.asin(),
-                _ => x.tanh(),
-            };
-            set_st(uc, 0, y);
-            return;
-        }
-        "_CIpow" => {
-            // ST1 ** ST0; the stub pops ST0, leaving the result
-            let (y, x) = (st(uc, 0), st(uc, 1));
-            set_st(uc, 1, x.powf(y));
-            return;
-        }
-        "floor" | "ceil" => {
-            // double on the stack -> ST0 (pushed by the stub)
-            let b = emu::read(uc, emu::esp(uc) + 4, 8);
-            let x = f64::from_le_bytes(b.try_into().unwrap());
-            let y = if name == "floor" { x.floor() } else { x.ceil() };
-            let _ = uc.mem_write(SCRATCH as u64, &y.to_le_bytes());
-            return;
-        }
-        "_ftol" => {
-            // ST0 -> EDX:EAX, truncated; the stub pops
-            let v = st(uc, 0) as i64;
-            let _ = uc.reg_write(RegisterX86::EDX, ((v >> 32) as u32) as u64);
-            v as u32
-        }
-        _ => return fail(uc, format!("OEM code called an unhandled import: {name}")),
-    };
-    set_eax(uc, r);
-}
-
-/// PakonIMAu.dll mapped into a 32-bit Unicorn machine. Functions are called
-/// cdecl; memory comes from a bump heap (one emulator per roll, so nothing
-/// is freed).
-struct Emulator {
-    uc: Unicorn<'static, State>,
-}
-
-impl Emulator {
-    fn new(dll: &Path) -> Result<Emulator, String> {
-        let pe = Pe::read(dll)?;
-        let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, State::default()).map_err(uc_err)?;
-        emu::map_image(&mut uc, &pe)?;
-        uc.mem_map((STACK_TOP - STACK_SIZE) as u64, STACK_SIZE as u64, Prot::ALL).map_err(uc_err)?;
-        uc.mem_map(HEAP_BASE as u64, HEAP_SIZE as u64, Prot::ALL).map_err(uc_err)?;
-        uc.mem_map(STUB_BASE as u64, STUB_SPAN as u64, Prot::ALL).map_err(uc_err)?;
-        let stubs = emu::bind_imports(&mut uc, &pe, STUB_BASE, stub_code)?;
-        let st = uc.get_data_mut();
-        st.stubs = stubs;
-        st.heap = HEAP_BASE;
-        uc.mem_write(RET_MAGIC as u64, &[0xF4]).map_err(uc_err)?; // hlt
-        uc.add_code_hook(STUB_BASE as u64, (STUB_BASE + STUB_SPAN - 1) as u64, |uc, addr, _| stub(uc, addr as u32))
-            .map_err(uc_err)?;
-        Ok(Emulator { uc })
-    }
-
-    fn alloc(&mut self, n: u32, data: Option<&[u8]>) -> Result<u32, String> {
-        bump(&mut self.uc, n, data)
-    }
-
-    fn write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
-        self.uc.mem_write(addr as u64, data).map_err(uc_err)
-    }
-
-    fn u32(&self, addr: u32) -> u32 {
-        emu::u32_at(&self.uc, addr)
-    }
-
-    fn s16(&self, addr: u32, n: usize) -> Vec<i16> {
-        emu::read(&self.uc, addr, 2 * n).chunks(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect()
-    }
-
-    fn call(&mut self, func: u32, args: &[u32]) -> Result<u32, String> {
-        emu::call(&mut self.uc, func, args, STACK_TOP, RET_MAGIC)
+fn stub(uc: &mut Unicorn<AnselState>, addr: u32) {
+    let Some(name) = emu::stub_name(uc, addr) else { return };
+    match emu::crt_stub(uc, &name, "OEM code") {
+        Crt::Eax(r) => set_eax(uc, r),
+        Crt::Done => {}
+        Crt::Unknown => fail(uc, format!("OEM code called an unhandled import: {name}")),
     }
 }
 
@@ -474,13 +243,6 @@ pub struct Sba {
     block: u32,
 }
 
-fn check(rc: u32, what: &str) -> Result<(), String> {
-    if rc != 0 {
-        return Err(format!("{what} failed, return code {rc:#x}"));
-    }
-    Ok(())
-}
-
 fn pack(src: &[u8], layout: &[(usize, usize, usize)], size: usize) -> Vec<u8> {
     let mut b = vec![0u8; size];
     for &(bo, so, n) in layout {
@@ -489,18 +251,10 @@ fn pack(src: &[u8], layout: &[(usize, usize, usize)], size: usize) -> Vec<u8> {
     b
 }
 
-fn le_i16s(v: &[i16]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
-fn le_u32s(v: &[u32]) -> Vec<u8> {
-    v.iter().flat_map(|x| x.to_le_bytes()).collect()
-}
-
 impl Sba {
     /// `dpi` is a file name under `<dir>/SbaDPI`.
     pub fn new(dll: &Path, dir: &Path, dpi: &str) -> Result<Sba, String> {
-        let mut e = Emulator::new(dll)?;
+        let mut e = Emulator::new(dll, AnselState::default(), stub)?;
         let dpi = read_dpi(&dir.join("SbaDPI").join(dpi))?;
         let first = |k: &str| dpi.get(k).and_then(|v| v.first()).cloned().ok_or(format!("{k} missing from the .dpi"));
         let pp = dir.join("Pcode").join(first("pcode")?);
