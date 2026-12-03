@@ -62,7 +62,7 @@ fn blur_floor(src: &[i32], w: usize, h: usize, k: &[i32], shift: u32) -> Vec<i32
 }
 
 /// Result of [`gain_and_offset`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GainInfo {
     pub lo: [i32; 3],
     pub hi: [i32; 3],
@@ -479,6 +479,11 @@ fn nf_table(x: i32, gain: f64) -> [i32; 256] {
 /// The noise estimate `nv` (float32 in the DLL) of an 8-bit planar image.
 pub fn noise_level(r: &[i32], b: &[i32], w: usize, h: usize) -> f32 {
     let d: Vec<i32> = r.iter().zip(b).map(|(&a, &c)| a - c).collect();
+    noise_level_of_diff(&d, w, h)
+}
+
+/// [`noise_level`] from `R - B`.
+fn noise_level_of_diff(d: &[i32], w: usize, h: usize) -> f32 {
     let sum: i64 = (1..h - 1)
         .into_par_iter()
         .map(|y| {
@@ -628,14 +633,41 @@ pub struct HqParams {
 /// Run the exact 8-bit chain on `q8` (8-bit values held as `v8 << 4`) and
 /// record its decisions. `q8` ends up as the exact 8-bit result.
 pub fn hq_params(q8: &mut Planes, gamma: Gamma) -> HqParams {
+    let (gain, g, nv) = hq_gain_gamma_noise(q8, gamma);
+    noise_filter(q8);
+    HqParams { gain, gamma: g, nv, bp_mean: mean8(q8) }
+}
+
+/// [`hq_params`] without running the Noise Filter: the Black Print mean is taken after Gamma, not after
+/// the filter. Gain, Gamma and the noise level are bit-identical to [`hq_params`]'s. The filter keeps a
+/// pixel's R+G+B up to its coring sharpening, clamping and truncation, and Black Print clamps its luma
+/// threshold at 50 and its chroma threshold at 20, so the mean only matters on frames darker than ~100,
+/// and there by a level or two. For previews, which need the decisions often; exports use [`hq_params`].
+/// `q8` ends up after Gamma (before the Noise Filter).
+pub fn hq_params_fast(q8: &mut Planes, gamma: Gamma) -> HqParams {
+    let (gain, g, nv) = hq_gain_gamma_noise(q8, gamma);
+    HqParams { gain, gamma: g, nv, bp_mean: mean8(q8) }
+}
+
+/// Gain and Offset and Gamma on `q8` in place, then the noise estimate after Gamma.
+fn hq_gain_gamma_noise(q8: &mut Planes, gamma: Gamma) -> (GainInfo, f64, f64) {
     let gain = gain_and_offset(q8);
     let g = gamma_correction(q8, gain.p, gamma);
     let (w, h) = (q8.w, q8.h);
-    let raw: [Vec<i32>; 3] = std::array::from_fn(|c| q8.p[c].iter().map(|&v| ((v >> 4) as i32).min(255)).collect());
-    let nv = if w >= 3 && h >= 3 { noise_level(&raw[0], &raw[2], w, h) as f64 } else { 0.0 };
-    noise_filter(q8);
-    let tot: i64 = q8.p.iter().map(|p| p.iter().map(|&v| ((v as i64 + 8) >> 4).min(255)).sum::<i64>()).sum();
-    HqParams { gain, gamma: g, nv, bp_mean: tot as f64 / (3 * w * h).max(1) as f64 }
+    let nv = if w >= 3 && h >= 3 {
+        let v8 = |v: u16| ((v >> 4) as i32).min(255);
+        let d: Vec<i32> = q8.p[0].par_iter().zip(q8.p[2].par_iter()).map(|(&r, &b)| v8(r) - v8(b)).collect();
+        noise_level_of_diff(&d, w, h) as f64
+    } else {
+        0.0
+    };
+    (gain, g, nv)
+}
+
+/// Mean 8-bit value over all samples of `q8`.
+fn mean8(q8: &Planes) -> f64 {
+    let tot: i64 = q8.p.iter().map(|p| p.par_iter().map(|&v| ((v as i64 + 8) >> 4).min(255)).sum::<i64>()).sum();
+    tot as f64 / (3 * q8.w * q8.h).max(1) as f64
 }
 
 /// Stage 1 + knee of Gain and Offset, continuous. `v` on the 0..255 scale.

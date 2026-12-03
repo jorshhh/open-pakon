@@ -839,6 +839,44 @@ struct Renderer {
     srgb_tables: Mutex<HashMap<(i32, Tone), std::sync::Arc<Table>>>,
 }
 
+/// Decisions kept by the previewer (least recently used dropped first).
+const DECISIONS_KEPT: usize = 512;
+
+/// A map that keeps at most `cap` entries and drops the least recently used one first.
+struct Lru<K, V> {
+    map: HashMap<K, V>,
+    order: std::collections::VecDeque<K>,
+    cap: usize,
+}
+
+impl<K: std::hash::Hash + Eq + Copy, V: Copy> Lru<K, V> {
+    fn new(cap: usize) -> Self {
+        Lru { map: HashMap::new(), order: std::collections::VecDeque::new(), cap }
+    }
+
+    /// The value of `k`, which becomes the most recently used.
+    fn get(&mut self, k: &K) -> Option<V> {
+        let v = *self.map.get(k)?;
+        if let Some(p) = self.order.iter().position(|o| o == k) {
+            self.order.remove(p);
+            self.order.push_back(*k);
+        }
+        Some(v)
+    }
+
+    /// Store `v` under `k` (two threads may compute the same key: the second one only overwrites).
+    fn insert(&mut self, k: K, v: V) {
+        if self.map.insert(k, v).is_none() {
+            self.order.push_back(k);
+            while self.order.len() > self.cap {
+                if let Some(old) = self.order.pop_front() {
+                    self.map.remove(&old);
+                }
+            }
+        }
+    }
+}
+
 impl Renderer {
     /// `crops`: the frames to render; the scene balance weighs them against
     /// `roll` (the prescan's frames).
@@ -1189,7 +1227,8 @@ pub struct Previewer {
     /// PSI 2.4: the EBP decisions of each frame's full-resolution render, per adjustment (lazily, once):
     /// a preview shrunk f times has no grain, so estimating on it gives other gamma / noise decisions
     /// than the export.
-    decisions: Mutex<HashMap<(usize, Adjust), Option<pakon_image::ebp::HqParams>>>,
+    /// At most [`DECISIONS_KEPT`], least recently used dropped first.
+    decisions: Mutex<Lru<(usize, Adjust), Option<pakon_image::ebp::HqParams>>>,
 }
 
 /// The previews of `req`'s frames.
@@ -1227,7 +1266,7 @@ pub fn previewer(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> 
         small,
         big: Mutex::new(Vec::new()),
         base_k: rot_k(req.rotate),
-        decisions: Mutex::new(HashMap::new()),
+        decisions: Mutex::new(Lru::new(DECISIONS_KEPT)),
     })
 }
 
@@ -1275,9 +1314,19 @@ impl Previewer {
         if !self.renderer.uses_psi24_ebp(adj) {
             return Ok(None);
         }
+        // The field the decisions come from moves only with the red / green / blue + brightness offsets
+        // (contrast and sharpness are zeroed by the caller): key and compute on those alone, so equivalent
+        // slider combinations share one entry. The sums reach +-2000: nothing downstream may `clean()` them
+        // (that clamps each to +-1000); `Adjust::offsets` takes them as they are.
+        let adj = adj
+            .map(|a| Adjust { red: a.red + a.brightness, green: a.green + a.brightness, blue: a.blue + a.brightness, ..Adjust::default() })
+            .filter(|a| *a != Adjust::default());
+        let adj = adj.as_ref();
         let key = (i, adj.copied().unwrap_or_default());
+        // A decision is ~160 bytes: keep many, and drop the least recently used first (a settled frame stays
+        // while drag steps age out).
         if let Some(d) = self.decisions.lock().unwrap().get(&key) {
-            return Ok(*d);
+            return Ok(d);
         }
         let (a, b) = self.rows[i];
         let npy = Npy::open(&self.ribbon)?;
@@ -1285,11 +1334,7 @@ impl Previewer {
         let full = rgb.slice(s![a..b, .., ..]);
         let part = Orient::default().apply(full, self.base_k).as_standard_layout().into_owned();
         let d = self.renderer.psi24_decisions(i, part.view(), adj);
-        let mut m = self.decisions.lock().unwrap();
-        if m.len() > 64 {
-            m.clear();
-        }
-        m.insert(key, d);
+        self.decisions.lock().unwrap().insert(key, d);
         Ok(d)
     }
 
@@ -1319,6 +1364,20 @@ pub fn contact_sheet(env: &Env, frames: &[FrameFiles]) -> Result<Option<PathBuf>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lru_drops_only_the_least_recently_used() {
+        let mut c = Lru::new(3);
+        for k in 0..3 {
+            c.insert(k, k * 10);
+        }
+        assert_eq!(c.get(&0), Some(0)); // 0 is now the most recent
+        c.insert(1, 11); // a second compute of the same key: no duplicate in the order
+        assert_eq!((c.map.len(), c.order.len()), (3, 3));
+        c.insert(3, 30); // drops 1, the least recently used
+        assert_eq!((c.get(&1), c.get(&0), c.get(&2), c.get(&3)), (None, Some(0), Some(20), Some(30)));
+        assert_eq!((c.map.len(), c.order.len()), (3, 3));
+    }
 
     #[test]
     fn frames_at_once_by_memory() {

@@ -320,7 +320,7 @@ pub fn apply_contrast(img: &mut Array3<u16>, c: i32) {
 /// on the grain, which a shrunk copy no longer has.
 pub fn hq_decisions(rpd: &[Vec<f32>], gamma: Gamma) -> ebp::HqParams {
     let mut q = pre_ebp_planes(rpd, false).0;
-    ebp::hq_params(&mut q, gamma)
+    ebp::hq_params_fast(&mut q, gamma)
 }
 
 /// [`render_hq`] with the decisions given instead of estimated ([`hq_decisions`]).
@@ -526,9 +526,43 @@ mod tests {
         for kind in 0..3 {
             let rpd = synth(kind);
             let gm = Gamma::Auto { cap: GAMMA_CAP };
-            let d = hq_decisions(&rpd, gm);
+            let mut q = pre_ebp_planes(&rpd, false).0;
+            let d = ebp::hq_params(&mut q, gm);
             assert_eq!(render_hq_given(&rpd, &d), render_hq(&rpd, gm).0, "field {kind}");
         }
+    }
+
+    /// The preview's decisions skip the Noise Filter: gain, Gamma and the noise level are the exact ones,
+    /// the Black Print mean within a few levels (it only bites on dark fields), and the render within two levels.
+    #[test]
+    fn fast_decisions_match_the_exact_ones() {
+        let mut darkest = f64::MAX;
+        for kind in 0..3 {
+            let rpd = synth(kind);
+            let gm = Gamma::Auto { cap: GAMMA_CAP };
+            let mut q = pre_ebp_planes(&rpd, false).0;
+            let e = ebp::hq_params(&mut q, gm);
+            let f = hq_decisions(&rpd, gm);
+            darkest = darkest.min(e.bp_mean);
+            assert_eq!(e.gain, f.gain, "field {kind}");
+            assert_eq!((e.gamma, e.nv), (f.gamma, f.nv), "field {kind}");
+            assert!((e.bp_mean - f.bp_mean).abs() < 3.0, "field {kind}: bp {} vs {}", e.bp_mean, f.bp_mean);
+            let worst = render_hq_given(&rpd, &e).iter().zip(render_hq_given(&rpd, &f).iter()).map(|(&a, &b)| a.abs_diff(b)).max().unwrap();
+            assert!(worst < 2 * 257, "field {kind}: render differs by {worst}");
+        }
+        // Black Print's thresholds stop clamping below a mean of ~100: one field must be that dark, or the
+        // render check above never sees the mean.
+        assert!(darkest < 100.0, "no dark field: darkest bp mean {darkest}");
+    }
+
+    #[test]
+    fn fast_decisions_are_exact_on_a_frame_too_small_for_the_noise_filter() {
+        let planes = || ebp::Planes { w: 2, h: 2, p: [vec![40 << 4, 90 << 4, 200 << 4, 10 << 4], vec![50 << 4, 80 << 4, 190 << 4, 20 << 4], vec![30 << 4, 100 << 4, 210 << 4, 5 << 4]] };
+        let gm = Gamma::Auto { cap: GAMMA_CAP };
+        let e = ebp::hq_params(&mut planes(), gm);
+        let f = ebp::hq_params_fast(&mut planes(), gm);
+        assert_eq!((e.gain, e.gamma, e.nv, e.bp_mean), (f.gain, f.gamma, f.nv, f.bp_mean));
+        assert_eq!(f.nv, 0.0);
     }
 
     #[test]
