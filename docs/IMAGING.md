@@ -32,6 +32,7 @@ F-135+ stream facts come from serial 16402 (captures) and serial 138
 | PSI 2.4 (per roll) | KCDFS balance from PSI 2.4's `PakonIMAu.dll`, Kodak CMM to sRGB, EBP finishing | `pakon-oem/src/kcdfs.rs`, `psi24.rs`, `ebp.rs` |
 | Fallback | no EEPROM archive: Dmin positive, `rpd.pf` look for the JPEG | `fallback.rs` |
 | Output | 16-bit TIFFs, JPEG, thumbnails, preview strip, contact sheet, DX metadata | `output.rs`, `film.rs` |
+| Colour engines | per engine (PSI 3, PSI 2.4): RPD profile, scene balance, render, preview decisions; slide and fallback are shared | `pakon-roll/src/engine.rs`, `engine/` |
 | Orchestration | prescan, autoframe, export of a roll | `pakon-roll/src/lib.rs` |
 
 All `pakon-image` paths are under `rust/crates/`. The app runs the pipeline

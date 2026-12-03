@@ -23,7 +23,9 @@ use pakon_image::{adjust, balance, fallback, film, ice, ribbon, slide};
 use pakon_oem::{dice, kcdfs, sba};
 use serde::{Deserialize, Serialize};
 
+mod engine;
 pub mod strips;
+use engine::Engine;
 pub use strips::StripInfo;
 
 /// Progress: (step, fraction 0..1).
@@ -53,7 +55,8 @@ impl FilmKind {
 }
 
 /// Colour rendering engine: PSI 3.x (Kodak Ansel + PSI 3 rpd.pf) or PSI 2.4
-/// (KCDFS SBA tuning + PSI 2.4 `PdenX1000_kpt1-gs1_3.pf`).
+/// (KCDFS SBA tuning + PSI 2.4 `PdenX1000_kpt1-gs1_3.pf`). The name the page
+/// sends; what each one does is in `engine/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ColorEngine {
@@ -63,18 +66,19 @@ pub enum ColorEngine {
 }
 
 impl ColorEngine {
-    pub fn rpd_profile_name(self) -> &'static str {
+    fn engine(self) -> &'static dyn Engine {
         match self {
-            ColorEngine::Psi3 => "rpd.pf",
-            ColorEngine::Psi24 => "rpd_24.pf",
+            ColorEngine::Psi3 => &engine::Psi3,
+            ColorEngine::Psi24 => &engine::Psi24,
         }
     }
 
+    pub fn rpd_profile_name(self) -> &'static str {
+        self.engine().rpd_profile()
+    }
+
     pub fn rpd_table_bytes(self) -> &'static [u8] {
-        match self {
-            ColorEngine::Psi3 => pakon_image::RPD_TABLE_U8,
-            ColorEngine::Psi24 => pakon_image::RPD24_TABLE_U8,
-        }
+        self.engine().rpd_table()
     }
 }
 
@@ -240,11 +244,12 @@ impl Env {
     }
 
     /// Like [`oem_path`](Self::oem_path), selecting the RPD profile and table
-    /// for `engine` (PSI 3.x or PSI 2.4). When no EEPROM archive is present,
-    /// PSI 2.4 falls back to its generic `_ClientColNegMat.txt` linear matrix
-    /// so offline `.raw` rolls still render through `rpd_24.pf`.
+    /// for `engine`. When no EEPROM archive is present, an engine with a
+    /// generic matrix (PSI 2.4: `_ClientColNegMat.txt`) uses it, so offline
+    /// `.raw` rolls still render; the others have no OEM path.
     pub fn oem_path_for(&self, engine: ColorEngine) -> Option<Oem> {
-        if !self.profiles().join(engine.rpd_profile_name()).is_file() {
+        let engine = engine.engine();
+        if !self.profiles().join(engine.rpd_profile()).is_file() {
             return None;
         }
         let negmat = match &self.eeprom_dir {
@@ -256,27 +261,30 @@ impl Env {
                 }
                 e.neg_matrix
             }
-            // PSI 3.x has no generic stand-in (as on main): without the unit's archive it has no OEM path.
-            None if engine == ColorEngine::Psi3 => return None,
             None => {
+                let m = engine.generic_neg_matrix()?;
                 // The generic matrix has different G/B cross terms from a real F135+ and moves
                 // blue-sky frames by 20-40 levels. Say so, once.
                 static WARN: std::sync::Once = std::sync::Once::new();
                 WARN.call_once(|| eprintln!("WARNING: no scanner EEPROM archive (backups/eeprom or PAKON_EEPROM_DIR): using the generic _ClientColNegMat.txt matrix; colours will differ from the unit's own"));
-                colour::psi24_neg_matrix_default()
+                m
             }
         };
-        Some(Oem { negmat, lut: colour::c41_lut(), table: Table::from_u8(52, engine.rpd_table_bytes()).ok()? })
+        Some(Oem { negmat, lut: colour::c41_lut(), table: Table::from_u8(52, engine.rpd_table()).ok()? })
     }
 
-    /// Whether [`oem_path_for`](Self::oem_path_for) gives PSI 2.4 a colour
+    /// Whether [`oem_path_for`](Self::oem_path_for) gives `engine` a colour
     /// path, without its no-archive warning.
-    pub fn psi24_adjustable(&self) -> bool {
-        self.profiles().join(ColorEngine::Psi24.rpd_profile_name()).is_file()
-            && self.eeprom_dir.as_ref().is_none_or(|dir| {
-                let copies = pakon_proto::eeprom::load_dir(dir);
-                pakon_proto::eeprom::decode(pakon_proto::eeprom::as_refs(&copies)).decodable
-            })
+    pub fn adjustable(&self, engine: ColorEngine) -> bool {
+        let engine = engine.engine();
+        self.profiles().join(engine.rpd_profile()).is_file()
+            && match &self.eeprom_dir {
+                Some(dir) => {
+                    let copies = pakon_proto::eeprom::load_dir(dir);
+                    pakon_proto::eeprom::decode(pakon_proto::eeprom::as_refs(&copies)).decodable
+                }
+                None => engine.generic_neg_matrix().is_some(),
+            }
     }
 
     /// The slide path: the unit's PosMatrix when its archive decodes, else
@@ -441,34 +449,6 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
         Ok(s) => Some(s),
         Err(e) => {
             eprintln!("OEM SBA failed, using the roll balance: {e}");
-            None
-        }
-    }
-}
-
-/// PSI 2.4 KCDFS per-frame RPD shifts and roll SCP LUTs; None when `oem/psi24/`
-/// is absent or fails (PSI 2.4 then has no scene balance: the OEM 2.4 software has no other).
-fn kcdfs_balance(
-    env: &Env,
-    crops: &[ArrayView3<u16>],
-    oem: Option<&Oem>,
-    roll: Option<&[ArrayView3<u16>]>,
-    dmin: Option<[i64; 3]>,
-) -> Option<kcdfs::KcdfsRollResult> {
-    let oem = oem?;
-    if crops.is_empty() || !env.kcdfs_on() {
-        return None;
-    }
-    let analysis = |c: &ArrayView3<u16>| sba::analysis_image_sized(c.view(), &oem.negmat, &oem.lut, sba::KCDFS_H, sba::KCDFS_W);
-    let run = || -> Result<kcdfs::KcdfsRollResult, String> {
-        let imgs: Vec<Array3<i16>> = crops.iter().map(analysis).collect();
-        let roll: Option<Vec<Array3<i16>>> = roll.map(|r| r.iter().map(analysis).collect());
-        kcdfs::roll_balance_against(&kcdfs::default_dll(&env.repo), &kcdfs::kcdfs_dir(&env.repo), &imgs, roll.as_deref(), dmin, true)
-    };
-    match run() {
-        Ok(res) => Some(res),
-        Err(e) => {
-            eprintln!("OEM KCDFS failed: {e}");
             None
         }
     }
@@ -675,7 +655,7 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
         moved: plan.and_then(|p| p.moved),
         strips: strip_list,
         adjustable: film == FilmKind::Slide || oem.is_some(),
-        adjustable_psi24: film != FilmKind::Slide && env.psi24_adjustable(),
+        adjustable_psi24: film != FilmKind::Slide && env.adjustable(ColorEngine::Psi24),
     })
 }
 
@@ -833,13 +813,12 @@ impl Orient {
 /// the scene balance of the roll and the per-picture tables. Shared by the
 /// export and the Adjust previews, so both render the same.
 struct Renderer {
-    engine: ColorEngine,
+    engine: &'static dyn Engine,
     grey: bool,
     base: [f32; 3],
     flare: Option<[f32; 3]>,
     rpd_balance: Option<[[f32; 3]; 2]>,
     profiles: PathBuf,
-    rpd_profile_name: &'static str,
     slide: Option<slide::SlidePath>,
     oem: Option<Oem>,
     lut: Vec<f32>,
@@ -963,44 +942,28 @@ impl Renderer {
         roll: Option<&[ArrayView3<u16>]>,
         progress: Option<Progress>,
     ) -> Result<Renderer, String> {
-        let engine = req.color_engine;
-        let rpd_profile_name = engine.rpd_profile_name();
+        let engine = req.color_engine.engine();
         let slide = if req.film == FilmKind::Slide { Some(env.slide_path()?) } else { None };
-        let oem = env.oem_path_for(engine);
-        let mut shifts = None;
-        let mut scp_luts = None;
+        let oem = env.oem_path_for(req.color_engine);
+        let mut balance = engine::SceneBalance::default();
         if slide.is_none() {
-            let balance_on = if engine == ColorEngine::Psi24 { env.kcdfs_on() } else { env.sba_on() };
-            if oem.is_some() && balance_on {
+            if oem.is_some() && engine.balance_on(env) {
                 emit(progress, "OEM scene balance", 0.0);
             }
-            if engine == ColorEngine::Psi24 {
-                // PSI 2.4 balances through KCDFS only, as the OEM 2.4 software does: no Ansel SBA in its place.
-                if let Some(res) = kcdfs_balance(env, crops, oem.as_ref(), roll, req.scene_dmin) {
-                    shifts = Some(res.shifts);
-                    scp_luts = res.scp_luts;
-                } else if oem.is_some() && !crops.is_empty() {
-                    static WARN: std::sync::Once = std::sync::Once::new();
-                    let instead = if req.rpd_balance.is_some() { "the prescan roll balance only" } else { "no scene balance" };
-                    WARN.call_once(|| eprintln!("WARNING: PSI 2.4 KCDFS did not run (oem/psi24/ missing, OEM SBA off, or it failed); using {instead}"));
-                }
-            } else {
-                shifts = sba_shifts(env, crops, oem.as_ref(), roll, req.sba_dpi.as_deref(), req.scene_dmin);
-            }
+            balance = engine.balance(env, req, crops, oem.as_ref(), roll);
         }
-        let rpd_balance = req.rpd_balance;
+        let engine::SceneBalance { shifts, scp_luts } = balance;
         Ok(Renderer {
             engine,
             grey: req.film.grey(),
             base: req.base,
             flare: req.flare,
-            rpd_balance,
+            rpd_balance: req.rpd_balance,
             profiles: env.profiles(),
-            rpd_profile_name,
             slide,
             oem,
             lut: colour::c41_lut(),
-            rpd_jpeg: env.profiles().join(rpd_profile_name).is_file().then(|| Table::from_u8(52, engine.rpd_table_bytes()).ok()).flatten(),
+            rpd_jpeg: env.profiles().join(engine.rpd_profile()).is_file().then(|| Table::from_u8(52, engine.rpd_table()).ok()).flatten(),
             shifts,
             scp_smooth: scp_luts.as_deref().map(|l| colour::smooth_scp(l, 9)),
             scp_luts,
@@ -1036,45 +999,37 @@ impl Renderer {
         self.render_with(i, part, adj, None)
     }
 
-    /// Whether renders go through the PSI 2.4 float chain with EBP (the only render that has decisions
-    /// to share): needs the OEM data, no grey, no slide. Saturation and tone are applied after it.
-    fn uses_psi24_ebp(&self) -> bool {
-        self.oem.is_some() && self.engine == ColorEngine::Psi24 && !self.grey && self.slide.is_none()
+    /// Whether renders have per-frame decisions the previews share (PSI 2.4's EBP): the OEM path, no
+    /// slide, and an engine that makes them for this film.
+    fn has_decisions(&self) -> bool {
+        self.oem.is_some() && self.slide.is_none() && self.engine.has_decisions(self.grey)
     }
 
-    /// The PSI 2.4 RPD field of `part` when renders go through the CMM and EBP, else None.
-    fn psi24_field(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>) -> Option<Vec<Vec<f32>>> {
-        if !self.uses_psi24_ebp() {
+    /// The field frame `i`'s decisions are made on, when renders have decisions, else None.
+    fn field(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>) -> Option<Vec<Vec<f32>>> {
+        if !self.has_decisions() {
             return None;
         }
-        let o = self.oem.as_ref()?;
-        let bal = match &self.shifts {
-            Some(s) => Some(Balance { gain: [1.0; 3], offset: s[i] }),
-            None => self.rpd_balance.map(|b| Balance { gain: b[0], offset: b[1] }),
-        };
-        // contrast on PSI 2.4 is applied after EBP (psi24::apply_contrast), not on the RPD field
-        let adj = adj.map(|a| Adjust { contrast: 0, ..*a });
-        Some(colour::rpd_field(part, &o.negmat, &o.lut, self.scp_smooth.as_deref(), bal.as_ref(), adj.as_ref()))
+        self.engine.field(self, self.oem.as_ref()?, i, part, adj)
     }
 
-    /// The EBP decisions of frame `i`'s full-resolution `part` (None when this render has no EBP), for
-    /// previews of the same frame ([`Renderer::render_with`]). The previewer goes through
-    /// [`Renderer::psi24_decisions_from`] with a kept field instead; this is its reference.
+    /// PSI 2.4's decisions of frame `i`'s full-resolution `part` with `adj`, from a field made with the
+    /// offsets in. The previewer goes through [`Renderer::decisions_from`] with a kept field instead; this is
+    /// its reference.
     #[cfg(test)]
-    fn psi24_decisions(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>) -> Option<pakon_image::ebp::HqParams> {
-        let field = self.psi24_field(i, part, adj)?;
+    fn decisions(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>) -> Option<pakon_image::ebp::HqParams> {
+        let field = self.field(i, part, adj)?;
         Some(pakon_image::psi24::hq_decisions(&field, pakon_image::ebp::Gamma::Auto { cap: pakon_image::psi24::GAMMA_CAP }))
     }
 
-    /// [`Renderer::psi24_decisions`] from `base`, the frame's field with no adjustment
-    /// (`psi24_field(i, part, None)`), and `adj`'s red / green / blue + brightness offsets (`adj` holds nothing
-    /// else, see [`Previewer::decisions_for`]): the offsets are the last step of the field, added while the CMM
-    /// reads it, so this gives the same decisions bit for bit without a shifted copy of the field.
-    fn psi24_decisions_from(&self, base: &[Vec<f32>], adj: Option<&Adjust>) -> pakon_image::ebp::HqParams {
-        pakon_image::psi24::hq_decisions_shifted(base, adj.map(|a| a.offsets()), pakon_image::ebp::Gamma::Auto { cap: pakon_image::psi24::GAMMA_CAP })
+    /// [`Renderer::decisions`] from `base`, the frame's field with no adjustment (`field(i, part, None)`),
+    /// and `adj`'s red / green / blue + brightness offsets (`adj` holds nothing else, see
+    /// [`Previewer::decisions_for`]).
+    fn decisions_from(&self, base: &[Vec<f32>], adj: Option<&Adjust>) -> Option<pakon_image::ebp::HqParams> {
+        self.engine.decisions_from(base, adj)
     }
 
-    /// [`Renderer::render`], with the EBP decisions taken from `decisions` when given (and the render has EBP).
+    /// [`Renderer::render`], with the engine's decisions taken from `decisions` when given (and it has them).
     fn render_with(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>, decisions: Option<&pakon_image::ebp::HqParams>) -> Result<(Picture16Owned, Array3<u8>), String> {
         let grey = self.grey;
         if let Some(sp) = &self.slide {
@@ -1090,45 +1045,7 @@ impl Renderer {
             return Ok((pos, r));
         }
         if let Some(o) = &self.oem {
-            let bal = match &self.shifts {
-                Some(s) => Some(Balance { gain: [1.0; 3], offset: s[i] }),
-                None => self.rpd_balance.map(|b| Balance { gain: b[0], offset: b[1] }),
-            };
-            let ebp = self.engine == ColorEngine::Psi24 && !grey;
-            // the table path (rpd.pf + saturation / tone links on the RPD table) is for everything but PSI 2.4
-            let t = match adj {
-                Some(a) if (a.saturation != 0 || a.tone != Tone::None) && !ebp => Some(self.table_for(&o.table, &self.profiles.join(self.rpd_profile_name), a)?),
-                _ => None,
-            };
-            // PSI 2.4 colour: the Kodak CMM (a sampled 65^3 RPD -> sRGB table) then the
-            // EBP stages on float planes (`render_hq`), so the 16-bit output has no banding.
-            // Saturation / tone then act on the finished sRGB (the Lab chain as an sRGB table), so EBP stays.
-            let out = if ebp {
-                // PSI 2.4: contrast acts after EBP (Gain & Offset would absorb it on the RPD field)
-                let adj_rpd = adj.map(|a| Adjust { contrast: 0, ..*a });
-                let field = colour::rpd_field(part, &o.negmat, &o.lut, self.scp_smooth.as_deref(), bal.as_ref(), adj_rpd.as_ref());
-                let mut img = match decisions {
-                    Some(d) => pakon_image::psi24::render_hq_given(&field, d),
-                    None => pakon_image::psi24::render_hq(&field, pakon_image::ebp::Gamma::Auto { cap: pakon_image::psi24::GAMMA_CAP }).0,
-                };
-                pakon_image::psi24::apply_contrast(&mut img, adj.map_or(0, |a| a.contrast));
-                if let Some(a) = adj.filter(|a| a.saturation != 0 || a.tone != Tone::None) {
-                    let t = self.srgb_table_for(a)?;
-                    adjust::apply_srgb_table(&mut img, t.as_ref());
-                }
-                img
-            } else {
-                colour::render_oem_scp(part, &o.negmat, &o.lut, t.as_deref().unwrap_or(&o.table), self.scp_luts.as_deref(), bal.as_ref(), adj, grey)
-            };
-            let keep_colour = adj.is_some_and(|a| a.tone != Tone::None);
-            let pos = if grey && !keep_colour { Picture16Owned::Grey(colour::to_grey(out.view())) } else { Picture16Owned::Rgb(out) };
-            // the PSI 2.4 float render is `round(f * 257)`: round back with `(v + 128) / 257` (`>> 8` would
-            // shift up to half a level); the other engines' 16-bit values are scaled differently
-            let r = match (&pos, ebp) {
-                (Picture16Owned::Rgb(a), true) => a.mapv(|v| ((v as u32 + 128) / 257) as u8),
-                _ => output::to_u8(&pos.picture()),
-            };
-            return Ok((pos, r));
+            return self.engine.render(self, o, i, part, adj, decisions);
         }
         let p = fallback::invert_c41(part, self.base, &self.lut);
         if grey {
@@ -1427,7 +1344,7 @@ impl Previewer {
     /// The EBP decisions of frame `i`'s full-resolution render with `adj` (sharpness left out: it hardly
     /// moves them), computed once per (frame, adjustment).
     fn decisions_for(&self, i: usize, adj: Option<&Adjust>) -> Result<Option<pakon_image::ebp::HqParams>, String> {
-        if !self.renderer.uses_psi24_ebp() {
+        if !self.renderer.has_decisions() {
             return Ok(None);
         }
         // The field the decisions come from moves only with the red / green / blue + brightness offsets
@@ -1443,7 +1360,7 @@ impl Previewer {
         // while drag steps age out). The main pane and the filmstrip ask for the same key at once: one computes.
         cached(&self.decisions, &self.decisions_busy, key, || {
             let Some(base) = self.field_for(i)? else { return Ok(None) };
-            Ok(Some(self.renderer.psi24_decisions_from(&base, adj)))
+            Ok(self.renderer.decisions_from(&base, adj))
         })
     }
 
@@ -1456,7 +1373,7 @@ impl Previewer {
             let rgb = npy.view3()?;
             let full = rgb.slice(s![a..b, .., ..]);
             let part = Orient::default().apply(full, self.base_k).as_standard_layout().into_owned();
-            Ok(self.renderer.psi24_field(i, part.view(), None).map(std::sync::Arc::new))
+            Ok(self.renderer.field(i, part.view(), None).map(std::sync::Arc::new))
         })
     }
 
@@ -1581,13 +1498,12 @@ mod tests {
         }
         let shifts = (0..frames).map(|i| [40.0 * i as f32 - 90.0, 25.5, 130.25 - 10.0 * i as f32]).collect();
         Renderer {
-            engine: ColorEngine::Psi24,
+            engine: ColorEngine::Psi24.engine(),
             grey: false,
             base: [60000.0, 50000.0, 40000.0],
             flare: None,
             rpd_balance: None,
             profiles: PathBuf::new(),
-            rpd_profile_name: ColorEngine::Psi24.rpd_profile_name(),
             slide: None,
             oem: Some(Oem { negmat, lut: colour::c41_lut(), table: Table::from_u8(52, ColorEngine::Psi24.rpd_table_bytes()).unwrap() }),
             lut: colour::c41_lut(),
@@ -1647,15 +1563,15 @@ mod tests {
                     .filter(|a| *a != Adjust::default());
                 // the 8-bit planes entering EBP, value for value: from the field with the offsets in, and from
                 // the unshifted field shifted while the CMM reads it
-                let direct = pakon_image::psi24::pre_ebp(&p.renderer.psi24_field(i, part.view(), folded.as_ref()).unwrap());
-                let base = p.renderer.psi24_field(i, part.view(), None).unwrap();
+                let direct = pakon_image::psi24::pre_ebp(&p.renderer.field(i, part.view(), folded.as_ref()).unwrap());
+                let base = p.renderer.field(i, part.view(), None).unwrap();
                 let shifted = match &folded {
                     Some(f) => pakon_image::psi24::pre_ebp_shifted(&base, f.offsets()),
                     None => pakon_image::psi24::pre_ebp(&base),
                 };
                 assert!(direct.p == shifted.p, "frame {i} {adj:?}: the 8-bit planes differ");
                 // and the decisions, through the previewer (kept field, cache) against the reference
-                let want = p.renderer.psi24_decisions(i, part.view(), folded.as_ref()).unwrap();
+                let want = p.renderer.decisions(i, part.view(), folded.as_ref()).unwrap();
                 let got = p.decisions_for(i, adj.as_ref()).unwrap().unwrap();
                 assert_eq!(format!("{got:?}"), format!("{want:?}"), "frame {i} {adj:?}");
                 assert_eq!((got.gamma.to_bits(), got.nv.to_bits(), got.bp_mean.to_bits()), (want.gamma.to_bits(), want.nv.to_bits(), want.bp_mean.to_bits()));
@@ -1663,6 +1579,24 @@ mod tests {
         }
         // one field per frame, read once
         assert_eq!(p.fields.lock().unwrap().map.len(), frames);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without the unit's archive PSI 2.4 renders through its generic matrix and PSI 3 has no OEM path; an
+    /// archive that does not decode gives neither one.
+    #[test]
+    fn engines_without_the_units_archive() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut env = Env::from_env(&repo, None);
+        env.eeprom_dir = None;
+        assert!(!env.adjustable(ColorEngine::Psi3) && env.oem_path_for(ColorEngine::Psi3).is_none());
+        assert!(env.adjustable(ColorEngine::Psi24) && env.oem_path_for(ColorEngine::Psi24).is_some());
+        let dir = std::env::temp_dir().join(format!("pakon-roll-no-archive-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        env.eeprom_dir = Some(dir.clone());
+        for e in [ColorEngine::Psi3, ColorEngine::Psi24] {
+            assert!(!env.adjustable(e) && env.oem_path_for(e).is_none(), "{e:?}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
