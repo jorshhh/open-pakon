@@ -772,7 +772,7 @@ are rejected, 6 is not interpretable. Type 5 is not `u8 * 257`, and `round(u16 /
 | type 5, u16 | `assets/cmm65.u16` | float planes of the HQ path |
 
 Both are 65^3 grids, R-major, inputs `round(i * 4095 / 64)`, i.e. the 12-bit `cmm_in` of the previous step, output
-sRGB. `assets/make_psi24_tables.py` documents how they were produced. Type 5 sits +0.5..+0.9 u8 levels above type 1 in
+sRGB. The `psi24_tables` example (`pakon-image/examples/psi24_tables.rs`) documents how they were produced. Type 5 sits +0.5..+0.9 u8 levels above type 1 in
 the shadows, which is why the exact path must use the u8 table.
 
 Lookup is tetrahedral (`Table::lookup_tetra`: six tetrahedra per cell along the main diagonal, four corners),
@@ -978,7 +978,7 @@ sweeps; M3 = shifts off, M4 = shifts and EBP on). Roll 1 (four frames, 2250 x 15
 
 So the embedded tables `cmm65.u16`, `cmm65_u8.u8` and `rpd_24.srgb52.u8` cannot be rebuilt from this repo yet:
 the CMM harness and `kodakcms.dll` (from the PSI 2.4 install, `System32/kodakcms.dll`, 540 672 bytes,
-SHA-256 `4cac6899d5b365821733281e5e850bf331ad4bf45189daa17b29bb3347ff8fa8`) are not committed. `assets/make_psi24_tables.py`
+SHA-256 `4cac6899d5b365821733281e5e850bf331ad4bf45189daa17b29bb3347ff8fa8`) are not committed. `cargo run --release -p pakon-image --example psi24_tables -- <harness out dir>`
 reorders the harness output into the committed layout and checks it against the committed tables.
 
 ### Running the tools
@@ -1001,6 +1001,9 @@ with their shifts.
 - `SHIFTS="r,g,b;r,g,b;..."` replaces the real shifts (for example open-pakon's own KCDFS ones);
   `DSHIFT=r,g,b` adds a constant to every shift; `PSI24_HQ=1` as above.
 - The gated integration test `tests/psi24_ref.rs` runs the same frames against `PAKON_PSI24_REF=<1.look dir>`.
+
+`psi24_tables <harness out dir> [<output dir>]`: reorders the CMM harness output into `cmm65.u16` and `cmm65_u8.u8`
+and checks them against the committed tables (exit 1 on a difference); with an output dir it also writes them there.
 
 `psi24_decisions_bench <OEM raw>...`: times the decision step stage by stage on real frames and prints the
 decisions (`RAYON_NUM_THREADS`, `REPS`, `OFFSETS` = RPD shifts added as the brightness slider does,
