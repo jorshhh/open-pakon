@@ -477,6 +477,10 @@ pub async fn api_export_frames(State(app): State<Arc<App>>, body: Bytes) -> Resp
         }
         roll.frames.clear();
         roll.processing = true;
+        // the export sizes its workers by memory: give back what the Adjust previews keep beyond their crops
+        if let Some(p) = &roll.previews {
+            p.release_kept();
+        }
         (meta, roll.scan_path.clone())
     };
     let color_engine = color_engine_from(&body, meta.film);
