@@ -29,7 +29,7 @@ const KEYS = [
 const n = computed(() => roll.crops.length);
 // Colour edits and sharpening need the OEM colour path (the scanner's
 // EEPROM archive and rpd.pf) or a slide; without them only turn and flip.
-const adjustable = computed(() => !!meta.value?.adjustable || colorEngine.value === 'psi24');
+const adjustable = computed(() => !!(colorEngine.value === 'psi24' ? meta.value?.adjustable_psi24 : meta.value?.adjustable));
 const isSlide = computed(() => meta.value?.film === 'slide');
 const colorEngine = computed<ColorEngine>(() => (isSlide.value ? 'psi3' : roll.colorEngine));
 const shown = computed(() => app.space === 'adjust' && !!meta.value && n.value > 0);

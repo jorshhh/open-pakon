@@ -269,6 +269,16 @@ impl Env {
         Some(Oem { negmat, lut: colour::c41_lut(), table: Table::from_u8(52, engine.rpd_table_bytes()).ok()? })
     }
 
+    /// Whether [`oem_path_for`](Self::oem_path_for) gives PSI 2.4 a colour
+    /// path, without its no-archive warning.
+    pub fn psi24_adjustable(&self) -> bool {
+        self.profiles().join(ColorEngine::Psi24.rpd_profile_name()).is_file()
+            && self.eeprom_dir.as_ref().is_none_or(|dir| {
+                let copies = pakon_proto::eeprom::load_dir(dir);
+                pakon_proto::eeprom::decode(pakon_proto::eeprom::as_refs(&copies)).decodable
+            })
+    }
+
     /// The slide path: the unit's PosMatrix when its archive decodes, else
     /// the factory one (`_slide_path`).
     pub fn slide_path(&self) -> Result<slide::SlidePath, String> {
@@ -387,6 +397,10 @@ pub struct Meta {
     /// has none, only the turn and flips.
     #[serde(default)]
     pub adjustable: bool,
+    /// The same on PSI 2.4 colour negative: its profile is here and the
+    /// unit's archive decodes (or there is none: the generic matrix).
+    #[serde(default)]
+    pub adjustable_psi24: bool,
 }
 
 /// The SBA parameter file for the raw's DX code, and the strip's film base
@@ -661,6 +675,7 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
         moved: plan.and_then(|p| p.moved),
         strips: strip_list,
         adjustable: film == FilmKind::Slide || oem.is_some(),
+        adjustable_psi24: film != FilmKind::Slide && env.psi24_adjustable(),
     })
 }
 
@@ -1021,16 +1036,15 @@ impl Renderer {
         self.render_with(i, part, adj, None)
     }
 
-    /// The PSI 2.4 RPD field of `part` when this render goes through the CMM and EBP (not grey, no
-    /// saturation / tone table), else None.
-    /// Whether a render goes through the PSI 2.4 float chain with EBP (the only render that has decisions
+    /// Whether renders go through the PSI 2.4 float chain with EBP (the only render that has decisions
     /// to share): needs the OEM data, no grey, no slide. Saturation and tone are applied after it.
-    fn uses_psi24_ebp(&self, _adj: Option<&Adjust>) -> bool {
+    fn uses_psi24_ebp(&self) -> bool {
         self.oem.is_some() && self.engine == ColorEngine::Psi24 && !self.grey && self.slide.is_none()
     }
 
+    /// The PSI 2.4 RPD field of `part` when renders go through the CMM and EBP, else None.
     fn psi24_field(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>) -> Option<Vec<Vec<f32>>> {
-        if !self.uses_psi24_ebp(adj) {
+        if !self.uses_psi24_ebp() {
             return None;
         }
         let o = self.oem.as_ref()?;
@@ -1413,7 +1427,7 @@ impl Previewer {
     /// The EBP decisions of frame `i`'s full-resolution render with `adj` (sharpness left out: it hardly
     /// moves them), computed once per (frame, adjustment).
     fn decisions_for(&self, i: usize, adj: Option<&Adjust>) -> Result<Option<pakon_image::ebp::HqParams>, String> {
-        if !self.renderer.uses_psi24_ebp(adj) {
+        if !self.renderer.uses_psi24_ebp() {
             return Ok(None);
         }
         // The field the decisions come from moves only with the red / green / blue + brightness offsets

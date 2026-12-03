@@ -662,8 +662,12 @@ pub fn noise_level(r: &[i32], b: &[i32], w: usize, h: usize) -> f32 {
     noise_level_of_diff(&d, w, h)
 }
 
-/// [`noise_level`] from `R - B`.
+/// [`noise_level`] from `R - B`. 0 (no noise) for a field with fewer than two
+/// interior pixels, where the DLL's denominator `n*64 - 64` is 0 or less.
 fn noise_level_of_diff(d: &[i32], w: usize, h: usize) -> f32 {
+    if w < 3 || h < 3 || (w - 2) * (h - 2) < 2 {
+        return 0.0;
+    }
     let sum: i64 = (1..h - 1)
         .into_par_iter()
         .map(|y| {
@@ -1065,6 +1069,18 @@ pub fn hq_apply(f: &mut FPlanes, p: &HqParams, opts: HqOptions) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn noise_level_of_a_tiny_field_is_zero() {
+        for (w, h) in [(0, 0), (1, 1), (2, 5), (3, 3), (5, 2)] {
+            let p: Vec<i32> = (0..w * h).map(|i| (i as i32 * 37) % 255).collect();
+            let z = vec![0; w * h];
+            assert_eq!(noise_level(&p, &z, w, h), 0.0, "{w}x{h}");
+        }
+        // two interior pixels: a real estimate
+        let p: Vec<i32> = (0..12).map(|i| (i * 37) % 255).collect();
+        assert!(noise_level(&p, &[0; 12], 4, 3).is_finite());
+    }
 
     /// A smooth gradient with per-channel ranges, `lo..hi` in `level << 4` units.
     fn ramp(w: usize, h: usize, lo: [u16; 3], hi: [u16; 3]) -> Planes {

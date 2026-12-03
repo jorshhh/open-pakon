@@ -39,6 +39,7 @@ export interface RollMeta {
   dx_order?: boolean;    // put in that order from their DX codes
   first_frame?: number | null;  // row where the first picture found starts
   adjustable?: boolean;  // colour edits and sharpening render (OEM or slide path)
+  adjustable_psi24?: boolean;  // the same on PSI 2.4
 }
 // One cut strip on the ribbon: full rows [start, end), fed = its place in the feed.
 export interface Strip { start: number; end: number; fed: number }
