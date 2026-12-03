@@ -283,6 +283,17 @@ fn scan_from_slice(uc: &mut Unicorn<State>, input: &[u8], fmt: &str, arg_base_id
     (assigned, pos)
 }
 
+/// Where a file the KCDFS core opens is on the host: `oem/psi24/KCDFS/`,
+/// except its parameter tables, the same bytes as the Ansel SBA's, kept
+/// once in `oem/ansel/sba/Pcode/`.
+fn host_file(kcdfs_dir: &Path, name: &str) -> PathBuf {
+    if name.eq_ignore_ascii_case("dls_1.7.pcode") {
+        kcdfs_dir.join("../../ansel/sba/Pcode/pcode-dls_1.7")
+    } else {
+        kcdfs_dir.join(name)
+    }
+}
+
 fn stub(uc: &mut Unicorn<State>, addr: u32) {
     let Some(name) = emu::stub_name(uc, addr) else { return };
     match emu::crt_stub(uc, &name, "OEM KCDFS code") {
@@ -304,7 +315,7 @@ fn stub(uc: &mut Unicorn<State>, addr: u32) {
         "fopen" => {
             let raw_path = read_cstr(uc, arg(uc, 0));
             let file_name = raw_path.rsplit(['/', '\\']).next().unwrap_or(&raw_path);
-            let host_path = uc.get_data().kcdfs_dir.join(file_name);
+            let host_path = host_file(&uc.get_data().kcdfs_dir, file_name);
             match std::fs::read(&host_path) {
                 Ok(data) => match bump(uc, 32, None) {
                     Ok(fp) => {
@@ -546,7 +557,7 @@ impl Kcdfs {
         e.write(G_SCP_PARAMS + 16, &0.199f64.to_le_bytes())?;
 
         // Decode dls_1.7.pcode.
-        let pcode_path = dir.join("dls_1.7.pcode");
+        let pcode_path = host_file(dir, "dls_1.7.pcode");
         let pcode_bytes = std::fs::read(&pcode_path).map_err(|err| format!("{}: {err}", pcode_path.display()))?;
         let pcode_src = e.alloc(pcode_bytes.len() as u32 + 2, Some(&pcode_bytes))?;
         check(e.call(F_DECODE_PCODE, &[pcode_src, pcode_bytes.len() as u32, G_PCODE_PTR])?, "SbaDecodePcode")?;
