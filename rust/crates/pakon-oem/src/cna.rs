@@ -106,7 +106,10 @@ pub struct Cna {
     imp: u32,
     image: u32,
     data: u32,
+    err: u32,
     max_px: usize,
+    /// The bump heap's top after `new`: each picture's scratch is dropped back to it.
+    heap_mark: u32,
 }
 
 /// A CNA tone scale: 12-bit neutral in, 12-bit neutral out.
@@ -144,7 +147,9 @@ impl Cna {
         ptr(&mut e, 0xDC, 2 * HIST)?; // the tone scale
         let data = e.alloc(6 * px, None)?;
         let image = e.alloc(0x40, None)?;
-        Ok(Cna { e, imp, image, data, max_px })
+        let err = e.alloc(4, None)?;
+        let heap_mark = e.uc.get_data().heap();
+        Ok(Cna { e, imp, image, data, err, max_px, heap_mark })
     }
 
     /// The tone scale for one picture: `img` (rows, cols, 3) 12-bit RPD, `shifts` the
@@ -154,6 +159,7 @@ impl Cna {
         if h * w > self.max_px || h < 3 || w < 3 {
             return Err(format!("CNA picture {w}x{h} out of range"));
         }
+        self.e.uc.get_data_mut().set_heap(self.heap_mark);
         let e = &mut self.e;
         let px: Vec<i16> = img.iter().copied().collect();
         e.write(self.data, &le_i16s(&px))?;
@@ -171,10 +177,10 @@ impl Cna {
         for off in [0xA8u32, 0xAC, 0xB0, 0xB4, 0xE0] {
             e.write(self.imp + off, &neg)?;
         }
-        let err = e.alloc(4, None)?;
+        e.write(self.err, &[0; 4])?;
         e.uc.reg_write(RegisterX86::ECX, self.imp as u64).map_err(emu::uc_err)?;
-        e.call(F_ANALYZE, &[err, self.image])?;
-        if e.u32(err) != 0 {
+        e.call(F_ANALYZE, &[self.err, self.image])?;
+        if e.u32(self.err) != 0 {
             return Err("CNA analysis returned an error".into());
         }
         let t = e.u32(self.imp + 0xDC);

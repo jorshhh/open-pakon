@@ -769,7 +769,8 @@ impl Flesh {
         e.write(self.imp + RESULTS, &[0u8; 0x38])?;
         let out = e.alloc(4, None)?;
         e.uc.reg_write(RegisterX86::ECX, self.imp as u64).map_err(emu::uc_err)?;
-        // (out, scene, image, image, SBA shifts, exposure level 0.0, 1, opts byte 1)
+        // (out, scene, image, image, SBA shifts, exposure level 0.0, 1, last argument: never read by
+        // FUN_101c92c0)
         e.call(F_ANALYZE, &[out, self.scene, self.image, self.image, self.shifts, 0, 1, 0])?;
         let err = e.u32(out);
         if err != 0 {

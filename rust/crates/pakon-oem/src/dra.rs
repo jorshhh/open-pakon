@@ -98,6 +98,8 @@ pub struct Dra {
     imp: u32,
     cna: u32,
     result: u32,
+    /// The bump heap's top after `new`: each call's scratch is dropped back to it.
+    heap_mark: u32,
 }
 
 impl Dra {
@@ -133,12 +135,14 @@ impl Dra {
         }
         let cna = e.alloc(2 * N as u32, None)?;
         let result = e.alloc(4, None)?;
-        Ok(Dra { e, imp, cna, result })
+        let heap_mark = e.uc.get_data().heap();
+        Ok(Dra { e, imp, cna, result, heap_mark })
     }
 
     /// DRA after CNA: `lum` and `edge` CNA's histograms of the neutral and of its edge pixels (first
     /// [`N`] bins), `cna` CNA's tone scale. Returns the combined scale `dra[cna[i]]`.
     pub fn lut(&mut self, lum: &[u32], edge: &[u32], cna: &[u16; N]) -> Result<Box<[u16; N]>, String> {
+        self.e.uc.get_data_mut().set_heap(self.heap_mark);
         let e = &mut self.e;
         let (h_lum, h_edge) = (e.u32(self.imp + 0x1C8C), e.u32(self.imp + 0x1C90));
         e.write(h_lum, &le_u32s(&lum[..N]))?;

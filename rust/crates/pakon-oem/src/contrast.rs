@@ -148,6 +148,8 @@ pub struct Contrast {
     lut_in: u32,
     lut_out: u32,
     result: u32,
+    /// The bump heap's top after `with`: each call's scratch is dropped back to it.
+    heap_mark: u32,
     pub settings: Settings,
 }
 
@@ -176,7 +178,8 @@ impl Contrast {
         let lut_in = e.alloc(2 * N as u32, None)?;
         let lut_out = e.alloc(2 * N as u32, None)?;
         let result = e.alloc(4, None)?;
-        Ok(Contrast { e, imp, lut_in, lut_out, result, settings })
+        let heap_mark = e.uc.get_data().heap();
+        Ok(Contrast { e, imp, lut_in, lut_out, result, heap_mark, settings })
     }
 
     /// The AutoTone LUT with its slope held to the level's limits (unchanged without `bConstrainSlope`).
@@ -184,6 +187,7 @@ impl Contrast {
         if !self.settings.constrain {
             return Ok(Box::new(*lut));
         }
+        self.e.uc.get_data_mut().set_heap(self.heap_mark);
         let e = &mut self.e;
         let b: Vec<u8> = lut.iter().flat_map(|v| v.to_le_bytes()).collect();
         e.write(self.lut_in, &b)?;

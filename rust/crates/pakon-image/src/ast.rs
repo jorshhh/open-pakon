@@ -37,7 +37,7 @@ pub const N: usize = 4096;
 impl Ast {
     /// The chroma gain per neutral level (Q14) for a tone LUT.
     pub fn gains(&self, lut: &[i16; N]) -> Box<[i32; N]> {
-        let d = self.slope_delta;
+        let d = self.slope_delta.clamp(1, N / 2 - 1);
         let two_d = (2 * d) as f64;
         let mut s = vec![0usize; N];
         for i in d..N - d {

@@ -233,6 +233,7 @@ impl Pfd {
     /// Per level 0..levels-1 (`FUN_1024d8b0`'s prologue; the coarsest detail level takes the vector's first).
     fn thresholds(&self, levels: usize, start: usize) -> Vec<i32> {
         let g = &self.gradient_thresholds;
+        assert!(!g.is_empty(), "PFD needs at least one gradient threshold");
         (0..levels - 1)
             .map(|i| {
                 let v = if i == levels - 2 { g[0] } else { g[i.min(g.len() - 1)] };

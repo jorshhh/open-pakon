@@ -532,9 +532,6 @@ fn sba_inputs(env: &Env, raw: &Path, rgb: ArrayView3<u16>, first_frame: Option<u
     (dpi, dmin)
 }
 
-/// OEM SBA per-frame RPD shifts for raw crops, balanced against `roll`
-/// (default the crops), and the roll's SCP LUTs when that stage is on and
-/// ran; None when the balance cannot run or fails (`_sba_shifts`).
 /// The OEM scene balance of a set of frames: the per-frame RPD shifts, the roll's SCP LUTs and the
 /// per-frame CNA tone scales, when those stages ran.
 pub(crate) struct OemBalance {
@@ -564,6 +561,106 @@ fn tone_helper_aggr(lum: &[u32]) -> u8 {
     if var.max(0.0).sqrt() > 1.0 { 2 } else { 1 }
 }
 
+/// Flesh: one exposure shift per frame from its skin, to add to the balance (PSI 3's
+/// analyzePostBalance adds it to the SBA shifts before anything reads them).
+fn flesh_shifts(env: &Env, dll: &Path, imgs: &[Array3<i16>], shifts: &[[f32; 3]], mapped: &dyn Fn(&Array3<i16>) -> Array3<i16>, max_px: usize) -> Result<Vec<[i16; 3]>, String> {
+    let mut f = pakon_oem::flesh::Flesh::new(dll, &pakon_oem::flesh::flesh_dir(&env.repo), max_px)?;
+    let mut out = Vec::with_capacity(imgs.len());
+    let mut found = Vec::new();
+    for (i, (img, s)) in imgs.iter().zip(shifts).enumerate() {
+        let r = f.analyze(mapped(img).view(), s.map(|v| v.round() as i16))?;
+        if r.shift != [0; 3] {
+            found.push(format!("{}: {}", i + 1, r.shift[1]));
+        }
+        out.push(r.shift);
+    }
+    eprintln!("OEM flesh: {} of {} frames shifted ({})", found.len(), imgs.len(), found.join(", "));
+    Ok(out)
+}
+
+/// A refinement of the AutoTone curve that failed on some frame.
+enum Refine {
+    Dra(String),
+    Contrast(String),
+}
+
+/// AutoTone (analyzeAutoTone's order): CNA's tone scale per frame, refined by DRA from CNA's own
+/// histograms, then held by ContrastAdjust to the aggressiveness level's slope limits. Returns the
+/// tone scales and each frame's aggressiveness (1 low, 2 high). DRA or ContrastAdjust failing on any
+/// frame leaves that stage out for every frame, so one roll is rendered one way.
+fn auto_tone(
+    env: &Env,
+    dll: &Path,
+    imgs: &[Array3<i16>],
+    shifts: &[[f32; 3]],
+    mapped: &dyn Fn(&Array3<i16>) -> Array3<i16>,
+    max_px: usize,
+) -> Result<(Vec<Box<[f32; 4096]>>, Vec<u8>), String> {
+    let mut c = pakon_oem::cna::Cna::new(dll, &pakon_oem::cna::cna_dpi(&env.repo), max_px)?;
+    let mut frames = Vec::with_capacity(imgs.len());
+    for (img, s) in imgs.iter().zip(shifts) {
+        let lut = c.lut(mapped(img).view(), s.map(|v| v.round() as i16))?;
+        let (lum, edge) = c.histograms();
+        // resolveContrastAggressiveNess: ToneHelper's level, capped low by CNA's ELMO test
+        // (userContrast is never set by Pakon, so 0: the tree decides).
+        let a = if c.elmo() { 1 } else { tone_helper_aggr(&lum[..4096]) };
+        frames.push((lut, lum, edge, a));
+    }
+    let mut d = if env.dra {
+        pakon_oem::dra::Dra::new(dll, &pakon_oem::dra::dra_dpi(&env.repo)).map_err(|e| eprintln!("WARNING: OEM DRA off ({e})")).ok()
+    } else {
+        None
+    };
+    let mut k = if env.contrast_adjust {
+        pakon_oem::contrast::Contrast::new(dll, &pakon_oem::contrast::contrast_dpi(&env.repo))
+            .map_err(|e| eprintln!("WARNING: OEM ContrastAdjust off ({e})"))
+            .ok()
+    } else {
+        None
+    };
+    let (t, ranges, held) = loop {
+        let mut run = || -> Result<_, Refine> {
+            let (mut t, mut ranges, mut held) = (Vec::with_capacity(frames.len()), Vec::new(), 0);
+            for (lut, lum, edge, a) in &frames {
+                let mut lut = lut.clone();
+                if let Some(dra) = d.as_mut() {
+                    lut = dra.lut(lum, edge, &lut).map_err(Refine::Dra)?;
+                    ranges.push(format!("{:?}", dra.range()));
+                }
+                if let Some(ca) = k.as_mut() {
+                    lut = ca.constrain(&lut, 0, *a as u32).map_err(Refine::Contrast)?;
+                    held += ca.limits_hit().iter().any(|&x| x) as usize;
+                }
+                t.push(Box::new(lut.map(|v| v as f32)));
+            }
+            Ok((t, ranges, held))
+        };
+        match run() {
+            Ok(r) => break r,
+            Err(Refine::Dra(e)) => {
+                eprintln!("WARNING: OEM DRA off ({e})");
+                d = None;
+            }
+            Err(Refine::Contrast(e)) => {
+                eprintln!("WARNING: OEM ContrastAdjust off ({e})");
+                k = None;
+            }
+        }
+    };
+    if !ranges.is_empty() {
+        eprintln!("OEM DRA ranges: {}", ranges.join(" "));
+    }
+    let aggr: Vec<u8> = frames.iter().map(|f| f.3).collect();
+    let low: Vec<String> = aggr.iter().enumerate().filter(|(_, &a)| a < 2).map(|(i, _)| (i + 1).to_string()).collect();
+    eprintln!("OEM AutoTone: {} of {} frames low aggressiveness ({}); ContrastAdjust held {held}", low.len(), aggr.len(), low.join(", "));
+    Ok((t, aggr))
+}
+
+/// OEM SBA per-frame RPD shifts for raw crops, balanced against `roll`
+/// (default the crops), and the roll's SCP LUTs when that stage is on and
+/// ran; None when the balance cannot run or fails (`_sba_shifts`). Flesh, CNA,
+/// DRA and ContrastAdjust are optional: one that fails is left out for the
+/// whole roll, with a warning, and the balance is kept.
 fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Option<&[ArrayView3<u16>]>, dpi: Option<&str>, dmin: Option<[i64; 3]>) -> Option<OemBalance> {
     let oem = oem?;
     if crops.is_empty() || !env.sba_on() {
@@ -598,85 +695,22 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
             None => img.clone(),
         };
         if env.flesh {
-            // Flesh: one exposure shift per frame from its skin, added to the balance (PSI 3's
-            // analyzePostBalance adds it to the SBA shifts before anything reads them).
-            let mut f = pakon_oem::flesh::Flesh::new(&dll, &pakon_oem::flesh::flesh_dir(&env.repo), max_px)?;
-            let mut found = Vec::new();
-            for (i, (img, s)) in imgs.iter().zip(shifts.iter_mut()).enumerate() {
-                let r = f.analyze(mapped(img).view(), s.map(|v| v.round() as i16))?;
-                if r.shift != [0; 3] {
-                    found.push(format!("{}: {}", i + 1, r.shift[1]));
-                }
-                for (v, d) in s.iter_mut().zip(r.shift) {
-                    *v += d as f32;
-                }
+            match flesh_shifts(env, &dll, &imgs, &shifts, &mapped, max_px) {
+                Ok(f) => shifts.iter_mut().zip(f).for_each(|(s, d)| s.iter_mut().zip(d).for_each(|(v, d)| *v += d as f32)),
+                Err(e) => eprintln!("WARNING: OEM flesh off ({e})"),
             }
-            eprintln!("OEM flesh: {} of {} frames shifted ({})", found.len(), imgs.len(), found.join(", "));
         }
-        let tones = if env.cna {
-            let mut c = pakon_oem::cna::Cna::new(&dll, &pakon_oem::cna::cna_dpi(&env.repo), max_px)?;
-            // DRA refines CNA's scale from CNA's own histograms (analyzeAutoTone's order).
-            let mut d = if env.dra {
-                pakon_oem::dra::Dra::new(&dll, &pakon_oem::dra::dra_dpi(&env.repo)).map_err(|e| eprintln!("WARNING: OEM DRA off ({e})")).ok()
-            } else {
-                None
-            };
-            // ContrastAdjust then holds the curve's slope to the aggressiveness level's limits.
-            let mut k = if env.contrast_adjust {
-                pakon_oem::contrast::Contrast::new(&dll, &pakon_oem::contrast::contrast_dpi(&env.repo))
-                    .map_err(|e| eprintln!("WARNING: OEM ContrastAdjust off ({e})"))
-                    .ok()
-            } else {
-                None
-            };
-            let mut t = Vec::with_capacity(imgs.len());
-            let mut aggr = Vec::with_capacity(imgs.len());
-            let mut ranges = Vec::new();
-            let mut held = 0;
-            for (img, s) in imgs.iter().zip(&shifts) {
-                let img = mapped(img);
-                let mut lut = c.lut(img.view(), s.map(|v| v.round() as i16))?;
-                let (lum, edge) = c.histograms();
-                // resolveContrastAggressiveNess: ToneHelper's level, capped low by CNA's ELMO test
-                // (userContrast is never set by Pakon, so 0: the tree decides).
-                let a = if c.elmo() { 1 } else { tone_helper_aggr(&lum[..4096]) };
-                aggr.push(a);
-                if let Some(dra) = d.as_mut() {
-                    match dra.lut(&lum, &edge, &lut) {
-                        Ok(l) => {
-                            lut = l;
-                            ranges.push(format!("{:?}", dra.range()));
-                        }
-                        Err(e) => {
-                            eprintln!("WARNING: OEM DRA off ({e})");
-                            d = None;
-                        }
-                    }
+        let (tones, aggr) = if env.cna {
+            match auto_tone(env, &dll, &imgs, &shifts, &mapped, max_px) {
+                Ok((t, a)) => (Some(t), Some(a)),
+                Err(e) => {
+                    eprintln!("WARNING: OEM CNA off ({e})");
+                    (None, None)
                 }
-                if let Some(ca) = k.as_mut() {
-                    match ca.constrain(&lut, 0, a as u32) {
-                        Ok(l) => {
-                            held += ca.limits_hit().iter().any(|&x| x) as usize;
-                            lut = l;
-                        }
-                        Err(e) => {
-                            eprintln!("WARNING: OEM ContrastAdjust off ({e})");
-                            k = None;
-                        }
-                    }
-                }
-                t.push(Box::new(lut.map(|v| v as f32)));
             }
-            if !ranges.is_empty() {
-                eprintln!("OEM DRA ranges: {}", ranges.join(" "));
-            }
-            let low: Vec<String> = aggr.iter().enumerate().filter(|(_, &a)| a < 2).map(|(i, _)| (i + 1).to_string()).collect();
-            eprintln!("OEM AutoTone: {} of {} frames low aggressiveness ({}); ContrastAdjust held {held}", low.len(), aggr.len(), low.join(", "));
-            (Some(t), Some(aggr))
         } else {
             (None, None)
         };
-        let (tones, aggr) = tones;
         Ok(OemBalance { shifts, scp, tones, aggr })
     };
     match run() {

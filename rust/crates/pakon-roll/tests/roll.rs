@@ -48,8 +48,10 @@ fn roll_matches_python(gold: &Path) {
     let mut env = Env::from_env(&repo(), None);
     env.eeprom_dir = Some(repo().join("backups/eeprom/F135-3054-cycle1"));
     env.work_dir = gold.join("roll-rs");
-    env.scp = false; // the Python pipeline had no SCP, CNA or falloff stage
+    env.scp = false; // the Python pipeline had no SCP, flesh, NRA, CNA or falloff stage
     env.falloff = false;
+    env.flesh = false;
+    env.nra = false;
     env.cna = false;
     let py = gold.join("roll-py");
 

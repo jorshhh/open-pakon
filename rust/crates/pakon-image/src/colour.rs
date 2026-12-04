@@ -318,6 +318,8 @@ pub struct Falloff {
 /// A [`Falloff`] laid over one picture: the offset per whole-pixel radius.
 pub struct FalloffField {
     by_radius: Vec<f32>,
+    /// The ceiling after the offset is added (the file's `max`).
+    pub max: f32,
     cx: i64,
     cy: i64,
 }
@@ -339,7 +341,7 @@ impl Falloff {
                 (self.scale as f64 * ((f * f + i2) / (f * f)).log10()).trunc() as f32
             })
             .collect();
-        FalloffField { by_radius, cx, cy }
+        FalloffField { by_radius, max: self.max, cx, cy }
     }
 }
 
@@ -367,7 +369,7 @@ fn rpd_adjusted<S: ScpTable + ?Sized>(
     tone: Option<&[f32; 4096]>,
     off: Option<&[f32; 3]>,
 ) -> [f32; 3] {
-    rpd_after(rpd_base(px, m, lut), contrast, scp_luts, bal, fall, tone, off)
+    rpd_after(rpd_base(px, m, lut), contrast, scp_luts, bal, (fall, 4095.0), tone, off)
 }
 
 /// The RPD picture of one negative pixel: density, then the NegMatrix, clamped to 12 bits.
@@ -377,12 +379,13 @@ fn rpd_base(px: &[u16], m: &Matrix, lut: &[f32]) -> [f32; 3] {
 }
 
 /// What follows the RPD picture in [`rpd_adjusted`]: SCP LUT, balance, falloff, tone, contrast, offsets.
+/// `fall` is the falloff offset at the pixel and the falloff file's ceiling (`max`).
 fn rpd_after<S: ScpTable + ?Sized>(
     rpd: [f32; 3],
     contrast: f32,
     scp_luts: Option<&S>,
     bal: Option<&Balance>,
-    fall: f32,
+    (fall, fall_max): (f32, f32),
     tone: Option<&[f32; 4096]>,
     off: Option<&[f32; 3]>,
 ) -> [f32; 3] {
@@ -396,7 +399,7 @@ fn rpd_after<S: ScpTable + ?Sized>(
         if let Some(b) = bal {
             o = (o * b.gain[c] + b.offset[c]).clamp(0.0, 4095.0);
         }
-        (o + fall).min(4095.0)
+        (o + fall).min(fall_max)
     });
     // A tone scale on the neutral (the mean of R, G, B), the colour differences kept: the OEM CNA
     // stage's cnaFwdMat -> cnaLut -> cnaInvMat.
@@ -446,6 +449,9 @@ pub enum ToneScale<'a> {
 /// the LUT are rounded.
 fn pfd_tone(rpd: &mut [Vec<f32>], w: usize, t: &[f32; 4096]) {
     let h = rpd.len();
+    if w == 0 || h == 0 {
+        return;
+    }
     let lut: [i16; 4096] = std::array::from_fn(|i| (t[i] + 0.5).floor().clamp(0.0, 4095.0) as i16);
     let mut px: Vec<i32> = rpd.iter().flat_map(|row| row.iter().map(|&v| (v + 0.5).clamp(0.0, 4095.0) as i32)).collect();
     crate::pfd::Pfd::default().apply(&mut px, w, h, &lut);
@@ -474,6 +480,9 @@ fn ast_tone(rpd: &mut [Vec<f32>], t: &[f32; 4096]) {
 /// LUT are rounded; the change it returns is added to the unrounded channels.
 fn citras_tone(rpd: &mut [Vec<f32>], w: usize, t: &[f32; 4096]) {
     let h = rpd.len();
+    if w == 0 || h == 0 {
+        return;
+    }
     let n: Vec<i16> = rpd
         .iter()
         .flat_map(|row| row.chunks_exact(3).map(|p| ((p.iter().map(|&v| (v + 0.5) as i32).sum::<i32>() + 1) / 3) as i16))
@@ -563,7 +572,7 @@ pub fn render_oem_scp(
                 Some(f) => std::array::from_fn(|c| f[(y * w + x) * 3 + c] as f32),
                 None => rpd_base(row.index_axis(Axis(0), x).as_slice().unwrap(), m, lut),
             };
-            let fall = fall.map_or(0.0, |f| f.at(x, y));
+            let fall = fall.map_or((0.0, 4095.0), |f| (f.at(x, y), f.max));
             v.extend(match tone {
                 Some(ToneScale::Citras(_) | ToneScale::Ast(_) | ToneScale::Pfd(_)) => rpd_after(base, 0.0, scp_luts, bal, fall, None, None),
                 Some(ToneScale::Point(t)) => rpd_after(base, contrast, scp_luts, bal, fall, Some(t), off.as_ref()),
