@@ -53,3 +53,6 @@ app.*.map.json
 
 # Copied from ../pakon-macos by tool/sync_resources.sh
 /assets/pakon/
+
+# notarized DMGs (tool/notarize.sh)
+/dist/
