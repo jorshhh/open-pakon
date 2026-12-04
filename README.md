@@ -105,11 +105,13 @@ It's an independent project, not made or supported by Kodak.
 6. **Adjust.** Press **Adjust** to see every frame. Click one (Shift-click
    a run, **Select all** for the roll) and use the controls on the right for
    colour, density, contrast and saturation, or turn and flip it. The
-   previews change as you click. **Colour** picks the look: PSI 3 (the
-   default) or PSI 2.4, the older Pakon software's, with deeper blacks and
-   stronger correction of under-exposed or tinted frames. Above the frames, **Sharpen** (Low,
-   Medium, High; the stronger settings also sharpen the film grain) and
-   **Remove dust** apply to the whole roll.
+   previews change as you click. Beside the frames, for the whole roll:
+   **Colour** picks the look: PSI 3 (the default; tick **Premium colour**
+   for contrast and range fitted to each frame) or PSI 2.4, the older Pakon
+   software's, with deeper blacks and stronger correction of under-exposed or
+   tinted frames. **Digital ICE** removes dust and scratches. **Sharpen**
+   (Low, Medium, High; the stronger settings also sharpen the film grain)
+   applies to the export only: the previews are for colour.
 7. **Save.** Press **Export**, then choose what to save: JPEGs, TIFFs, raw
    negatives or a contact sheet. Everything lands in your work folder
    (a `pakon` folder in your home folder unless you pick another), one

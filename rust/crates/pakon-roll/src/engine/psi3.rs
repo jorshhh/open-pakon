@@ -11,15 +11,23 @@ use pakon_image::psi24;
 use super::{render_table, Engine, Rendered, SceneBalance};
 use crate::{sba_shifts, Env, ExportRequest, Oem, Picture16Owned, Renderer};
 
-pub(crate) struct Psi3;
+/// `premium`: the Premium Color Path's tone stages too (CNA, DRA, ContrastAdjust, then PFD or AST), as
+/// `PAKON_OEM_CNA=1` turns on for plain PSI 3.
+pub(crate) struct Psi3 {
+    pub premium: bool,
+}
 
 impl Engine for Psi3 {
     fn name(&self) -> &'static str {
-        "PSI 3"
+        if self.premium { "PSI 3 Premium" } else { "PSI 3" }
     }
 
     fn about(&self) -> &'static str {
-        "Kodak Ansel colour and scene balance (default)."
+        if self.premium {
+            "Contrast and range fitted to each frame."
+        } else {
+            "Scene balance per frame. Same as TLX with Color Correction and Scene Balance on."
+        }
     }
 
     fn rpd_profile(&self) -> &'static str {
@@ -43,6 +51,13 @@ impl Engine for Psi3 {
     }
 
     fn balance(&self, env: &Env, req: &ExportRequest, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Option<&[ArrayView3<u16>]>) -> SceneBalance {
+        let premium;
+        let env = if self.premium && !env.cna {
+            premium = Env { cna: true, ..env.clone() };
+            &premium
+        } else {
+            env
+        };
         match sba_shifts(env, crops, oem, roll, req.sba_dpi.as_deref(), req.scene_dmin) {
             Some(b) => SceneBalance { shifts: Some(b.shifts), scp_luts: b.scp, tones: b.tones, aggr: b.aggr },
             None => SceneBalance::default(),

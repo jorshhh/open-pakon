@@ -22,7 +22,7 @@ Python app and C tools are kept at the git tag `python-final`.
 | `pakon-scan` | The one crate that uses both: OEM reply rules and busy polls (`cmd`), the event service, opening and model detection (`session`), light calibration (`calib`), the code-built scan (`scan`), eject and advance (`transport`), EEPROM read (`eeprom_read`), replay of captured scripts (`replay`). Everything goes through the `Link` trait, so the rules are tested against a simulated scanner. |
 | `pakon-image` | Raw stream to pictures: row layout, marker alignment and R/G/B registration (`decode`, `ribbon`), flat field (`flat`), OEM colour (`colour`), the PSI 2.4 render (`psi24`: Kodak CMM table, then `ebp`: Enhanced Black Printing), the no-EEPROM fallback (`fallback`), slide path (`slide`), film base and roll balance (`balance`), saturation / tone (`adjust`), TLX framing (`framing`), our IR dust removal (`ice`), DX film metadata (`film`), TIFF / JPEG / thumbnails / contact sheet (`output`), numpy-exact percentile and median (`stats`). |
 | `pakon-oem` | The OEM DLLs run under Unicorn: Digital ICE (`oem/DMLDICELib.dll`, `dice`) and Kodak Ansel scene and roll balance (`oem/PakonIMAu.dll`, `sba`), with PSI 3's flesh (`flesh`) and CNA (`cna`) analyses, PSI 2.4's KCDFS balance (`oem/psi24/PakonIMAu.dll`, `kcdfs`), with its own PE32 loader (`pe`) and the machine and import stubs the two `PakonIMAu.dll` hosts share (`emu`). |
-| `pakon-roll` | A roll from raw to exported frames: prescan (ribbon cache, preview strip), auto-frame, export (crop, ICE, balance, render, write). The colour engines (`engine/`: PSI 3, PSI 2.4) behind one `Engine` trait. Reads the image switches (`Env::from_env`). |
+| `pakon-roll` | A roll from raw to exported frames: prescan (ribbon cache, preview strip), auto-frame, export (crop, ICE, balance, render, write). The colour engines (`engine/`: PSI 3, PSI 3 Premium, PSI 2.4) behind one `Engine` trait. Reads the image switches (`Env::from_env`). |
 | `pakon-web` | The web service (axum + tokio): the `/api/*` routes and event streams the page uses, the order folders, EEPROM auto-archive, telemetry, update check. Binary `pakon_web`. |
 | `pakon-app` | The window (tao + wry + muda): WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux, around the service on a free localhost port. Binary `pakon_app` (`Pakon` in the Mac bundle). |
 | `pakon-cli` | `pakon_probe` and `pakon_replay`, for hardware debugging. |
@@ -259,8 +259,8 @@ missing required field answers 422.
 | `/api/autoframe` | POST, stream | Places a crop on every picture with the OEM framing (`full`, `half`, `pano`) |
 | `/api/preview` | GET | The preview strip (JPEG) |
 | `/api/engines` | GET | The colour engines for `film` (default `c41`; none for `slide`), the default first: `id` (what `color_engine` takes), `name`, `about`, `adjustable` (the edits render with it here). The prescan's `done` event carries the same list as `engines` |
-| `/api/adjust/open` | POST, stream | Adjust: renders the boxes small and works out the roll's scene balance, for the previews; `color_engine` (an engine's `id`, default `psi3`) |
-| `/api/adjust/{n}` | GET | Frame `n`'s preview (JPEG), its long side at `px` or under, with the edits in the query: `red`, `green`, `blue`, `brightness`, `contrast`, `saturation` (TLX units), `rotate` (degrees clockwise), `flip_h`, `flip_v`, and the roll's `sharpen` (`off`, `low`, `medium`, `high`) |
+| `/api/adjust/open` | POST, stream | Adjust: renders the boxes small and works out the roll's scene balance, for the previews; `color_engine` (an engine's `id`: `psi3` (default), `psi3premium`, `psi24`) |
+| `/api/adjust/{n}` | GET | Frame `n`'s preview (JPEG), its long side at `px` or under, with the edits in the query: `red`, `green`, `blue`, `brightness`, `contrast`, `saturation` (TLX units), `rotate` (degrees clockwise), `flip_h`, `flip_v`, and the roll's `sharpen` (`off`, `low`, `medium`, `high`; the page sends none: its previews are for colour) |
 | `/api/export_frames` | POST, stream | Exports the confirmed crops at full resolution, each with its edits (`edits`, one object per box, the preview's keys), the roll's `sharpen` and `ice`, and `color_engine` |
 | `/api/frames` | GET | The exported frames |
 | `/api/frames/{n}/thumb` | GET | One frame's thumbnail |
@@ -295,7 +295,7 @@ counts as unset.
 | `PAKON_OEM_SCP=0` | PSI 3: no SCP LUTs before the scene balance |
 | `PAKON_OEM_FLESH=0` | PSI 3: no flesh (skin) exposure shift |
 | `PAKON_OEM_FALLOFF=0` | PSI 3: no lens falloff correction |
-| `PAKON_OEM_CNA=1` | PSI 3: Premium Color Path's AutoTone (CNA, DRA, ContrastAdjust), rendered through PFD or AST |
+| `PAKON_OEM_CNA=1` | PSI 3: Premium Color Path's AutoTone (CNA, DRA, ContrastAdjust), rendered through PFD or AST; the PSI 3 Premium engine always runs it |
 | `PAKON_OEM_CITRAS=0` | with CNA on: apply its LUT to each pixel instead of through PFD / AST |
 | `PAKON_OEM_PFD=0` | with CNA on: Citras instead of PFD for high-aggressiveness frames |
 | `PAKON_OEM_DRA=0` | with CNA on: skip DRA after it |

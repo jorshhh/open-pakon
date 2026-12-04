@@ -72,7 +72,7 @@
     width: max-content; max-width: 280px; padding: 8px 10px;
     background: var(--color-ink); color: var(--color-paper);
     font: 500 0.8rem/1.45 var(--font-sans); text-align: left; text-transform: none;
-    white-space: normal; box-shadow: 3px 3px 0 0 var(--color-accent);
+    white-space: pre-line; box-shadow: 3px 3px 0 0 var(--color-accent);
     opacity: 0; pointer-events: none; transition: opacity 0.12s;
   }
   .tip.tip-left::after { left: auto; right: -8px; }

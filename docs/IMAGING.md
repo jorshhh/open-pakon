@@ -650,11 +650,24 @@ stages of ASCII LUT and parameter files (333 files in the install, under
 | 6 | `fugc/`, `deRender/`, `reRender/` | gamut, RIMM/ROMM colour-space management |
 | 7 | `Config/ColorCorrection/*.pf` | output colour space and effects |
 
-The OEM export exposes three toggles (PSI "Other Options"): **Color
-Correction (12-bit RPD)** (`rpd.pf`), **Color Scene Balance (8-bit sRGB)**
-(SBA/DSBA), and **Color Adjustments** (sliders, neutral by default). Ours
-reproduces the first two and the adjustments without the rest of the
-cascade.
+The OEM save options (the TLX `SAV_*` flags in `Interop.TLXLib.dll`, the "Other Options" boxes of
+`TLXClientDemo.exe`'s Save Settings) as `TLB.dll`'s save (`FUN_10026c90`) applies them [C]. PSI itself
+shows fewer: Use Dust and Scratch Removal/Digital Ice and Use Premium Color Path in its scan settings (each
+lockable per job: `JobScratchRemoval`, `JobPremiumColorPath`, `...Optional`), Apply Scene Balance, and the
+Color Adjust sliders; which `SAV_*` flags it sends was not traced.
+
+| Box | Flag | What it runs | Ours |
+|---|---|---|---|
+| Use Scratch Removal (if available) | `0x80` | Digital ICE | Digital ICE |
+| Use Color Correction (12 bit RPD) | `0x10` | the picture's density LUT (`FUN_10022a60`), then the 3×10 NegMatrix to 12-bit RPD (`FUN_1000d880`; slide film also `PIColorCorrectColRevPlanar`) | `rpd_base` |
+| Use Color Scene Balance Algorithm (8 bit sRGB) | `0x20` | `PIAnselColorSceneBalancePlanar` on the RPD picture, into a new picture: the Ansel cascade | NRA, SCP, SBA, flesh, falloff, and in Premium CNA, DRA, ContrastAdjust, PFD / AST |
+| Use Color Adjustments | `0x40` | `PIColorAdjustPlanar` (`FN_bApplyColorAdjustments`, below) | the Adjust sliders |
+| Use low resolution buffer | `0x08` | saves from the preview-sized buffer | none (exports are full size) |
+
+Without `0x20` the RPD picture only goes through `PIScaleAndRotatePlanar` (`FUN_10023560`). Standard
+or Premium is not a save option: it is the scan flag `SCAN_UsePremiumColorPath` (`0x100000`). Not traced:
+where the RPD-to-sRGB step (`rpd.pf`) happens in each case, and why the scene-balance box is labelled
+8-bit sRGB.
 
 ## Per-picture adjustments [C]
 
@@ -886,7 +899,7 @@ in Premium too.
 On roll 000028 it lifts the corners of the JPEGs by 33 luma levels on average (centre unchanged), which makes
 dark corners of flash pictures greyer.
 
-**Premium Color Path: what is ported [C for the code read].** With CNA on (`PAKON_OEM_CNA=1`), the PSI 3
+**Premium Color Path: what is ported [C for the code read].** In the PSI 3 Premium engine (the page's colour engine list, `psi3premium`), or in PSI 3 with `PAKON_OEM_CNA=1`, the PSI 3
 engine builds each frame's AutoTone LUT as `analyzeAutoTone` does (CNA, DRA, ContrastAdjust), takes the
 aggressiveness from CNA's ELMO test and ToneHelper's tree, and renders high frames through PFD and low ones
 through AST. Checked: PFD's pedestal bit for bit against the DLL; CNA, DRA and ContrastAdjust run the DLL's own
@@ -1084,6 +1097,9 @@ raw 16-bit (3 planes)
   instances. The chain order is Gain and Offset, Gamma, Noise Filter, Black Print, with every attribute at its
   constructor default (only `padValue` is set). The 12-bit instances (`0x10183e40`, `0x10180dc0`) are never called on
   the C-41 path. Without EBP a render has about 1.3x too much contrast and a shadow toe.
+- EBP is not optional in PSI 2.4: in `PIColorSceneBalanceColNegPlanar` the only branches on the way to the
+  `ImaEBPOperation` are the SCP LUT / shift / colour-adjust choices (they rejoin before it), failed allocations and
+  cleanup flags. A C-41 picture that gets the scene balance gets EBP.
 - Scene-balance dispatch: for C-41 (`film = 1`) `PIColorSceneBalanceColNegPlanar` (`0x10005860`) takes the EBP
   branch; the baked SCP LUT + shift step is `FUN_10001fe0`; contrast is `1 + p[9]/1000` (identity at default sliders);
   the roll-level calls (`PIKcdfsStartNewRoll` `0x1005ced4` ... `PIKcdfsGetShift_B` `0x1005ce70` string addresses in
@@ -1602,7 +1618,7 @@ to the core count while each fits in half the RAM (`workers_for`, budget
 | `PAKON_OEM_SBA=0` | roll balance instead of the OEM scene balance |
 | `PAKON_SBA_DMIN=0` | no scene film base for the SBA |
 | `PAKON_OEM_SCP=0` | no OEM SCP stage before the SBA (PSI 3) |
-| `PAKON_OEM_CNA=1` | the OEM CNA tone scale after the SBA (PSI 3; a Premium Color Path stage, off in Standard) |
+| `PAKON_OEM_CNA=1` | the OEM CNA tone scale after the SBA (PSI 3; a Premium Color Path stage, off in Standard; always on in PSI 3 Premium) |
 | `PAKON_OEM_CITRAS=0` | with CNA on: the CNA LUT on each pixel instead of through Citras |
 | `PAKON_OEM_DRA=0` | with CNA on: no DRA after it |
 | `PAKON_OEM_CONTRAST=0` | with CNA on: no ContrastAdjust slope limits |

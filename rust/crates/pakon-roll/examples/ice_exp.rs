@@ -7,7 +7,7 @@
 //!   cargo run --release -p pakon-roll --example ice_exp -- RAW OUT FILM [1|0] [ENGINE]
 //!
 //! FILM: c41, bw, bwc41 or slide; the fourth argument turns dust removal on
-//! (default) or off; ENGINE is the colour engine, psi3 (default) or psi24.
+//! (default) or off; ENGINE is the colour engine, psi3 (default), psi3premium or psi24.
 //! PAKON_OEM_DICE=0 uses the native port instead of DICE.
 use pakon_image::framing::Format;
 use pakon_roll::*;

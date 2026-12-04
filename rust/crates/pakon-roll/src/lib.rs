@@ -88,24 +88,27 @@ impl FilmKind {
     }
 }
 
-/// Colour rendering engine: PSI 3.x (Kodak Ansel + PSI 3 rpd.pf) or PSI 2.4
-/// (KCDFS SBA tuning + PSI 2.4 `PdenX1000_kpt1-gs1_3.pf`). The name the page
-/// sends; what each one does is in `engine/`.
+/// Colour rendering engine: PSI 3.x (Kodak Ansel + PSI 3 rpd.pf), the same with
+/// the Premium Color Path's tone stages, or PSI 2.4 (KCDFS SBA tuning + PSI 2.4
+/// `PdenX1000_kpt1-gs1_3.pf`). The name the page sends; what each one does is in
+/// `engine/`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ColorEngine {
     #[default]
     Psi3,
+    Psi3Premium,
     Psi24,
 }
 
 impl ColorEngine {
     /// Every engine, in the order the page lists them (the default first).
-    pub const ALL: [ColorEngine; 2] = [ColorEngine::Psi3, ColorEngine::Psi24];
+    pub const ALL: [ColorEngine; 3] = [ColorEngine::Psi3, ColorEngine::Psi3Premium, ColorEngine::Psi24];
 
     fn engine(self) -> &'static dyn Engine {
         match self {
-            ColorEngine::Psi3 => &engine::Psi3,
+            ColorEngine::Psi3 => &engine::Psi3 { premium: false },
+            ColorEngine::Psi3Premium => &engine::Psi3 { premium: true },
             ColorEngine::Psi24 => &engine::Psi24,
         }
     }
@@ -1911,7 +1914,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pakon-roll-no-archive-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         env.eeprom_dir = Some(dir.clone());
-        for e in [ColorEngine::Psi3, ColorEngine::Psi24] {
+        for e in ColorEngine::ALL {
             assert!(!env.adjustable(e) && env.oem_path_for(e).is_none(), "{e:?}");
         }
         let _ = std::fs::remove_dir_all(&dir);

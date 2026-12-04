@@ -115,7 +115,7 @@ film-sensor eject (#16), from the CLI and the app. Left:
   TLX software is needed to compare against.
 - PSI 3 Premium Color Path: the TLX checkbox that turns on Ansel's
   AutoTone modules (CNA, Citras, AST, DRA, PFD, ToneHelper). The tone path
-  is ported (`PAKON_OEM_CNA=1`): CNA, DRA, ContrastAdjust, the aggressiveness,
+  is ported (the PSI 3 Premium engine, or `PAKON_OEM_CNA=1`): CNA, DRA, ContrastAdjust, the aggressiveness,
   and PFD / AST for the render. Not yet: AREA, the automatic red-eye
   correction (the other Premium-only stages leave pixels alone); no OEM
   Premium scan to compare against (issue #126, `docs/IMAGING.md`).
