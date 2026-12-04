@@ -8,15 +8,15 @@ here=$(cd "$(dirname "$0")/.." && pwd)
 profile="${NOTARY_PROFILE:-pakon-notary}"
 identity="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk -F'"' '/Developer ID Application/{print $2; exit}')}"
 [ -n "$identity" ] || { echo "no Developer ID Application certificate in the keychain" >&2; exit 1; }
-built="$here/build/macos/Build/Products/Release/Pakon Film.app"
+built="$here/build/macos/Build/Products/Release/Pakon Invert.app"
 out="$here/dist"
-dmg="$out/Pakon Film.dmg"
+dmg="$out/Pakon Invert.dmg"
 ent="$here/tool/notarize.entitlements"
 mkdir -p "$out"
 
 # sign a copy: signing the build's own app breaks its signature on the next incremental flutter build
 stage=$(mktemp -d)
-app="$stage/Pakon Film.app"
+app="$stage/Pakon Invert.app"
 ditto "$built" "$app"
 ln -s /Applications "$stage/Applications"
 
@@ -27,7 +27,7 @@ for fw in "$app"/Contents/Frameworks/*.framework; do "${sign[@]}" "$fw"; done
 "${sign[@]}" --entitlements "$ent" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
-hdiutil create -quiet -volname "Pakon Film" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg"
+hdiutil create -quiet -volname "Pakon Invert" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg"
 rm -rf "$stage"
 codesign --force --timestamp --sign "$identity" "$dmg"
 

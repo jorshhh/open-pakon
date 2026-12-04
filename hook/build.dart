@@ -1,5 +1,5 @@
 // Builds the Rust library (native/, over crates/pakon-folder and ../pakon-macos's pakon-roll) with cargo and bundles it as the
-// app's code asset `package:pakon_film/pakon_film.dart`.
+// app's code asset `package:pakon_invert/pakon_invert.dart`.
 import 'dart:io';
 
 import 'package:code_assets/code_assets.dart';
@@ -12,7 +12,7 @@ void main(List<String> args) async {
     if (!input.config.buildCodeAssets) return;
     final code = input.config.code;
     if (code.targetOS != OS.macOS) {
-      throw UnsupportedError('pakon_film builds for macOS only (asked for ${code.targetOS})');
+      throw UnsupportedError('pakon_invert builds for macOS only (asked for ${code.targetOS})');
     }
     final target = switch (code.targetArchitecture) {
       Architecture.arm64 => 'aarch64-apple-darwin',
@@ -40,10 +40,10 @@ void main(List<String> args) async {
     if (result.exitCode != 0) {
       throw Exception('cargo build failed (${result.exitCode}):\n${result.stdout}\n${result.stderr}');
     }
-    final lib = targetDir.resolve('$target/release/libpakon_film.dylib');
+    final lib = targetDir.resolve('$target/release/libpakon_invert.dylib');
     output.assets.code.add(CodeAsset(
       package: input.packageName,
-      name: 'pakon_film.dart',
+      name: 'pakon_invert.dart',
       linkMode: DynamicLoadingBundled(),
       file: lib,
     ));

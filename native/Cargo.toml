@@ -1,5 +1,5 @@
 [package]
-name = "pakon_film"
+name = "pakon_invert"
 version = "0.1.0"
 description = "C API for the Flutter app over pakon-folder and pakon-roll: open a folder of raws, preview, export."
 edition = "2021"

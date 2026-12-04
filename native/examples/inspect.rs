@@ -10,14 +10,14 @@ use std::ffi::{c_char, CStr, CString};
 
 fn take(p: *mut c_char) -> String {
     let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
-    pakon_film::pf_free_string(p);
+    pakon_invert::pf_free_string(p);
     s
 }
 
 fn bytes(p: *mut u8, len: usize) -> Vec<u8> {
-    assert!(!p.is_null(), "{}", take(pakon_film::pf_last_error()));
+    assert!(!p.is_null(), "{}", take(pakon_invert::pf_last_error()));
     let v = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
-    pakon_film::pf_free_bytes(p, len);
+    pakon_invert::pf_free_bytes(p, len);
     v
 }
 
@@ -29,7 +29,7 @@ fn main() {
         std::fs::create_dir_all(out.join(d)).unwrap();
     }
     let t = std::time::Instant::now();
-    let r = take(pakon_film::pf_open(c(&a[0]).as_ptr(), c(&out.join("work").to_string_lossy()).as_ptr(), c(&a[1]).as_ptr(), None));
+    let r = take(pakon_invert::pf_open(c(&a[0]).as_ptr(), c(&out.join("work").to_string_lossy()).as_ptr(), c(&a[1]).as_ptr(), None));
     let v: serde_json::Value = serde_json::from_str(&r).unwrap();
     assert_eq!(v["ok"], true, "{r}");
     println!("open {:.1}s", t.elapsed().as_secs_f64());
@@ -38,7 +38,7 @@ fn main() {
     for (i, s) in scans.iter().enumerate() {
         println!("{:2} {} {}x{} box {} base {}", i + 1, s["name"], s["w"], s["h"], s["box"], s["base"]);
         let mut len = 0;
-        let jpg = bytes(pakon_film::pf_scan_preview(i, 900, &mut len), len);
+        let jpg = bytes(pakon_invert::pf_scan_preview(i, 900, &mut len), len);
         std::fs::write(out.join(format!("scans/{:02}.jpg", i + 1)), jpg).unwrap();
     }
     // the session's boxes and edits, matched to the scans by file name (a scan not in it: found box, no edit)
@@ -52,29 +52,29 @@ fn main() {
     let boxes: Vec<serde_json::Value> = scans.iter().map(|s| saved(&s["name"]).map_or(s["box"].clone(), |f| f["box"].clone())).collect();
     // the turn: the session's, else what framing found
     let turn = |i: usize, found: &serde_json::Value| saved(&scans[i]["name"]).and_then(|f| f["edit"]["rotate"].as_i64()).unwrap_or(found.as_i64().unwrap_or(0));
-    let r = take(pakon_film::pf_frame(c(&serde_json::to_string(&boxes).unwrap()).as_ptr(), c(&std::env::var("INSPECT_ENGINE").unwrap_or_else(|_| "psi3".into())).as_ptr(), None));
+    let r = take(pakon_invert::pf_frame(c(&serde_json::to_string(&boxes).unwrap()).as_ptr(), c(&std::env::var("INSPECT_ENGINE").unwrap_or_else(|_| "psi3".into())).as_ptr(), None));
     let f: serde_json::Value = serde_json::from_str(&r).unwrap();
     assert_eq!(f["ok"], true, "{r}");
     for (i, fr) in f["frames"].as_array().unwrap().iter().enumerate() {
         let edit = format!(r#"{{"rotate": {}}}"#, turn(i, &fr["rotate"]));
         let mut len = 0;
-        let jpg = bytes(pakon_film::pf_preview(i, c(&edit).as_ptr(), 900, &mut len), len);
+        let jpg = bytes(pakon_invert::pf_preview(i, c(&edit).as_ptr(), 900, &mut len), len);
         std::fs::write(out.join(format!("frames/{:02}.jpg", i + 1)), jpg).unwrap();
     }
     // one balance for the roll
-    let r = take(pakon_film::pf_set_colour_lock(true));
+    let r = take(pakon_invert::pf_set_colour_lock(true));
     println!("colour lock {r}");
     std::fs::create_dir_all(out.join("frames_locked")).unwrap();
     for (i, fr) in f["frames"].as_array().unwrap().iter().enumerate() {
         let edit = format!(r#"{{"rotate": {}}}"#, turn(i, &fr["rotate"]));
         let mut len = 0;
-        let jpg = bytes(pakon_film::pf_preview(i, c(&edit).as_ptr(), 900, &mut len), len);
+        let jpg = bytes(pakon_invert::pf_preview(i, c(&edit).as_ptr(), 900, &mut len), len);
         std::fs::write(out.join(format!("frames_locked/{:02}.jpg", i + 1)), jpg).unwrap();
     }
     if session.is_some() {
         // the saved edits, as the app sends them (lib/src/edit.dart: TLX units per click), under the saved lock
         let lock = session.as_ref().unwrap()["colour_lock"] == true;
-        take(pakon_film::pf_set_colour_lock(lock));
+        take(pakon_invert::pf_set_colour_lock(lock));
         std::fs::create_dir_all(out.join("frames_saved")).unwrap();
         let units = [("cr", "red", 25), ("mg", "green", 25), ("yb", "blue", 25), ("dn", "brightness", -25), ("ct", "contrast", 25), ("sat", "saturation", 1)];
         for (i, fr) in f["frames"].as_array().unwrap().iter().enumerate() {
@@ -95,7 +95,7 @@ fn main() {
             }
             let mut len = 0;
             let px = std::env::var("INSPECT_PX").ok().and_then(|v| v.parse().ok()).unwrap_or(900);
-            let jpg = bytes(pakon_film::pf_preview(i, c(&serde_json::Value::Object(e).to_string()).as_ptr(), px, &mut len), len);
+            let jpg = bytes(pakon_invert::pf_preview(i, c(&serde_json::Value::Object(e).to_string()).as_ptr(), px, &mut len), len);
             std::fs::write(out.join(format!("frames_saved/{:02}.jpg", i + 1)), jpg).unwrap();
         }
     }

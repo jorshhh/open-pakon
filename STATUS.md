@@ -1,4 +1,4 @@
-# Pakon Film — status
+# Pakon Invert — status
 
 Last updated 2026-12-04. macOS only. A standalone Flutter app that inverts a folder of colour-negative
 raws (camera photos of film, or other scanners' raw DNGs) with the Pakon colour engine from
@@ -83,18 +83,23 @@ the Pakon's ~6 MP scans. On 24 MP camera scans NRA clumped the grain into blotch
 which sets its strength from the noise it measures, took the grain for noise and smeared hair, water and faces (fine
 detail 6.9 → 11.7 with it off). The grain stays as the film has it. `Env::nra` / `Env::ebp_noise` in `folder_env`.
 
+## Reports
+
+Renamed from Pakon Film to Pakon Invert on 2026-12-04 (bundle id `dev.pakon.pakonInvert`). Release builds carry
+opt-in Rybbit reports like openpakon's (`lib/src/telemetry.dart`, settings from `release.env`); see README.
+
 ## Not done yet
 
-1. Commit: this folder is not a git repository yet. Then swap the path dependencies on pakon-macos for a
-   git rev (main at the #129 merge).
-2. Distribution: unsigned, app sandbox off (the app reads any folder you pick), Apple Silicon and Intel
-   builds untested on other Macs.
-3. Digital ICE and dust removal: not offered (camera raws have no infrared channel).
+1. Swap the path dependencies on pakon-macos for a git rev (main at the #129 merge).
+2. Distribution: Developer ID signed and notarized (`tool/release.sh`), app sandbox off (the app reads any
+   folder you pick), no auto-update; Intel builds untested.
+3. The Pakon resources (`oem/`, `profiles/`) are bundled: check before a wide public release.
+4. Digital ICE and dust removal: not offered (camera raws have no infrared channel).
 
 ## Known limits
 
 - Tilt detection needs bare film in view around the frame. Without it the box comes out straight.
 - Colour lock is all or nothing for the roll. There is no per-group lock.
-- The work folder (default `~/Library/Caches/pakon-film/work`) holds the ribbon while a roll is open: ~6 bytes a pixel of
+- The work folder (default `~/Library/Caches/pakon-invert/work`) holds the ribbon while a roll is open: ~6 bytes a pixel of
   the frames (4.6 GB for 40 frames of 24 MP), plus a small copy and a preview of each scan (~3 MB). The scans are
   decoded twice (on opening, and again when cut on the way to Adjust) rather than kept decoded.

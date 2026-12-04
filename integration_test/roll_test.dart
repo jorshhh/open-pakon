@@ -8,8 +8,8 @@ import 'dart:ui' show Rect;
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
-import 'package:pakon_film/src/native.dart' as native;
-import 'package:pakon_film/src/roll.dart';
+import 'package:pakon_invert/src/native.dart' as native;
+import 'package:pakon_invert/src/roll.dart';
 
 const raws = String.fromEnvironment('RAWS');
 const out = String.fromEnvironment('OUT');

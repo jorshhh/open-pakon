@@ -17,7 +17,7 @@ extern "C" fn progress(step: *const c_char, pct: f64) {
 
 fn take(p: *mut c_char) -> String {
     let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
-    pakon_film::pf_free_string(p);
+    pakon_invert::pf_free_string(p);
     s
 }
 
@@ -122,7 +122,7 @@ fn main() {
         r
     };
 
-    let r = step("open", &mut || take(pakon_film::pf_open(c(&a[0]).as_ptr(), c(&work.to_string_lossy()).as_ptr(), c(&a[1]).as_ptr(), Some(progress))));
+    let r = step("open", &mut || take(pakon_invert::pf_open(c(&a[0]).as_ptr(), c(&work.to_string_lossy()).as_ptr(), c(&a[1]).as_ptr(), Some(progress))));
     let v: serde_json::Value = serde_json::from_str(&r).unwrap();
     let scans = v["scans"].as_array().unwrap();
     let n = scans.len();
@@ -131,32 +131,32 @@ fn main() {
     step("scans", &mut || {
         for i in 0..n {
             let mut len = 0usize;
-            let p = pakon_film::pf_scan_preview(i, 1600, &mut len);
-            assert!(!p.is_null(), "{}", take(pakon_film::pf_last_error()));
-            pakon_film::pf_free_bytes(p, len);
+            let p = pakon_invert::pf_scan_preview(i, 1600, &mut len);
+            assert!(!p.is_null(), "{}", take(pakon_invert::pf_last_error()));
+            pakon_invert::pf_free_bytes(p, len);
         }
         String::new()
     });
 
-    step("frame", &mut || take(pakon_film::pf_frame(c(&serde_json::to_string(&boxes).unwrap()).as_ptr(), c("psi3").as_ptr(), Some(progress))));
+    step("frame", &mut || take(pakon_invert::pf_frame(c(&serde_json::to_string(&boxes).unwrap()).as_ptr(), c("psi3").as_ptr(), Some(progress))));
 
     step("previews", &mut || {
         for px in [400, 1000, 2000] {
             for i in 0..n {
                 let mut len = 0usize;
-                let p = pakon_film::pf_preview(i, c("{}").as_ptr(), px, &mut len);
-                assert!(!p.is_null(), "{}", take(pakon_film::pf_last_error()));
+                let p = pakon_invert::pf_preview(i, c("{}").as_ptr(), px, &mut len);
+                assert!(!p.is_null(), "{}", take(pakon_invert::pf_last_error()));
                 if i == 0 && px == 1000 {
                     std::fs::write(out.join("preview_0.jpg"), unsafe { std::slice::from_raw_parts(p, len) }).unwrap();
                 }
-                pakon_film::pf_free_bytes(p, len);
+                pakon_invert::pf_free_bytes(p, len);
             }
         }
         String::new()
     });
 
     let q = serde_json::json!({"out": out.join("export"), "formats": ["tiff", "jpeg"]}).to_string();
-    step("export", &mut || take(pakon_film::pf_export(c(&q).as_ptr(), Some(progress))));
+    step("export", &mut || take(pakon_invert::pf_export(c(&q).as_ptr(), Some(progress))));
 
     stop.store(true, Ordering::Relaxed);
     // BENCH_HOLD: wait here (for `heap` / `vmmap` on this process) until the file it names exists
@@ -166,5 +166,5 @@ fn main() {
             std::thread::sleep(Duration::from_millis(500));
         }
     }
-    pakon_film::pf_close();
+    pakon_invert::pf_close();
 }

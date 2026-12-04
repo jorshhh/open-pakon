@@ -1,6 +1,6 @@
 // The Rust library (native/src/lib.rs) through dart:ffi. Its calls block, so each runs in a short-lived
 // isolate; progress comes back to this isolate through a listener callback.
-@DefaultAsset('package:pakon_film/pakon_film.dart')
+@DefaultAsset('package:pakon_invert/pakon_invert.dart')
 library;
 
 import 'dart:convert';
@@ -101,7 +101,7 @@ String resourcesDir() {
 /// `--dart-define=WORK=/path`.
 String workDir() {
   const override = String.fromEnvironment('WORK');
-  final dir = Directory(override.isNotEmpty ? override : '${Platform.environment['HOME']}/Library/Caches/pakon-film/work');
+  final dir = Directory(override.isNotEmpty ? override : '${Platform.environment['HOME']}/Library/Caches/pakon-invert/work');
   dir.createSync(recursive: true);
   return dir.path;
 }

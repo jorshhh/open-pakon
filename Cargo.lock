@@ -1053,7 +1053,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "pakon_film"
+name = "pakon_invert"
 version = "0.1.0"
 dependencies = [
  "image",

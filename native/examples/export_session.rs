@@ -6,7 +6,7 @@ use std::ffi::{c_char, CStr, CString};
 
 fn take(p: *mut c_char) -> String {
     let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
-    pakon_film::pf_free_string(p);
+    pakon_invert::pf_free_string(p);
     s
 }
 
@@ -25,7 +25,7 @@ fn main() {
     std::fs::create_dir_all(&work).unwrap();
     let t = std::time::Instant::now();
 
-    let r = take(pakon_film::pf_open(c(repo).as_ptr(), c(&work.to_string_lossy()).as_ptr(), c(&folder.to_string_lossy()).as_ptr(), None));
+    let r = take(pakon_invert::pf_open(c(repo).as_ptr(), c(&work.to_string_lossy()).as_ptr(), c(&folder.to_string_lossy()).as_ptr(), None));
     let v: serde_json::Value = serde_json::from_str(&r).unwrap();
     assert_eq!(v["ok"], true, "{r}");
     let scans = v["scans"].as_array().unwrap();
@@ -33,10 +33,10 @@ fn main() {
     let session: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join("inversion/roll.json")).expect("no session")).unwrap();
     let saved = |name: &serde_json::Value| session["frames"].as_array().and_then(|f| f.iter().find(|f| f["raw"] == *name).cloned());
     let boxes: Vec<serde_json::Value> = scans.iter().map(|s| saved(&s["name"]).map_or(s["box"].clone(), |f| f["box"].clone())).collect();
-    let r = take(pakon_film::pf_frame(c(&serde_json::to_string(&boxes).unwrap()).as_ptr(), c(engine).as_ptr(), Some(progress)));
+    let r = take(pakon_invert::pf_frame(c(&serde_json::to_string(&boxes).unwrap()).as_ptr(), c(engine).as_ptr(), Some(progress)));
     let f: serde_json::Value = serde_json::from_str(&r).unwrap();
     assert_eq!(f["ok"], true, "{r}");
-    take(pakon_film::pf_set_colour_lock(session["colour_lock"] == true));
+    take(pakon_invert::pf_set_colour_lock(session["colour_lock"] == true));
 
     // the saved edits as the app sends them (lib/src/edit.dart: TLX units per click)
     let units = [("cr", "red", 25), ("mg", "green", 25), ("yb", "blue", 25), ("dn", "brightness", -25), ("ct", "contrast", 25), ("sat", "saturation", 1)];
@@ -71,10 +71,10 @@ fn main() {
         "sharpen": session["sharpen"].as_str().unwrap_or("off"),
         "formats": session["formats"].clone(),
     });
-    let r = take(pakon_film::pf_export(c(&q.to_string()).as_ptr(), Some(progress)));
+    let r = take(pakon_invert::pf_export(c(&q.to_string()).as_ptr(), Some(progress)));
     let e: serde_json::Value = serde_json::from_str(&r).unwrap();
     assert_eq!(e["ok"], true, "{r}");
-    pakon_film::pf_close();
+    pakon_invert::pf_close();
     let _ = std::fs::remove_dir_all(&work);
     println!("{engine}: {} frames into {} ({:.1}s)", e["count"], out.display(), t.elapsed().as_secs_f64());
 }

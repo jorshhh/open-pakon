@@ -56,3 +56,6 @@ app.*.map.json
 
 # notarized DMGs (tool/notarize.sh)
 /dist/
+
+# release-only build settings (Rybbit); see release.env.example
+/release.env
