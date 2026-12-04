@@ -1,0 +1,49 @@
+name: pakon_film
+description: "Open a folder of camera or scanner raws of film negatives, invert them with the Pakon colour engine, adjust, export."
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: ^3.14.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  ffi: ^2.2.0
+  file_selector: ^1.0.3
+  # the build hook (hook/build.dart) that compiles native/ with cargo
+  hooks: ^2.2.0
+  code_assets: ^2.2.0
+  shadcn_ui: ^0.61.2
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  integration_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  # The colour engine's resources (oem/, profiles/ of ../pakon-macos), copied by tool/sync_resources.sh.
+  assets:
+    - assets/pakon/oem/
+    - assets/pakon/oem/ansel/
+    - assets/pakon/oem/ansel/cna/
+    - assets/pakon/oem/ansel/common/
+    - assets/pakon/oem/ansel/contrast/
+    - assets/pakon/oem/ansel/dra/
+    - assets/pakon/oem/ansel/falloff/
+    - assets/pakon/oem/ansel/flesh/
+    - assets/pakon/oem/ansel/flesh/CondProbTables/
+    - assets/pakon/oem/ansel/flesh/FleshDPI/
+    - assets/pakon/oem/ansel/noiseTable/
+    - assets/pakon/oem/ansel/nra/
+    - assets/pakon/oem/ansel/sba/
+    - assets/pakon/oem/ansel/sba/Pcode/
+    - assets/pakon/oem/ansel/sba/SbaDPI/
+    - assets/pakon/oem/ansel/sba/Sfs/
+    - assets/pakon/oem/ansel/SCPLut/
+    - assets/pakon/oem/psi24/
+    - assets/pakon/oem/psi24/KCDFS/
+    - assets/pakon/profiles/

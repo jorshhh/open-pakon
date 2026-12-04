@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["native", "crates/pakon-folder"]
+
+[profile.release]
+opt-level = 3
+debug = false
+
+# the image code is slow unoptimised: debug builds optimise dependencies
+[profile.dev.package."*"]
+opt-level = 3

@@ -1,0 +1,15 @@
+[package]
+name = "pakon-folder"
+version = "0.1.0"
+description = "A folder of camera raws or other scanners' files as a pakon-roll roll: decode, find and turn the boxes, the ribbon and its Meta."
+edition = "2021"
+publish = false
+
+[dependencies]
+pakon-roll = { path = "../../../pakon-macos/rust/crates/pakon-roll" }
+pakon-image = { path = "../../../pakon-macos/rust/crates/pakon-image" }
+pakon-oem = { path = "../../../pakon-macos/rust/crates/pakon-oem" }
+ndarray = { version = "0.16", features = ["rayon"] }
+ndarray-npy = "0.9"
+rayon = "1"
+rawler = "0.8"

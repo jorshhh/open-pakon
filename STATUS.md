@@ -1,0 +1,86 @@
+# Pakon Film — status
+
+Last updated 2026-12-04. macOS only. A standalone Flutter app that inverts a folder of colour-negative
+raws (camera photos of film, or other scanners' raw DNGs) with the Pakon colour engine from
+`../pakon-macos` (`pakon-roll`).
+
+## What works
+
+| Step | What it does |
+|---|---|
+| 1 Open | Picks a folder. Every raw is decoded, and its picture and film base are found. |
+| 2 Frames | Shows each scan's box. The box is found automatically and turned with the film when the scan is crooked (found within ±4°). You can move, resize, turn (knob, slider, `[` `]`) or redraw it, by mouse or keys (⌥ arrows move, ⌘ arrows size, ⇧ for ten steps, ⌘C / ⌘V copy a box). The film base is found automatically beside the picture. |
+| 3 Adjust | Cuts the frames on the way in. The panel has two groups. Roll: colour engine (PSI 3, PSI 3 Premium, PSI 2.4), one colour for the roll, sharpening. The picked frames: white balance picker and colour / density / contrast / saturation sliders. Click, Shift-click and ⌘-click pick several frames to change together; ⌘C / ⌘V copy a frame's colour. Turn and mirror are on the picture's toolbar, with one frame large or the whole roll as a grid (Space). Hold Original to compare. Keys like a minilab keypad: R G B D C S raise a slider, ⇧ lowers it, ⌥ five clicks; ⇧← → pick a run; `[` `]` turn, H V mirror, 0 reset, `\` original. |
+| 4 Export | The roll as a grid: click a frame to include or skip it. Writes 16-bit TIFF and/or JPEG at full resolution, named after the raws, into `TIFF/` and `JPEG/` in the export folder (default `positives/` beside the raws, or any folder you choose). |
+
+**Beside the raws:** an `inversion/` folder holds the session, apart from the exports.
+- `roll.json` keeps each frame's box, turn and edits, and the roll's settings. It is written a moment after each change and on quit, and only once something differs from what the app found on its own.
+- Opening the folder again restores everything, matched to the raws by file name.
+- The export folder is separate and stays wherever you chose it; a re-export replaces files of the same name.
+
+UI: shadcn_ui, zinc dark, following openpakon's page rules:
+- short labels, with the longer explanation behind a round "i" or a tooltip;
+- the step's keys always shown in the bottom bar, with the step's main action at its right;
+- each step is the picture or the roll, with one side panel that fits the window without scrolling (from 1100 × 720).
+
+## How it is built
+
+- `crates/pakon-folder/`: the folder side, owned by this app: decoding raws (rawler), finding the box and its
+  turn, cutting the boxes into a ribbon, and the roll's `Meta` (preview strip, roll balance) for pakon-roll.
+- `native/`: a Rust cdylib with a JSON C API (`pf_open`, `pf_scan_preview`, `pf_frame`, `pf_set_engine`,
+  `pf_preview`, `pf_pick_neutral`, `pf_set_colour_lock`, `pf_export`, `pf_close`).
+  It uses `pakon-folder` to open and cut, and `pakon-roll` for previews and export.
+- One Cargo workspace at the root (`native`, `crates/pakon-folder`); pakon-roll, pakon-image and pakon-oem come
+  from `../pakon-macos` by path.
+- `hook/build.dart`: Flutter's native-assets hook runs cargo. Dart reaches the library through
+  `@Native` bindings (`lib/src/native.dart`), and every call runs off the UI isolate.
+- `lib/src/roll.dart`: the app state (boxes, edits, previews cache, export).
+- `lib/src/ui/`: the steps, the box editor, the adjust panel and the filmstrip.
+- `tool/sync_resources.sh`: copies `oem/` and `profiles/` from pakon-macos into `assets/pakon/`.
+
+## What it needs from pakon-macos
+
+The folder code moved out of pakon-roll into `crates/pakon-folder` on 2026-12-04. What the app needs from
+pakon-macos is small and generic, merged to its main on 2026-12-04 (open-pakon #129, which closes #128):
+
+- `Env.generic_matrix`: without an EEPROM archive, every engine takes the generic negative matrix
+- `ExportRequest.black_point`, with `pakon_image::output::auto_black_point` doing the work
+- the roll colour lock (`ExportRequest.colour_lock`, `Previewer::set_colour_lock` / `roll_colour`)
+
+openpakon's scans are unchanged: `Env::from_env` turns the matrix flag off, and pakon-web sets the two new
+`ExportRequest` fields to off. rawler is not in pakon-macos. The path dependencies still point at a
+`../pakon-macos` checkout on main; a git rev would pin them. The openpakon UI for folder mode was discarded on 2026-12-04: this
+app replaces it.
+
+## Tests
+
+- `cd native && cargo run --release --example smoke|inspect -- <pakon-macos> <raws> <out>`: the C API
+  end to end. `inspect` writes each scan, each frame, and the frames with one colour for the roll.
+- `flutter test integration_test/roll_test.dart -d macos --dart-define=RAWS=… --dart-define=OUT=…
+  --dart-define=WORK=…` (optional `PICK`): open → hand-drawn turned box → cut → picker →
+  colour lock → engine switch → export.
+  Passes on a Fuji RAF roll (12 frames, 14 s) and a Nikon NEF set of medium-format negatives (9 frames, 9 s).
+- `flutter test integration_test/screens_test.dart -d macos --dart-define=RAWS=… --dart-define=OUT=…
+  --dart-define=WORK=… [--dart-define=SIZE=1100x720]`: a PNG of every step, for looking at the UI.
+- `flutter test integration_test/keys_test.dart -d macos --dart-define=RAWS=… --dart-define=WORK=…`: Frames' and
+  Adjust's keys on a real roll.
+- `cargo test -p pakon-folder`: the turned crop, angle clamping, tilt detection, the turned frame finder.
+- pakon-roll and pakon-image unit tests cover the colour lock and the automatic black point.
+
+Findings on the RAF roll:
+- The automatic film bases were already right: a hand mark on bare film agreed within 0.2 %. Marking the film base by hand was tried and removed on 2026-12-04, so the film base is automatic only.
+- The uneven colour across frames came from each frame's own scene balance. "One colour for the roll" evens it out.
+
+## Not done yet
+
+1. Commit: this folder is not a git repository yet. Then swap the path dependencies on pakon-macos for a
+   git rev (main at the #129 merge).
+2. Distribution: unsigned, app sandbox off (the app reads any folder you pick), Apple Silicon and Intel
+   builds untested on other Macs.
+3. Digital ICE and dust removal: not offered (camera raws have no infrared channel).
+
+## Known limits
+
+- Tilt detection needs bare film in view around the frame. Without it the box comes out straight.
+- Colour lock is all or nothing for the roll. There is no per-group lock.
+- The work folder (default `~/Library/Caches/pakon-film/work`) holds several GB per roll while it is open.
