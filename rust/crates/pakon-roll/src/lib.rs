@@ -184,6 +184,9 @@ pub struct Env {
     pub dice: bool,
     pub dice_dll: PathBuf,
     pub export_threads: Option<usize>,
+    /// Without an EEPROM archive, every engine takes the generic PSI 2.4 negative matrix (other scanners'
+    /// files and camera photos of film; off: only the engines that have a generic matrix render without one).
+    pub generic_matrix: bool,
 }
 
 /// `oem/ansel/falloff/`: the 35 mm colour-negative file of a camera that is not single-use (Ansel
@@ -317,6 +320,7 @@ impl Env {
             dice: var("PAKON_OEM_DICE").as_deref() != Some("0"),
             dice_dll: dice::default_dll(repo),
             export_threads: var("PAKON_EXPORT_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
+            generic_matrix: false,
         }
     }
 
@@ -380,6 +384,7 @@ impl Env {
         }
         let negmat = match self.eeprom() {
             Some(e) => e.ok()?.neg_matrix,
+            None if self.generic_matrix => engine.generic_neg_matrix().unwrap_or_else(colour::psi24_neg_matrix_default),
             None => {
                 let m = engine.generic_neg_matrix()?;
                 // The generic matrix has different G/B cross terms from a real F135+ and moves
@@ -399,7 +404,7 @@ impl Env {
         self.profiles().join(engine.rpd_profile()).is_file()
             && match self.eeprom() {
                 Some(e) => e.is_ok(),
-                None => engine.generic_neg_matrix().is_some(),
+                None => self.generic_matrix || engine.generic_neg_matrix().is_some(),
             }
     }
 
@@ -657,6 +662,22 @@ fn auto_tone(
     let low: Vec<String> = aggr.iter().enumerate().filter(|(_, &a)| a < 2).map(|(i, _)| (i + 1).to_string()).collect();
     eprintln!("OEM AutoTone: {} of {} frames low aggressiveness ({}); ContrastAdjust held {held}", low.len(), aggr.len(), low.join(", "));
     Ok((t, aggr))
+}
+
+/// The colour of scene balance `shifts` on average: each frame's shifts less their mean (its density),
+/// averaged over the frames. None without frames.
+fn mean_colour(shifts: &[[f32; 3]]) -> Option<[f32; 3]> {
+    if shifts.is_empty() {
+        return None;
+    }
+    let mut c = [0.0f32; 3];
+    for s in shifts {
+        let n = (s[0] + s[1] + s[2]) / 3.0;
+        for k in 0..3 {
+            c[k] += (s[k] - n) / shifts.len() as f32;
+        }
+    }
+    Some(c)
 }
 
 /// OEM SBA per-frame RPD shifts for raw crops, balanced against `roll`
@@ -1039,6 +1060,13 @@ pub struct ExportRequest {
     pub orient: Option<Vec<Orient>>,
     /// Colour engine (PSI 3.x Ansel or PSI 2.4 KCDFS).
     pub color_engine: ColorEngine,
+    /// The automatic black point after the render ([`output::auto_black_point`]): the shadows of each
+    /// channel lifted to black (other scanners' files and camera photos of film).
+    pub black_point: bool,
+    /// One colour balance for the roll: each frame keeps its scene balance's density (the mean of its
+    /// three shifts) and takes this colour (RPD, per channel, summing to 0) instead of its own. None: each
+    /// frame its own ([`Previewer::roll_colour`] gives the roll's, so an export of some frames matches).
+    pub colour_lock: Option<[f32; 3]>,
 }
 
 impl ExportRequest {
@@ -1128,6 +1156,10 @@ struct Renderer {
     lut: Vec<f32>,
     rpd_jpeg: Option<Table>,
     shifts: Option<Vec<[f32; 3]>>,
+    /// [`ExportRequest::colour_lock`]'s colour, else the mean colour of `shifts`.
+    roll_colour: Option<[f32; 3]>,
+    /// Frames take `roll_colour` instead of their own ([`Previewer::set_colour_lock`]).
+    colour_locked: std::sync::atomic::AtomicBool,
     scp_luts: Option<Box<[[u16; 4096]; 3]>>,
     /// The same LUTs with their integer rounding removed, for the 16-bit PSI 2.4 render.
     scp_smooth: Option<Box<[[f32; 4096]; 3]>>,
@@ -1149,6 +1181,8 @@ struct Renderer {
     srgb_tables: TableCache,
     /// EBP after the PSI 3 table render ([`Env::psi3_ebp`]).
     psi3_ebp: bool,
+    /// [`ExportRequest::black_point`].
+    black_point: bool,
 }
 
 /// Saturation / tone tables a renderer keeps of each kind (least recently used dropped first): ~1.7 MB each,
@@ -1291,6 +1325,7 @@ impl Renderer {
             balance = engine.balance(env, req, crops, oem.as_ref(), roll);
         }
         let engine::SceneBalance { shifts, scp_luts, tones, aggr } = balance;
+        let roll_colour = req.colour_lock.or_else(|| shifts.as_ref().and_then(|s| mean_colour(s)));
         let falloff = if slide.is_none() { engine.falloff(env) } else { None };
         let nra = if slide.is_none() { engine.nra(env) } else { None };
         Ok(Renderer {
@@ -1305,6 +1340,8 @@ impl Renderer {
             lut: colour::c41_lut(),
             rpd_jpeg: env.profiles().join(engine.rpd_profile()).is_file().then(|| Table::from_u8(52, engine.rpd_table()).ok()).flatten(),
             shifts,
+            roll_colour,
+            colour_locked: std::sync::atomic::AtomicBool::new(req.colour_lock.is_some()),
             scp_smooth: scp_luts.as_deref().map(|l| colour::smooth_scp(l, 9)),
             scp_luts,
             tones,
@@ -1316,6 +1353,7 @@ impl Renderer {
             tables: TableCache::new(),
             srgb_tables: TableCache::new(),
             psi3_ebp: env.psi3_ebp,
+            black_point: req.black_point,
         })
     }
 
@@ -1382,7 +1420,16 @@ impl Renderer {
             return Ok((pos, r));
         }
         if let Some(o) = &self.oem {
-            return self.engine.render(self, o, i, part, adj, decisions);
+            let (mut pos, u8s) = self.engine.render(self, o, i, part, adj, decisions)?;
+            if !self.black_point {
+                return Ok((pos, u8s));
+            }
+            match &mut pos {
+                Picture16Owned::Rgb(a) => a.axis_iter_mut(Axis(2)).for_each(output::auto_black_point),
+                Picture16Owned::Grey(a) => output::auto_black_point(a.view_mut()),
+            }
+            let u8s = output::to_u8(&pos.picture());
+            return Ok((pos, u8s));
         }
         let p = fallback::invert_c41(part, self.base, &self.lut);
         if grey {
@@ -1627,6 +1674,21 @@ impl Previewer {
         self.small.is_empty()
     }
 
+    /// The roll's colour balance (the scene balance's colour, averaged over the frames), for
+    /// [`ExportRequest::colour_lock`]; None without a scene balance.
+    pub fn roll_colour(&self) -> Option<[f32; 3]> {
+        self.renderer.roll_colour
+    }
+
+    /// Render every frame with the roll's colour balance ([`ExportRequest::colour_lock`]) or each with its own.
+    /// What was kept from the other setting is dropped.
+    pub fn set_colour_lock(&self, on: bool) {
+        if self.renderer.colour_locked.swap(on, std::sync::atomic::Ordering::SeqCst) != on {
+            lock(&self.fields).clear();
+            lock(&self.decisions).clear();
+        }
+    }
+
     /// Drop the full-resolution fields and the larger crops kept for previews (an export is about to need the
     /// memory); they are made again when a preview asks for them.
     pub fn release_kept(&self) {
@@ -1710,6 +1772,22 @@ pub fn contact_sheet(env: &Env, frames: &[FrameFiles]) -> Result<Option<PathBuf>
     let items: Vec<(usize, &Path, i32)> = frames.iter().map(|f| (f.index, f.jpg.as_path(), f.sheet_turn)).collect();
     let path = env.work_dir.join("contact_sheet.jpg");
     Ok(output::write_contact_sheet(&path, &items)?.then_some(path))
+}
+
+#[cfg(test)]
+mod colour_lock_tests {
+    use super::mean_colour;
+
+    #[test]
+    fn mean_colour_is_the_shifts_less_their_density() {
+        // frame 1: density 10, colour (+5, 0, -5); frame 2: density -20, colour (-1, +2, -1)
+        let c = mean_colour(&[[15.0, 10.0, 5.0], [-21.0, -18.0, -21.0]]).unwrap();
+        for (got, want) in c.iter().zip([2.0, 1.0, -3.0]) {
+            assert!((got - want).abs() < 1e-4, "{c:?}");
+        }
+        assert!((c.iter().sum::<f32>()).abs() < 1e-4);
+        assert!(mean_colour(&[]).is_none());
+    }
 }
 
 #[cfg(test)]
@@ -1821,6 +1899,8 @@ mod tests {
             lut: colour::c41_lut(),
             rpd_jpeg: None,
             shifts: Some(shifts),
+            roll_colour: None,
+            colour_locked: std::sync::atomic::AtomicBool::new(false),
             scp_smooth: Some(colour::smooth_scp(&scp, 9)),
             scp_luts: Some(scp),
             tables: TableCache::new(),
@@ -1832,6 +1912,7 @@ mod tests {
             falloff: None,
             nra: None,
             psi3_ebp: false,
+            black_point: false,
         }
     }
 

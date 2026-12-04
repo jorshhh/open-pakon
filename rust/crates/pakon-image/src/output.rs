@@ -6,7 +6,7 @@ use std::io::Write;
 use std::path::Path;
 
 use jpeg_encoder::{ColorType, Encoder, ImageBuffer, JpegColorType, SamplingFactor};
-use ndarray::{s, Array3, ArrayView2, ArrayView3, Axis};
+use ndarray::{s, Array3, ArrayView2, ArrayView3, ArrayViewMut2, Axis};
 
 use crate::film::{self, Film};
 
@@ -212,6 +212,48 @@ pub fn to_u8(pic: &Picture16) -> Array3<u8> {
     }
 }
 
+/// sRGB-encoded 16-bit sample -> linear light, 0..1.
+fn srgb_to_linear(v: u16) -> f32 {
+    let s = v as f32 / 65535.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Linear light 0..1 -> sRGB-encoded 16-bit sample.
+fn linear_to_srgb(l: f32) -> u16 {
+    let l = l.clamp(0.0, 1.0);
+    let s = if l <= 0.0031308 { 12.92 * l } else { 1.055 * l.powf(1.0 / 2.4) - 0.055 };
+    (s * 65535.0).round().clamp(0.0, 65535.0) as u16
+}
+
+/// An automatic black point for one channel of an sRGB-encoded 16-bit picture: its 0.1st percentile, in
+/// linear light and at most 0.12, becomes black and the rest is stretched to keep white. For other
+/// scanners' files and camera photos of film, whose shadows the render leaves grey.
+pub fn auto_black_point(mut ch: ArrayViewMut2<u16>) {
+    let mut hist = vec![0u64; 65536];
+    for &v in ch.iter() {
+        hist[v as usize] += 1;
+    }
+    let want = (ch.len() as f64 * 0.001) as u64;
+    let (mut acc, mut at) = (0u64, 0u16);
+    for (i, &c) in hist.iter().enumerate() {
+        acc += c;
+        if acc > want {
+            at = i as u16;
+            break;
+        }
+    }
+    let b = srgb_to_linear(at).min(0.12);
+    if b <= 0.0 {
+        return;
+    }
+    let lut: Vec<u16> = (0..=65535u16).map(|v| linear_to_srgb((srgb_to_linear(v) - b) / (1.0 - b))).collect();
+    ch.mapv_inplace(|v| lut[v as usize]);
+}
+
 /// The export thumbnail: every `step`-th pixel, `step` keeping both sides
 /// near 600 (`rendered[::step, ::step]`).
 pub fn thumbnail(img: ArrayView3<u8>) -> Array3<u8> {
@@ -385,6 +427,36 @@ pub fn write_contact_sheet(path: &Path, frames: &[(usize, &Path, i32)]) -> Resul
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_black_point_lifts_grey_shadows_to_black() {
+        use ndarray::Array2;
+        // a ramp from 8000 (grey shadows) to white
+        let mut a = Array2::from_shape_fn((100, 100), |(y, x)| (8000 + (y * 100 + x) * 5753 / 1000) as u16);
+        super::auto_black_point(a.view_mut());
+        let (lo, hi) = (*a.iter().min().unwrap(), *a.iter().max().unwrap());
+        assert!(lo < 300, "darkest {lo}");
+        assert!(hi > 65000, "lightest {hi}");
+    }
+
+    #[test]
+    fn auto_black_point_leaves_black_alone() {
+        use ndarray::Array2;
+        // the first row (1 %) true black
+        let mut a = Array2::from_shape_fn((100, 100), |(y, x)| ((y * 100 + x) * 6) as u16 * (y > 0) as u16);
+        let before = a.clone();
+        super::auto_black_point(a.view_mut());
+        assert_eq!(a, before);
+    }
+
+    #[test]
+    fn auto_black_point_stops_at_its_cap() {
+        use ndarray::Array2;
+        // everything mid grey: the black point is capped, so the picture darkens but keeps detail
+        let mut a = Array2::from_elem((10, 10), 50000u16);
+        super::auto_black_point(a.view_mut());
+        assert!(a[(0, 0)] > 30000 && a[(0, 0)] < 50000, "{}", a[(0, 0)]);
+    }
+
     use super::*;
 
     #[test]

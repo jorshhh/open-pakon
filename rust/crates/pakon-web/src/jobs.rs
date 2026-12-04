@@ -405,6 +405,8 @@ fn export_request(
         adjustments: None,
         orient: None,
         color_engine,
+        black_point: false,
+        colour_lock: None,
     }
 }
 
