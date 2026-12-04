@@ -11,6 +11,13 @@
 //!   2. SbaCalcFosResults over the first `maxFramesToFos` frames;
 //!   3. each frame: Dmin lowered to the roll's, Sba() pass 2 with the FOS
 //!      results, then Preference() -> the frame's RPD shift (R, G, B).
+//!
+//! With the SCP stage on (`ScpParams`), step 2 is followed by
+//! SbaBuildSCPLuts on the FOS results: three 4096-entry per-channel LUTs.
+//! The roll's analysis images and film base go through them, steps 1 and 2
+//! run again ("afterSCPLutSba", "afterSCPLutFos" in the OEM), and each frame
+//! goes through them before step 3. The render applies them to the RPD
+//! before the shift.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -28,6 +35,7 @@ const F_CREATE_ALG: u32 = 0x1028_CEB0;
 const F_SBA: u32 = 0x1028_B8D0;
 const F_FOS: u32 = 0x1028_F570;
 const F_PREFERENCE: u32 = 0x1028_C780;
+const F_BUILD_SCP_LUTS: u32 = 0x1028_7EB0;
 
 // AnsSbaCapabilityImpl layout (only what the C core touches).
 const IMPL_SIZE: u32 = 0x5A00;
@@ -154,6 +162,59 @@ fn stub(uc: &mut Unicorn<AnselState>, addr: u32) {
 /// `oem/ansel/sba` under the repo.
 pub fn sba_dir(repo: &Path) -> PathBuf {
     repo.join("oem").join("ansel").join("sba")
+}
+
+/// `oem/ansel/SCPLut/` beside the SBA data: the SCP stage's one .dpi.
+pub fn scp_dpi(sba_dir: &Path) -> PathBuf {
+    sba_dir.with_file_name("SCPLut").join("SCPLut-scanner-prod-gen-default-default-default.dpi")
+}
+
+/// The roll's SCP LUTs, R, G, B: 12-bit RPD in, 12-bit RPD out.
+pub type ScpLuts = Box<[[u16; 4096]; 3]>;
+
+/// The SCP stage's parameters (`AnsSCPLutDPI::readAscii`). The OEM ships one
+/// file, `SCPLut-scanner-prod-gen-default-default-default.dpi`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScpParams {
+    pub use_scp: bool,
+    /// 0 SCP offset, 1 Dmin pivot, 2 zero pivot.
+    pub offset_option: i16,
+    pub visual_weighting: bool,
+    pub modify_dmin: bool,
+    pub proportional_correction: f64,
+    pub slope_delta_threshold: f64,
+}
+
+impl ScpParams {
+    pub fn read(path: &Path) -> Result<ScpParams, String> {
+        let d = read_dpi(path)?;
+        let word = |k: &str| d.get(k).and_then(|v| v.first()).map(|v| v.to_lowercase()).ok_or(format!("{k} missing from {}", path.display()));
+        let flag = |k: &str| word(k).map(|v| v == "true");
+        let num = |k: &str| word(k)?.parse::<f64>().map_err(|_| format!("{k}: not a number"));
+        let offset_option = match word("offsetoption")?.as_str() {
+            "ans_scplut_scp_offset" => 0,
+            "ans_scplut_dmin_pivot" => 1,
+            "ans_scplut_zero_pivot" => 2,
+            v => return Err(format!("offsetOption: unknown {v}")),
+        };
+        Ok(ScpParams {
+            use_scp: flag("usescplut")?,
+            offset_option,
+            visual_weighting: flag("visualweighting")?,
+            modify_dmin: flag("modifydmin")?,
+            proportional_correction: num("proportionalcorrection")?,
+            slope_delta_threshold: num("slopedeltathreshold")?,
+        })
+    }
+}
+
+/// Every analysis-image sample through the SCP LUTs.
+pub fn apply_scp(img: ArrayView3<i16>, luts: &[[u16; 4096]; 3]) -> Array3<i16> {
+    let mut out = img.to_owned();
+    for (c, lut) in luts.iter().enumerate() {
+        out.index_axis_mut(Axis(2), c).mapv_inplace(|v| lut[v.clamp(0, 4095) as usize] as i16);
+    }
+    out
 }
 
 /// `oem/PakonIMAu.dll` under the repo.
@@ -420,6 +481,35 @@ impl Sba {
         self.preference(imp, fos_out)
     }
 
+    /// SbaBuildSCPLuts on the FOS results (AnsSCPLutCapabilityImpl, FUN_102127d0): the FOS output's
+    /// shorts 9..12 then 6..8 (the roll's grey axis and film base, FUN_100fd190), the parameter block
+    /// {offsetOption, visualWeighting, proportionalCorrection, slopeDeltaThreshold}.
+    pub fn scp_luts(&mut self, fos_out: u32, p: &ScpParams) -> Result<ScpLuts, String> {
+        let f = self.e.s16(fos_out, 13);
+        self.scp_luts_for(&f, p)
+    }
+
+    /// SbaBuildSCPLuts on given FOS output shorts (at least 13).
+    pub fn scp_luts_for(&mut self, f: &[i16], p: &ScpParams) -> Result<ScpLuts, String> {
+        let mut b = [0u8; 24];
+        b[0..2].copy_from_slice(&p.offset_option.to_le_bytes());
+        b[2..4].copy_from_slice(&(p.visual_weighting as i16).to_le_bytes());
+        b[8..16].copy_from_slice(&p.proportional_correction.to_le_bytes());
+        b[16..24].copy_from_slice(&p.slope_delta_threshold.to_le_bytes());
+        let e = &mut self.e;
+        let params = e.alloc(24, Some(&b))?;
+        let info = e.alloc(0x48, None)?;
+        let luts = e.alloc(3 * 4096 * 2, None)?;
+        let w = |v: i16| v as u16 as u32;
+        let args = [4096, w(f[9]), w(f[10]), w(f[11]), w(f[12]), w(f[6]), w(f[7]), w(f[8]), params, info, luts, luts + 8192, luts + 16384];
+        check(e.call(F_BUILD_SCP_LUTS, &args)?, "SbaBuildSCPLuts")?;
+        let mut out = Box::new([[0u16; 4096]; 3]);
+        for (c, l) in out.iter_mut().enumerate() {
+            l.copy_from_slice(&self.e.u16s(luts + 8192 * c as u32, 4096));
+        }
+        Ok(out)
+    }
+
     pub fn preference(&mut self, imp: u32, fos_out: u32) -> Result<[i16; 3], String> {
         let pb = self.pref_block()?;
         check(self.e.call(F_PREFERENCE, &[imp + RESULT, fos_out, imp + PREF_OUT, pb, 0])?, "Preference()")?;
@@ -436,26 +526,44 @@ pub struct RollBalance {
     s: Sba,
     dmin: Option<[i64; 3]>,
     fos_out: Option<u32>,
+    scp: Option<ScpLuts>,
 }
 
 impl RollBalance {
-    pub fn new(sba: Sba, roll: &[Array3<i16>], dmin: Option<[i64; 3]>) -> Result<RollBalance, String> {
+    /// `scp`: run the SCP stage when the roll has a FOS (as the OEM: without FOS results it has no input).
+    pub fn new(sba: Sba, roll: &[Array3<i16>], dmin: Option<[i64; 3]>, scp: Option<&ScpParams>) -> Result<RollBalance, String> {
         let mut s = sba;
         let (mff, max_fos) = (s.dpi_short(0x3C), s.dpi_short(0x3E));
-        let fos_out = if roll.len() as i64 >= (mff as i64).max(1) {
-            let mut impls = Vec::new();
-            for f in roll.iter().take(max_fos.max(0) as usize) {
-                impls.push(s.pass1(f.view(), true, dmin)?);
-            }
-            Some(s.fos(&impls)?)
-        } else {
-            None
+        let take = max_fos.max(0) as usize;
+        if (roll.len() as i64) < (mff as i64).max(1) {
+            return Ok(RollBalance { s, dmin, fos_out: None, scp: None });
+        }
+        fn fos(s: &mut Sba, imgs: impl Iterator<Item = Array3<i16>>, dmin: Option<[i64; 3]>) -> Result<u32, String> {
+            let impls = imgs.map(|f| s.pass1(f.view(), true, dmin)).collect::<Result<Vec<_>, _>>()?;
+            s.fos(&impls)
+        }
+        let fos_out = fos(&mut s, roll.iter().take(take).cloned(), dmin)?;
+        let Some(p) = scp.filter(|p| p.use_scp) else {
+            return Ok(RollBalance { s, dmin, fos_out: Some(fos_out), scp: None });
         };
-        Ok(RollBalance { s, dmin, fos_out })
+        let luts = s.scp_luts(fos_out, p)?;
+        let dmin = if p.modify_dmin { dmin.map(|d| std::array::from_fn(|c| luts[c][d[c].clamp(0, 4095) as usize] as i64)) } else { dmin };
+        let fos_out = fos(&mut s, roll.iter().take(take).map(|f| apply_scp(f.view(), &luts)), dmin)?;
+        Ok(RollBalance { s, dmin, fos_out: Some(fos_out), scp: Some(luts) })
     }
 
-    /// The frame's RPD shift (R, G, B) for its analysis image.
+    /// The roll's SCP LUTs, when the stage ran.
+    pub fn scp(&self) -> Option<&ScpLuts> {
+        self.scp.as_ref()
+    }
+
+    /// The frame's RPD shift (R, G, B) for its analysis image (before the SCP LUTs).
     pub fn shift(&mut self, frame: ArrayView3<i16>) -> Result<[i16; 3], String> {
+        let mapped = match &self.scp {
+            Some(l) => apply_scp(frame, l),
+            None => frame.to_owned(),
+        };
+        let frame = mapped.view();
         let s = &mut self.s;
         match self.fos_out {
             None => {
@@ -481,8 +589,22 @@ pub fn roll_shifts(
     roll: Option<&[Array3<i16>]>,
     dmin: Option<[i64; 3]>,
 ) -> Result<Vec<[f32; 3]>, String> {
-    let mut rb = RollBalance::new(Sba::new(dll, dir, dpi)?, roll.unwrap_or(frames), dmin)?;
-    frames.iter().map(|f| rb.shift(f.view()).map(|s| s.map(|v| v as f32))).collect()
+    Ok(roll_balance(dll, dir, frames, dpi, roll, dmin, None)?.0)
+}
+
+/// `roll_shifts` with the SCP stage when `scp` says so: the shifts and the roll's SCP LUTs.
+pub fn roll_balance(
+    dll: &Path,
+    dir: &Path,
+    frames: &[Array3<i16>],
+    dpi: &str,
+    roll: Option<&[Array3<i16>]>,
+    dmin: Option<[i64; 3]>,
+    scp: Option<&ScpParams>,
+) -> Result<(Vec<[f32; 3]>, Option<ScpLuts>), String> {
+    let mut rb = RollBalance::new(Sba::new(dll, dir, dpi)?, roll.unwrap_or(frames), dmin, scp)?;
+    let shifts = frames.iter().map(|f| rb.shift(f.view()).map(|s| s.map(|v| v as f32))).collect::<Result<_, _>>()?;
+    Ok((shifts, rb.scp))
 }
 
 /// The strip's film base like TLB.dll's FN_bFindTmax: per channel the level

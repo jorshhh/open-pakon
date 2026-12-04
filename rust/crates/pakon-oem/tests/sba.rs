@@ -76,3 +76,55 @@ fn sba_matches_python() {
     let solo = sba::roll_shifts(&dll, &dir, &imgs[..3], dpi, None, None).unwrap();
     assert_eq!(serde_json::json!(solo), j["solo"]);
 }
+
+#[test]
+fn scp_params_read_the_oem_file() {
+    let p = sba::ScpParams::read(&sba::scp_dpi(&sba::sba_dir(&repo()))).unwrap();
+    let want = sba::ScpParams {
+        use_scp: true,
+        offset_option: 2,
+        visual_weighting: true,
+        modify_dmin: true,
+        proportional_correction: 0.7,
+        slope_delta_threshold: 0.30,
+    };
+    assert_eq!(p, want);
+}
+
+/// The SCP stage on a synthetic roll: zero-pivot, rising LUTs within 12 bits. (This roll has too few
+/// near-neutral samples for FOS's grey-axis solve, so FOS reports no axis and the LUTs stay near the
+/// identity; `kcdfs::tests::psi3_scp_builder_matches_psi24` covers non-trivial LUTs.)
+#[test]
+fn scp_stage_on_a_synthetic_roll() {
+    let dll = sba::default_dll(&repo());
+    if !dll.is_file() {
+        eprintln!("skipped: no {}", dll.display());
+        return;
+    }
+    let dir = sba::sba_dir(&repo());
+    let frames: Vec<Array3<i16>> = [-80i16, -30, 0, 40, 90, 20]
+        .iter()
+        .map(|&ev| {
+            Array3::from_shape_fn((sba::ANALYSIS_H, sba::ANALYSIS_W, 3), |(y, x, c)| {
+                let d = ((x as i16 - 96) * 6 + (y as i16 - 64) * 4 + ev) as f32;
+                ([700.0f32, 1050.0, 1250.0][c] + d * [1.0, 1.0, 1.4][c]).clamp(200.0, 3800.0) as i16
+            })
+        })
+        .collect();
+    let dmin = Some([380, 760, 1020]);
+    let p = sba::ScpParams::read(&sba::scp_dpi(&dir)).unwrap();
+    let (plain, none) = sba::roll_balance(&dll, &dir, &frames, "sba-CN-default.dpi", None, dmin, None).unwrap();
+    assert!(none.is_none());
+    assert_eq!(plain, sba::roll_shifts(&dll, &dir, &frames, "sba-CN-default.dpi", None, dmin).unwrap());
+    let (shifts, luts) = sba::roll_balance(&dll, &dir, &frames, "sba-CN-default.dpi", None, dmin, Some(&p)).unwrap();
+    let luts = luts.expect("SCP LUTs with a FOS");
+    for lut in luts.iter() {
+        assert_eq!(lut[0], 0, "zero pivot");
+        assert!(lut.windows(2).all(|w| w[0] <= w[1]), "rising");
+    }
+    assert!(luts.iter().all(|l| l.iter().all(|&v| v <= 4095)));
+    eprintln!("slopes at 2048: {:?}; shifts without {plain:?} with {shifts:?}", luts.iter().map(|l| l[2048] as f64 / 2048.0).collect::<Vec<_>>());
+    // A roll too short for FOS has no SCP stage.
+    let (_, short) = sba::roll_balance(&dll, &dir, &frames[..2], "sba-CN-default.dpi", None, dmin, Some(&p)).unwrap();
+    assert!(short.is_none());
+}

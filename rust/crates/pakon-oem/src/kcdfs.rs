@@ -1007,3 +1007,45 @@ pub fn roll_balance_against(
     let mut k = Kcdfs::new(dll, dir, [0, 0, 0])?;
     k.balance_frames(frames, roll, dmin_i16, do_scp_pass, false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sba::{self, ScpParams};
+
+    /// PSI 3's SbaBuildSCPLuts (0x10287eb0) and PSI 2.4's (0x1022b250) are the same Ansel C: given the
+    /// same FOS results and parameters they build the same LUTs. Pins the PSI 3 call's argument order and
+    /// parameter block to the PSI 2.4 call, which reproduces the DLL's output.
+    #[test]
+    fn psi3_scp_builder_matches_psi24() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let (d24, d3) = (default_dll(&root), sba::default_dll(&root));
+        if !d24.is_file() || !d3.is_file() {
+            eprintln!("skipped: no OEM DLLs");
+            return;
+        }
+        let mut k = Kcdfs::new(&d24, &kcdfs_dir(&root), [0, 0, 0]).unwrap();
+        let mut s = sba::Sba::new(&d3, &sba::sba_dir(&root), "sba-CN-default.dpi").unwrap();
+        let fos: [i16; 13] = [0, 0, 0, 0, 0, 0, 380, 760, 1020, 35, -22, 1400, 6];
+        for (opt, vw, prop, slope) in [(2i16, true, 1.0, 0.199), (2, true, 0.7, 0.30), (1, false, 0.7, 0.30), (0, true, 0.5, 0.1)] {
+            let p = ScpParams { use_scp: true, offset_option: opt, visual_weighting: vw, modify_dmin: true, proportional_correction: prop, slope_delta_threshold: slope };
+            let mut b = [0u8; 24];
+            b[0..2].copy_from_slice(&opt.to_le_bytes());
+            b[2..4].copy_from_slice(&(vw as i16).to_le_bytes());
+            b[8..16].copy_from_slice(&prop.to_le_bytes());
+            b[16..24].copy_from_slice(&slope.to_le_bytes());
+            let params = k.e.alloc(24, Some(&b)).unwrap();
+            let info = k.e.alloc(0x48, None).unwrap();
+            let l = k.e.alloc(3 * 8192, None).unwrap();
+            let w = |v: i16| v as u16 as u32;
+            let f = fos;
+            let args = [4096, w(f[9]), w(f[10]), w(f[11]), w(f[12]), w(f[6]), w(f[7]), w(f[8]), params, info, l, l + 8192, l + 16384];
+            check(k.e.call(F_BUILD_SCP_LUTS, &args).unwrap(), "SbaBuildSCPLuts").unwrap();
+            let ours = s.scp_luts_for(&fos, &p).unwrap();
+            for c in 0..3 {
+                assert_eq!(k.e.u16s(l + 8192 * c as u32, 4096), ours[c].to_vec(), "{p:?} channel {c}");
+            }
+            assert!(ours.iter().any(|lut| lut.iter().enumerate().any(|(i, &v)| v as usize != i)), "{p:?}: identity");
+        }
+    }
+}

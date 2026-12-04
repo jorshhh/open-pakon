@@ -85,8 +85,14 @@ pub struct Roll {
     pub prescan: Option<pakon_roll::Meta>,
     /// Adjust's small renders of the boxes (none until Adjust opens them).
     pub previews: Option<Arc<pakon_roll::Previewer>>,
+    /// The last few preview sets made, newest first, by boxes and colour engine
+    /// ([`PREVIEWS_KEPT`]): switching back to one shows it at once.
+    pub previews_kept: Vec<(String, Arc<pakon_roll::Previewer>)>,
     pub processing: bool,
 }
+
+/// Preview sets kept per roll: one per colour engine.
+pub(crate) const PREVIEWS_KEPT: usize = 3;
 
 impl Roll {
     /// Drop what was made from the raw (frames, prescan, previews): a new
@@ -95,6 +101,7 @@ impl Roll {
         self.frames.clear();
         self.prescan = None;
         self.previews = None;
+        self.previews_kept.clear();
     }
 
     /// The prescan, when the roll is processed and nothing is processing it

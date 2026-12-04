@@ -1066,6 +1066,33 @@ pub fn hq_apply(f: &mut FPlanes, p: &HqParams, opts: HqOptions) {
     black_print_hq(f, p.bp_mean);
 }
 
+/// The EBP chain on a finished 16-bit sRGB picture (H, W, 3 interleaved, `v8 * 257` scale): decisions from
+/// the 8-bit rounding of it ([`hq_params`]), then [`hq_apply`] on the unrounded levels. For engines whose
+/// render ends in sRGB without EBP (PSI 3). Returns the decisions.
+pub fn apply_to_srgb16(img: &mut [u16], w: usize, h: usize, gamma: Gamma) -> HqParams {
+    assert_eq!(img.len(), w * h * 3);
+    let mut q = Planes::new(w, h);
+    let mut f = FPlanes { w, h, p: std::array::from_fn(|_| vec![0f32; w * h]) };
+    for i in 0..w * h {
+        for c in 0..3 {
+            let v = img[3 * i + c] as f32 / 257.0;
+            q.p[c][i] = (((img[3 * i + c] as u32 + 128) / 257).min(255) as u16) << 4;
+            f.p[c][i] = v;
+        }
+    }
+    let params = hq_params(&mut q, gamma);
+    drop(q);
+    hq_apply(&mut f, &params, HqOptions::default());
+    img.par_chunks_mut(3 * w.max(1)).enumerate().for_each(|(y, row)| {
+        for x in 0..w {
+            for c in 0..3 {
+                row[3 * x + c] = (f.p[c][y * w + x] * 257.0 + 0.5).clamp(0.0, 65535.0) as u16;
+            }
+        }
+    });
+    params
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

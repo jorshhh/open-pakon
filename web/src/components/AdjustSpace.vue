@@ -31,7 +31,20 @@ const n = computed(() => roll.crops.length);
 // scanner's EEPROM archive and its profile) or a slide; without them only
 // turn and flip.
 const engines = computed(() => meta.value?.engines ?? []);
-const engineTip = computed(() => engines.value.map((e) => `${e.name}: ${e.about}`).join(' '));
+// PSI 3 Premium is its own engine on the server, shown here as a box under PSI 3.
+const PREMIUM = 'psi3premium';
+const pickable = computed(() => engines.value.filter((e) => e.id !== PREMIUM));
+const engineTip = computed(() => pickable.value.map((e) => `${e.name}: ${e.about}`).join('\n'));
+const hasPremium = computed(() => engines.value.some((e) => e.id === PREMIUM));
+const engineChoice = computed<ColorEngine>({
+  get: () => (roll.colorEngine === PREMIUM ? 'psi3' : roll.colorEngine),
+  set: (v) => { roll.colorEngine = v; engineChanged(); },
+});
+const premium = computed<boolean>({
+  get: () => roll.colorEngine === PREMIUM,
+  set: (on) => { roll.colorEngine = on ? PREMIUM : 'psi3'; engineChanged(); },
+});
+const premiumTip = computed(() => engines.value.find((e) => e.id === PREMIUM)?.about ?? '');
 const adjustable = computed(() => !!(isSlide.value
   ? meta.value?.adjustable
   : engines.value.find((e) => e.id === colorEngine.value)?.adjustable ?? meta.value?.adjustable));
@@ -118,10 +131,16 @@ const prepKey = () => JSON.stringify({
 });
 const opened = ref('');           // the boxes + colour engine the service's previews are of
 const stamp = ref(0);
+// each preview set's stamp: a set the service kept comes back with its old stamp, so the browser
+// shows the images it already has
+const stamps = new Map<string, number>();
 const status = ref({ busy: false, value: null as number | null, label: '', error: false });
 const preparing = ref(false);
 const prepFailed = ref(false);
-const ready = computed(() => !!opened.value && opened.value === prepKey());
+// the boxes the service's previews are of: while a new engine's previews are made, the last ones stay
+// on screen (under the overlay) as long as the boxes have not moved
+const openedBoxes = ref('');
+const showImgs = computed(() => !!opened.value && openedBoxes.value === boxKey());
 
 async function openPreviews() {
   const key = prepKey();
@@ -136,7 +155,10 @@ async function openPreviews() {
     color_engine: colorEngine.value,
   }, ev => {
     if (ev.type === 'progress') status.value = { busy: true, value: ev.pct, label: ev.step, error: false };
-    else if (ev.type === 'done') { opened.value = key; stamp.value = Date.now(); status.value = { busy: false, value: null, label: '', error: false }; }
+    else if (ev.type === 'done') {
+      opened.value = key; openedBoxes.value = JSON.stringify(JSON.parse(key).b);
+      stamp.value = (ev.cached && stamps.get(key)) || Date.now();
+      stamps.set(key, stamp.value); status.value = { busy: false, value: null, label: '', error: false }; }
     else if (ev.type === 'error') {
       prepFailed.value = true;
       status.value = { busy: false, value: null, label: ev.message ?? 'Could not prepare the previews', error: true };
@@ -147,13 +169,12 @@ async function openPreviews() {
   // the boxes or colour engine changed while these were made
   if (shown.value && !status.value.error && prepKey() !== opened.value) openPreviews();
 }
-watch(meta, () => { opened.value = ''; });                 // a new roll
+watch(meta, () => { opened.value = ''; stamps.clear(); });   // a new roll
 watch(() => (shown.value ? prepKey() : null), k => { if (k) openPreviews(); }, { immediate: true });
 
 function src(i: number, size: number, colour = true) {
   const q = new URLSearchParams(Object.entries(editJSON(roll.crops[i]?.e, colour)).map(([k, v]) => [k, String(v)]));
   q.set('px', String(size));
-  if (colour && sharpen.value !== 'off') q.set('sharpen', sharpen.value);
   q.set('t', String(stamp.value));
   return `/api/adjust/${i + 1}?${q}`;
 }
@@ -272,15 +293,14 @@ function onKey(e: KeyboardEvent) {
 // does): the prescan leaves meta.ice off for it. On by default wherever it
 // can run; turning it off is remembered in this browser.
 const iceOk = computed(() => !!meta.value?.ice);
-const iceTip = computed(() => iceOk.value
-  ? 'Digital ICE: rebuilds dust and scratches from the infrared channel. Slower export.'
-  : meta.value?.film === 'bw'
+// Why the box is off, on hover.
+const iceOff = computed(() => meta.value?.film === 'bw'
   ? 'Off for silver B&W: the silver blocks infrared just as dust does.'
   : 'This scan has no infrared channel to find dust with.');
 const ice = ref(store.get('pakon-ice') !== '0');
 watch(ice, v => store.set('pakon-ice', v ? '1' : '0'));
 // Sharpening for the whole roll: the OEM's unsharp mask at 1 / 2 / 3 TLX
-// clicks; shown on the previews too.
+// clicks; on the export only (the previews are for colour).
 const SHARPEN = ['off', 'low', 'medium', 'high'] as const;
 const sharpen = rememberedRef('pakon-sharpen', 'off', SHARPEN);
 
@@ -344,7 +364,7 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
             <button v-for="i in visible" :key="i" type="button" :aria-label="`Frame ${i + 1}`" :aria-pressed="sel.includes(i)"
                     @click="pick(i, $event)" @dblclick="pick(i); view = '1'"
                     :class="['relative cursor-pointer overflow-hidden bg-black p-0', sel.includes(i) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
-              <LatestImg v-if="ready" :src="src(i, px, !(view === '1' && original))" :alt="`Frame ${i + 1}`" class="size-full object-contain" />
+              <LatestImg v-if="showImgs" :src="src(i, px, !(view === '1' && original))" :alt="`Frame ${i + 1}`" class="size-full object-contain" />
               <span :class="['absolute top-1 left-1 border border-black px-1.5 font-mono text-tiny font-bold', sel.includes(i) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ i + 1 }}</span>
               <span v-if="edited(roll.crops[i]?.e)" class="absolute top-1 right-1 size-2.5 border border-black bg-accent" title="Adjusted"></span>
             </button>
@@ -352,6 +372,12 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
           <button v-if="view === '1'" type="button" aria-label="Next frame" :class="btnCls + ' border-surface! bg-ink! text-surface hover:bg-ink!'" @click="go(1)">
             <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
           </button>
+          <div v-if="preparing" class="absolute inset-0 z-10 grid place-items-center bg-ink/60" role="status">
+            <span class="flex flex-col items-center gap-3 font-mono text-small font-bold text-surface">
+              <span class="size-10 animate-spin rounded-full border-4 border-surface/30 border-t-accent" aria-hidden="true"></span>
+              Processing the roll
+            </span>
+          </div>
           <button v-if="view === '1'" type="button" class="absolute right-0 bottom-0 min-h-10 cursor-pointer border-2 border-ink bg-surface px-3.5 font-mono text-small font-bold select-none"
                   @pointerdown="original = true" @pointerup="original = false" @pointerleave="original = false" @blur="original = false">Hold: original</button>
         </div>
@@ -359,7 +385,7 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
         <div v-if="view !== 'roll'" ref="strip" class="flex shrink-0 gap-1.5 overflow-x-auto [scrollbar-color:var(--color-muted)_transparent] [scrollbar-width:thin]" :style="{ height: STRIP - GAP + 'px' }" aria-label="Roll">
           <button v-for="(_, i) in roll.crops" :key="i" type="button" :aria-label="`Frame ${i + 1}`" @click="pick(i, $event)"
                   :class="['relative aspect-[3/2] h-full shrink-0 cursor-pointer overflow-hidden bg-black p-0', sel.includes(i) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
-            <LatestImg v-if="ready" :src="src(i, 1000)" class="size-full object-contain" />
+            <LatestImg v-if="showImgs" :src="src(i, 1000)" class="size-full object-contain" />
             <span :class="['absolute top-0.5 left-0.5 border border-black px-1 font-mono text-tiny font-bold', sel.includes(i) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ i + 1 }}</span>
           </button>
         </div>
@@ -370,27 +396,29 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
       <div class="flex w-80 shrink-0 flex-col gap-3" :style="{ height: box.h + 'px' }">
         <!-- for the whole roll -->
         <div class="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-2 border-ink bg-paper px-3 py-2 text-body">
-          <label class="flex items-center gap-2 font-mono font-semibold">Sharpen
+          <label v-if="!isSlide && engines.length" class="flex w-full items-center justify-between gap-2 font-mono font-semibold">
+            <span class="flex items-center gap-1.5">Colour
+              <InfoTip :tip="engineTip" label="About colour engine" place="left" />
+            </span>
+            <select v-model="engineChoice" aria-label="Colour engine" :disabled="exporting">
+              <option v-for="e in pickable" :key="e.id" :value="e.id">{{ e.name }}</option>
+            </select>
+          </label>
+          <span v-if="!isSlide && hasPremium && engineChoice === 'psi3'" class="flex w-full items-center gap-1.5">
+            <label class="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap font-mono font-semibold">
+              <input v-model="premium" type="checkbox" :disabled="exporting"> Premium colour</label>
+            <InfoTip :tip="premiumTip" label="About Premium colour" place="left" />
+          </span>
+          <label :title="iceOk ? undefined : iceOff"
+                 :class="['flex w-full items-center gap-1.5 whitespace-nowrap font-mono font-semibold', iceOk ? 'cursor-pointer' : 'cursor-not-allowed opacity-45']">
+            <input type="checkbox" :checked="ice && iceOk" :disabled="!iceOk"
+                   @change="ice = ($event.target as HTMLInputElement).checked"> Digital ICE</label>
+          <label class="flex w-full items-center justify-between gap-2 font-mono font-semibold">Sharpen
             <select v-model="sharpen" aria-label="Sharpening" :disabled="!adjustable">
               <option value="off">Off</option>
               <option value="low">Low</option>
               <option value="medium">Medium</option>
               <option value="high">High</option>
-            </select>
-          </label>
-          <span class="flex items-center gap-1.5">
-            <label :class="['inline-flex items-center gap-1.5 whitespace-nowrap font-mono font-semibold', iceOk ? 'cursor-pointer' : 'cursor-not-allowed opacity-45']">
-              <input type="checkbox" :checked="ice && iceOk" :disabled="!iceOk"
-                     @change="ice = ($event.target as HTMLInputElement).checked"> Remove dust</label>
-            <InfoTip :tip="iceTip" label="About dust removal" place="left" />
-          </span>
-          <label v-if="!isSlide && engines.length" class="flex w-full items-center justify-between gap-2 font-mono font-semibold">
-            <span class="flex items-center gap-1.5">Colour
-              <InfoTip :tip="engineTip" label="About colour engine" place="left" />
-            </span>
-            <select v-model="roll.colorEngine" aria-label="Colour engine" :disabled="exporting || preparing"
-                    @change="engineChanged">
-              <option v-for="e in engines" :key="e.id" :value="e.id">{{ e.name }}</option>
             </select>
           </label>
         </div>

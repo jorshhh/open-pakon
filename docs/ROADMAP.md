@@ -110,8 +110,15 @@ film-sensor eject (#16), from the CLI and the app. Left:
 
 ### Image
 
-- The remaining OEM scene-balance stages (issue #22), starting with SCPLut,
-  and a scan made with the OEM TLX software to compare against.
+- PSI 3 Standard against the OEM (issue #22): every stage that changes the
+  picture now runs (NRA, SBA, SCP, flesh, falloff); a scan made with the OEM
+  TLX software is needed to compare against.
+- PSI 3 Premium Color Path: the TLX checkbox that turns on Ansel's
+  AutoTone modules (CNA, Citras, AST, DRA, PFD, ToneHelper). The tone path
+  is ported (the PSI 3 Premium engine, or `PAKON_OEM_CNA=1`): CNA, DRA, ContrastAdjust, the aggressiveness,
+  and PFD / AST for the render. Not yet: AREA, the automatic red-eye
+  correction (the other Premium-only stages leave pixels alone); no OEM
+  Premium scan to compare against (issue #126, `docs/IMAGING.md`).
 - Slides get no scene balance: the OEM runs Ansel in a positive mode, not
   modelled. Slide colour still needs a check against a lightbox.
 - DX frame numbers are decoded but not used: placing codes on frames is

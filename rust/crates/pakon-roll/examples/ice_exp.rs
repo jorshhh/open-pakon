@@ -4,10 +4,11 @@
 //! share of each frame that was rebuilt. Dust removal runs only where the
 //! prescan keeps the IR plane (every film but silver B&W).
 //!
-//!   cargo run --release -p pakon-roll --example ice_exp -- RAW OUT FILM [1|0]
+//!   cargo run --release -p pakon-roll --example ice_exp -- RAW OUT FILM [1|0] [ENGINE]
 //!
-//! FILM: c41, bw, bwc41 or slide; the last argument turns dust removal on
-//! (default) or off. PAKON_OEM_DICE=0 uses the native port instead of DICE.
+//! FILM: c41, bw, bwc41 or slide; the fourth argument turns dust removal on
+//! (default) or off; ENGINE is the colour engine, psi3 (default), psi3premium or psi24.
+//! PAKON_OEM_DICE=0 uses the native port instead of DICE.
 use pakon_image::framing::Format;
 use pakon_roll::*;
 use std::path::{Path, PathBuf};
@@ -18,6 +19,7 @@ fn main() {
     let film: FilmKind = serde_json::from_value(serde_json::json!(a[3])).unwrap();
     let fmt: Format = serde_json::from_value(serde_json::json!("full")).unwrap();
     let ice = a.get(4).map_or(true, |v| v == "1");
+    let color_engine: ColorEngine = a.get(5).map_or(ColorEngine::Psi3, |v| serde_json::from_value(serde_json::json!(v)).unwrap());
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let mut env = Env::from_env(&repo, None);
     env.work_dir = out.join("work");
@@ -28,7 +30,7 @@ fn main() {
         rotate: 90, frame_w: meta.frame_w, rpd_balance: meta.rpd_balance.map(|b| b.map(f)),
         roll_centres: Some(meta.centres.clone()), film, flare: meta.flare.map(f), dx_film: None, ice,
         sba_dpi: meta.sba_dpi.clone(), scene_dmin: meta.scene_dmin, adjustments: None, orient: None,
-        ..Default::default()
+        color_engine,
     };
     for fr in export_frames(&env, &req, None).unwrap() { println!("{}", fr.jpg.display()); }
 }

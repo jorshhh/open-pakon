@@ -9,6 +9,9 @@
 
 pub mod adjust;
 pub mod balance;
+pub mod ast;
+pub mod pfd;
+pub mod citras;
 pub mod colour;
 pub mod decode;
 pub mod ebp;
@@ -16,6 +19,7 @@ pub mod fallback;
 pub mod film;
 pub mod flat;
 pub mod framing;
+pub mod nra;
 pub mod output;
 pub mod psi24;
 pub mod ice;

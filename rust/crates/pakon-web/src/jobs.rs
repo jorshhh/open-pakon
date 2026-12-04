@@ -413,16 +413,20 @@ fn export_request(
 pub async fn api_adjust_open(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let f = fields(&body);
     let Some((centres, widths)) = boxes(&f) else { return missing("centres") };
-    let (meta, raw) = {
+    let color_engine_of = |film| color_engine_from(&body, film);
+    let key = json!([centres, widths, f.get("color_engine")]).to_string();
+    let (meta, raw, kept) = {
         let mut roll = app.roll();
         let meta = match roll.processed() {
             Ok(m) => m,
             Err(why) => return refuse(why),
         };
         roll.previews = None;
-        (meta, roll.scan_path.clone())
+        let kept = roll.previews_kept.iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone());
+        (meta, roll.scan_path.clone(), kept)
     };
-    let color_engine = color_engine_from(&body, meta.film);
+    let color_engine = color_engine_of(meta.film);
+    let cached = kept.is_some();
     let req = export_request(&app, &meta, raw.as_deref(), centres, widths, false, color_engine);
     let env = app.env();
     // Not the roll's `processing` flag: previews must not refuse a scan's
@@ -435,14 +439,24 @@ pub async fn api_adjust_open(State(app): State<Arc<App>>, body: Bytes) -> Respon
         "adjust",
         "adjust",
         false,
-        move |progress| pakon_roll::previewer(&env, &req, Some(progress)),
+        move |progress| match kept {
+            Some(p) => Ok(p),
+            None => pakon_roll::previewer(&env, &req, Some(progress)).map(Arc::new),
+        },
         move |app, p| {
             let n = p.len();
             let mut roll = app.roll();
             if roll.prescan.is_some() {
-                roll.previews = Some(Arc::new(p));
+                // newest first; the others give back what they keep beyond their crops
+                roll.previews_kept.retain(|(k, _)| *k != key);
+                for (_, old) in &roll.previews_kept {
+                    old.release_kept();
+                }
+                roll.previews_kept.insert(0, (key, p.clone()));
+                roll.previews_kept.truncate(crate::PREVIEWS_KEPT);
+                roll.previews = Some(p);
             }
-            (json!({"type": "done", "frames": n}), json!({"frames": n, "film": meta.film, "color_engine": color_engine}))
+            (json!({"type": "done", "frames": n, "cached": cached}), json!({"frames": n, "film": meta.film, "color_engine": color_engine, "cached": cached}))
         },
     )
 }
@@ -460,7 +474,8 @@ pub async fn api_adjust_preview(State(app): State<Arc<App>>, UrlPath(n): UrlPath
     // the long side wanted, within reason
     let px = q.get("px").and_then(|v| v.parse::<usize>().ok()).unwrap_or(pakon_roll::PREVIEW_PX).clamp(200, 4000);
     match tokio::task::spawn_blocking(move || p.jpeg(n - 1, adj.as_ref(), orient, px)).await {
-        Ok(Ok(bytes)) => ([(CONTENT_TYPE, "image/jpeg")], bytes).into_response(),
+        // the query names the picture fully (the page's `t` names the preview set), so the browser may keep it
+        Ok(Ok(bytes)) => ([(CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "private, max-age=86400, immutable")], bytes).into_response(),
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the app's log"),
     }

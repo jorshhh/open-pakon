@@ -46,7 +46,7 @@ impl Engine for Psi24 {
     /// KCDFS only, as the OEM 2.4 software does: no Ansel SBA in its place.
     fn balance(&self, env: &Env, req: &ExportRequest, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Option<&[ArrayView3<u16>]>) -> SceneBalance {
         if let Some(res) = kcdfs_balance(env, crops, oem, roll, req.scene_dmin) {
-            return SceneBalance { shifts: Some(res.shifts), scp_luts: res.scp_luts };
+            return SceneBalance { shifts: Some(res.shifts), scp_luts: res.scp_luts, tones: None, aggr: None };
         }
         if oem.is_some() && !crops.is_empty() {
             static WARN: std::sync::Once = std::sync::Once::new();

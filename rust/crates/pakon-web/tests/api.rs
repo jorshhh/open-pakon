@@ -91,8 +91,9 @@ async fn routes_without_a_scanner() {
     let (s, v) = call(&r, "GET", "/api/engines", None).await;
     assert_eq!(s, StatusCode::OK);
     let ids: Vec<&str> = v.as_array().unwrap().iter().map(|e| e["id"].as_str().unwrap()).collect();
-    assert_eq!(ids, ["psi3", "psi24"]);
-    assert_eq!(v[1]["name"], json!("PSI 2.4"));
+    assert_eq!(ids, ["psi3", "psi3premium", "psi24"]);
+    assert_eq!(v[1]["name"], json!("PSI 3 Premium"));
+    assert_eq!(v[2]["name"], json!("PSI 2.4"));
     assert!(v.as_array().unwrap().iter().all(|e| e["about"].is_string() && e["adjustable"].is_boolean()));
     let (_, v) = call(&r, "GET", "/api/engines?film=slide", None).await;
     assert_eq!(v, json!([]));
