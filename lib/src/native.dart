@@ -106,6 +106,18 @@ String workDir() {
   return dir.path;
 }
 
+/// Delete the files in the work folder: a roll's decoded scans and ribbon (several GB), left by a roll that
+/// was open when the app last quit or crashed. Its folders, if any, stay. Call it with no roll open.
+void clearWork() {
+  try {
+    for (final f in Directory(workDir()).listSync()) {
+      if (f is File) f.deleteSync();
+    }
+  } on FileSystemException {
+    // a file still in use or already gone: the next open clears it
+  }
+}
+
 /// Open the folder of raws [folder]: each scan decoded and its picture found. `scans`: each `name`, `w`,
 /// `h`, `box` ([x0, y0, x1, y1] in 0..1 before the turn, and the turn in degrees clockwise).
 Future<Map<String, dynamic>> openFolder(String folder, Progress progress) {

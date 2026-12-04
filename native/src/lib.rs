@@ -171,6 +171,8 @@ pub extern "C" fn pf_open(repo: *const c_char, work: *const c_char, folder: *con
         let env = folder_env(&repo, &work);
         std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
         *roll() = None; // the old roll's previews hold memory and its files are about to be replaced
+        // the old roll's decoded scans and ribbon go first (several GB), not as they are overwritten
+        env.clear_work(true);
         let progress = progress_fn(cb);
         let scans = pakon_folder::stage(&files, &work, Some(&progress))?;
         let v = json!({"scans": scans.iter().map(|s| json!({
@@ -519,10 +521,16 @@ pub extern "C" fn pf_set_colour_lock(on: bool) -> *mut c_char {
     })
 }
 
-/// Close the roll and free what it holds.
+/// Close the roll and free what it holds: its memory, and its files in the work folder (the decoded scans
+/// and the ribbon, several GB; the session beside the raws stays).
 #[no_mangle]
 pub extern "C" fn pf_close() {
-    *roll() = None;
+    let closed = roll().take();
+    if let Some(r) = closed {
+        let env = r.env.clone();
+        drop(r); // its previews map the ribbon
+        env.clear_work(true);
+    }
 }
 
 #[no_mangle]

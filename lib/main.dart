@@ -5,11 +5,16 @@ import 'dart:ui' show AppExitResponse;
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import 'src/native.dart' as native;
 import 'src/roll.dart';
 import 'src/ui/common.dart';
 import 'src/ui/steps.dart';
 
-void main() => runApp(const PakonFilm());
+void main() {
+  // what the last run left in the work folder (a crash, a forced quit): no roll is open yet
+  native.clearWork();
+  runApp(const PakonFilm());
+}
 
 /// Zinc, dark: near-black surfaces, hairline borders, white for what is primary.
 final _theme = ShadThemeData(
@@ -46,10 +51,12 @@ class _ShellState extends State<Shell> {
   late final Roll roll = widget.roll ?? Roll();
   String? _shownError, _shownNote;
 
-  /// Quitting writes the session file first (it is otherwise written a moment after each change).
+  /// Quitting writes the session file first (it is otherwise written a moment after each change), then closes
+  /// the roll, which deletes its files in the work folder.
   late final _life = AppLifecycleListener(
     onExitRequested: () async {
       roll.saveSession();
+      native.close();
       return AppExitResponse.exit;
     },
   );
