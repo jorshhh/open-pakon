@@ -57,6 +57,12 @@ pub const TARGET: [f32; 3] = [7200.0, 15000.0, 27000.0];
 pub const GAIN: f32 = 1.2;
 /// Camera photos: colour spread from the neutral.
 pub const SPREAD: f32 = 1.3;
+/// Camera photos: each channel's density contrast, scaled about the roll's median density in that channel. A
+/// camera's red sees the cyan dye less than the Pakon's does, so its density range comes out short: unscaled,
+/// a roll's deepest shadows go warm and its greys from the mid-tones up go teal. 1.3 made the cast the same at
+/// every tone on three Sony ARW rolls. About the median, not the film base: the roll's overall colour stays
+/// where it was (from the base, a dense roll of warm scenes went red, the roll balance taking out only half).
+pub const CHANNEL: [f32; 3] = [1.3, 1.0, 1.0];
 
 const EXTS: &[&str] = &["dng", "nef", "nrw", "arw", "srf", "sr2", "cr2", "cr3", "crw", "raf", "orf", "rw2", "pef", "srw", "3fr", "iiq", "erf", "kdc", "mef", "mos"];
 
@@ -351,6 +357,22 @@ fn cut_turned(a: ArrayView3<u16>, b: Crop) -> Array3<u16> {
     out
 }
 
+/// The median density (log10 of film base over value) per channel over the camera photos' boxes, sampled every
+/// 16th pixel each way (zero for a roll of scanner files).
+fn camera_median(scans: &[Scan], boxes: &[Crop]) -> Result<[f32; 3], String> {
+    let mut v: [Vec<f32>; 3] = Default::default();
+    for (st, b) in scans.iter().zip(boxes).filter(|(s, _)| s.camera) {
+        let npy = Npy::open(&st.path)?;
+        let full = npy.view3()?;
+        for p in full.slice(s![b.y0..b.y1;16, b.x0..b.x1;16, ..]).lanes(Axis(2)) {
+            for c in 0..3 {
+                v[c].push((st.base[c].max(1.0) / (p[c] as f32).max(1.0)).log10());
+            }
+        }
+    }
+    Ok([0, 1, 2].map(|c| if v[c].is_empty() { 0.0 } else { quantile(&mut v[c], 0.5) }))
+}
+
 /// What [`assemble`] made: the ribbon's size, and per frame its rows on the ribbon and its turn (degrees
 /// clockwise that put it upright again).
 pub struct Built {
@@ -435,6 +457,9 @@ pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, progress: Option<
     let scan: Vec<&Scan> = scans.iter().filter(|s| !s.camera).collect();
     let roll_base = (!scan.is_empty()).then(|| [0, 1, 2].map(|k| quantile(&mut scan.iter().map(|s| s.base[k]).collect::<Vec<_>>(), 0.5)));
 
+    // camera photos: the roll's median density per channel, about which [`CHANNEL`] scales
+    let pivot = camera_median(scans, &boxes)?;
+
     let tmp = ribbon.with_extension("body");
     let f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let mut out = std::io::BufWriter::with_capacity(1 << 22, f);
@@ -458,10 +483,11 @@ pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, progress: Option<
         let h = a.dim().0;
         let base = if st.camera { st.base } else { roll_base.unwrap_or(st.base) };
         let (k, sp) = if st.camera { (GAIN, SPREAD) } else { (1.0, 1.0) };
+        let m = if st.camera { CHANNEL } else { [1.0; 3] };
         let mut buf = vec![0u16; cols * 3 * h];
         buf.par_chunks_mut(cols * 3).enumerate().for_each(|(y, row)| {
             for x in 0..cols {
-                let d = [0, 1, 2].map(|c| (base[c].max(1.0) / (a[(y, x, c)] as f32).max(1.0)).log10());
+                let d = [0, 1, 2].map(|c| pivot[c] + m[c] * ((base[c].max(1.0) / (a[(y, x, c)] as f32).max(1.0)).log10() - pivot[c]));
                 let dn = (d[0] + d[1] + d[2]) / 3.0;
                 for c in 0..3 {
                     let dd = k * (dn + sp * (d[c] - dn));

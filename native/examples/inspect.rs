@@ -2,6 +2,8 @@
 //! `cargo run --release --example inspect -- REPO FOLDER OUT` (work folder: OUT/work).
 //! Then frames_locked/: the frames with one balance for the roll.
 //! OUT/scans/NN.jpg: each scan whole (quick inversion); OUT/frames/NN.jpg: each frame rendered; scans.json.
+//! When FOLDER has a session (inversion/roll.json), its boxes and turns are used instead of the found ones,
+//! and frames_saved/ has each frame with its saved colour edits (with the roll's colour lock as saved).
 use std::ffi::{c_char, CStr, CString};
 
 fn take(p: *mut c_char) -> String {
@@ -37,12 +39,22 @@ fn main() {
         let jpg = bytes(pakon_film::pf_scan_preview(i, 900, &mut len), len);
         std::fs::write(out.join(format!("scans/{:02}.jpg", i + 1)), jpg).unwrap();
     }
-    let boxes: Vec<serde_json::Value> = scans.iter().map(|s| s["box"].clone()).collect();
+    // the session's boxes and edits, matched to the scans by file name (a scan not in it: found box, no edit)
+    let session: Option<serde_json::Value> = std::fs::read_to_string(std::path::Path::new(&a[1]).join("inversion/roll.json"))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok());
+    let saved = |name: &serde_json::Value| -> Option<serde_json::Value> {
+        session.as_ref()?["frames"].as_array()?.iter().find(|f| f["raw"] == *name).cloned()
+    };
+    println!("session: {}", if session.is_some() { "inversion/roll.json (its boxes)" } else { "none (found boxes)" });
+    let boxes: Vec<serde_json::Value> = scans.iter().map(|s| saved(&s["name"]).map_or(s["box"].clone(), |f| f["box"].clone())).collect();
+    // the turn: the session's, else what framing found
+    let turn = |i: usize, found: &serde_json::Value| saved(&scans[i]["name"]).and_then(|f| f["edit"]["rotate"].as_i64()).unwrap_or(found.as_i64().unwrap_or(0));
     let r = take(pakon_film::pf_frame(c(&serde_json::to_string(&boxes).unwrap()).as_ptr(), c("psi3").as_ptr(), None));
     let f: serde_json::Value = serde_json::from_str(&r).unwrap();
     assert_eq!(f["ok"], true, "{r}");
     for (i, fr) in f["frames"].as_array().unwrap().iter().enumerate() {
-        let edit = format!(r#"{{"rotate": {}}}"#, fr["rotate"]);
+        let edit = format!(r#"{{"rotate": {}}}"#, turn(i, &fr["rotate"]));
         let mut len = 0;
         let jpg = bytes(pakon_film::pf_preview(i, c(&edit).as_ptr(), 900, &mut len), len);
         std::fs::write(out.join(format!("frames/{:02}.jpg", i + 1)), jpg).unwrap();
@@ -52,10 +64,37 @@ fn main() {
     println!("colour lock {r}");
     std::fs::create_dir_all(out.join("frames_locked")).unwrap();
     for (i, fr) in f["frames"].as_array().unwrap().iter().enumerate() {
-        let edit = format!(r#"{{"rotate": {}}}"#, fr["rotate"]);
+        let edit = format!(r#"{{"rotate": {}}}"#, turn(i, &fr["rotate"]));
         let mut len = 0;
         let jpg = bytes(pakon_film::pf_preview(i, c(&edit).as_ptr(), 900, &mut len), len);
         std::fs::write(out.join(format!("frames_locked/{:02}.jpg", i + 1)), jpg).unwrap();
+    }
+    if session.is_some() {
+        // the saved edits, as the app sends them (lib/src/edit.dart: TLX units per click), under the saved lock
+        let lock = session.as_ref().unwrap()["colour_lock"] == true;
+        take(pakon_film::pf_set_colour_lock(lock));
+        std::fs::create_dir_all(out.join("frames_saved")).unwrap();
+        let units = [("cr", "red", 25), ("mg", "green", 25), ("yb", "blue", 25), ("dn", "brightness", -25), ("ct", "contrast", 25), ("sat", "saturation", 1)];
+        for (i, fr) in f["frames"].as_array().unwrap().iter().enumerate() {
+            let mut e = serde_json::Map::new();
+            let s = saved(&scans[i]["name"]);
+            if let Some(clicks) = s.as_ref().and_then(|f| f["edit"]["clicks"].as_object()) {
+                for (k, json, unit) in units {
+                    if let Some(n) = clicks.get(k).and_then(|v| v.as_i64()) {
+                        e.insert(json.into(), (n * unit).into());
+                    }
+                }
+            }
+            e.insert("rotate".into(), turn(i, &fr["rotate"]).into());
+            for m in ["flip_h", "flip_v"] {
+                if s.as_ref().is_some_and(|f| f["edit"][m] == true) {
+                    e.insert(m.into(), true.into());
+                }
+            }
+            let mut len = 0;
+            let jpg = bytes(pakon_film::pf_preview(i, c(&serde_json::Value::Object(e).to_string()).as_ptr(), 900, &mut len), len);
+            std::fs::write(out.join(format!("frames_saved/{:02}.jpg", i + 1)), jpg).unwrap();
+        }
     }
     println!("done {:.1}s", t.elapsed().as_secs_f64());
 }
