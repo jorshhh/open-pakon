@@ -5,9 +5,12 @@
 //! Running them is for interoperability; the DLLs stay as shipped.
 
 pub mod cna;
+pub mod contrast;
 pub mod dice;
-pub mod flesh;
+pub mod dra;
 mod emu;
+pub mod flesh;
 pub mod kcdfs;
 pub mod pe;
+mod pfd;
 pub mod sba;

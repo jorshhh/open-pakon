@@ -559,6 +559,9 @@ fn stub(uc: &mut Uc, addr: u32) {
             ret(uc, a.cmp(&b) as i32 as u32, 0)
         }
         "_getpid" => ret(uc, 4242, 0),
+        // (object, vfDelta, source type, target type, isReference): the Tsc image and kernel casts
+        // PFD's blur makes are to the object's own class, so the pointer is returned as is.
+        "__RTDynamicCast" => ret(uc, arg(uc, 0), 0),
         "atexit" | "_lock" | "_unlock" | "?_Lock@_Mutex@std@@QAEXXZ" | "?_Unlock@_Mutex@std@@QAEXXZ" => ret(uc, 0, 0),
         "??0_Mutex@std@@QAE@XZ" | "??1_Mutex@std@@QAE@XZ" => {
             let t = ecx(uc);
@@ -568,54 +571,10 @@ fn stub(uc: &mut Uc, addr: u32) {
     }
 }
 
-/// A segment descriptor: 4 KiB granularity, 32-bit, `access` = present | DPL | type.
-fn descriptor(base: u32, pages: u32, access: u8) -> u64 {
-    let mut d = (pages & 0xFFFF) as u64;
-    d |= ((base & 0xFF_FFFF) as u64) << 16;
-    d |= (access as u64) << 40;
-    d |= (((pages >> 16) & 0xF) as u64) << 48;
-    d |= 0xCu64 << 52;
-    d |= ((base >> 24) as u64) << 56;
-    d
-}
-
-/// Point FS at `base` (Unicorn ignores FS_BASE in 32-bit mode): a GDT with flat code and
-/// data segments, a ring-0 stack segment, and FS at `base`; the layout of Unicorn's own
-/// 32-bit GDT sample.
-fn set_fs(e: &mut Emulator, base: u32) -> Result<(), String> {
-    let gdt = e.alloc(0x100, None)?;
-    let flat = 0xFFFFF;
-    let entries: [(u32, u64); 5] = [
-        (1, descriptor(0, flat, 0xFB)),    // CS: code, readable, conforming, DPL 3
-        (2, descriptor(0, flat, 0xF3)),    // DS/ES: data, writable, DPL 3
-        (3, descriptor(0, flat, 0x93)),    // SS: data, writable, DPL 0
-        (4, descriptor(base, flat, 0xF3)), // FS
-        (0, 0),
-    ];
-    for (i, d) in entries {
-        e.write(gdt + 8 * i, &d.to_le_bytes())?;
-    }
-    // uc_x86_mmr: u16 selector, (pad), u64 base, u32 limit, u32 flags
-    let mut mmr = [0u8; 24];
-    mmr[8..16].copy_from_slice(&(gdt as u64).to_le_bytes());
-    mmr[16..20].copy_from_slice(&0xFFu32.to_le_bytes());
-    let w = |e: &mut Emulator, r: RegisterX86, v: u64| e.uc.reg_write(r, v).map_err(emu::uc_err);
-    e.uc.reg_write_long(RegisterX86::GDTR, &mmr).map_err(emu::uc_err)?;
-    w(e, RegisterX86::CS, 1 << 3 | 3)?;
-    w(e, RegisterX86::DS, 2 << 3 | 3)?;
-    w(e, RegisterX86::ES, 2 << 3 | 3)?;
-    w(e, RegisterX86::SS, 3 << 3)?;
-    w(e, RegisterX86::FS, 4 << 3 | 3)
-}
-
 /// A machine with the DLL's static initializers run.
-fn machine(dll: &Path) -> Result<Emulator, String> {
+pub(crate) fn machine(dll: &Path) -> Result<Emulator, String> {
     let mut e = Emulator::new(dll, FleshState::default(), stub)?;
-    // A thread block for the C++ code's SEH frames (FS:[0], the exception list: -1 = end).
-    let tib = e.alloc(0x1000, None)?;
-    e.write(tib, &u32::MAX.to_le_bytes())?;
-    e.write(tib + 0x18, &tib.to_le_bytes())?; // the TIB's own address
-    set_fs(&mut e, tib)?;
+    let tib = e.thread_block()?;
     // DLL functions replaced: AnsError's full-message getter formats with ostringstream
     // (thiscall, no arguments); the message is only for logs, so it is empty here.
     let empty = e.alloc(4, None)?;

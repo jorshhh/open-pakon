@@ -295,7 +295,11 @@ counts as unset.
 | `PAKON_OEM_SCP=0` | PSI 3: no SCP LUTs before the scene balance |
 | `PAKON_OEM_FLESH=0` | PSI 3: no flesh (skin) exposure shift |
 | `PAKON_OEM_FALLOFF=0` | PSI 3: no lens falloff correction |
-| `PAKON_OEM_CNA=1` | PSI 3: add the CNA tone scale (a Premium Color Path stage) |
+| `PAKON_OEM_CNA=1` | PSI 3: Premium Color Path's AutoTone (CNA, DRA, ContrastAdjust), rendered through PFD or AST |
+| `PAKON_OEM_CITRAS=0` | with CNA on: apply its LUT to each pixel instead of through PFD / AST |
+| `PAKON_OEM_PFD=0` | with CNA on: Citras instead of PFD for high-aggressiveness frames |
+| `PAKON_OEM_DRA=0` | with CNA on: skip DRA after it |
+| `PAKON_OEM_CONTRAST=0` | with CNA on: skip ContrastAdjust's slope limits |
 | `PAKON_PSI3_EBP=1` | PSI 3: run PSI 2.4's EBP on the finished render (experiment) |
 | `PAKON_SBA_DMIN=0` | Don't give the scene balance the strip's measured film base |
 | `PAKON_OEM_DICE=0` | Use our ICE port instead of the OEM's Digital ICE |

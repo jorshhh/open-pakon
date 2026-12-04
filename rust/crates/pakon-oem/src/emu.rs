@@ -400,6 +400,55 @@ impl<D: AnselHost> Machine<D> {
     pub(crate) fn call(&mut self, func: u32, args: &[u32]) -> Result<u32, String> {
         call(&mut self.uc, func, args, STACK_TOP, RET_MAGIC)
     }
+
+    /// A thread block for C++ code's SEH frames (FS:[0], the exception list: -1 = end); its address.
+    pub(crate) fn thread_block(&mut self) -> Result<u32, String> {
+        let tib = self.alloc(0x1000, None)?;
+        self.write(tib, &u32::MAX.to_le_bytes())?;
+        self.write(tib + 0x18, &tib.to_le_bytes())?; // the TIB's own address
+        set_fs(self, tib)?;
+        Ok(tib)
+    }
+}
+
+/// A segment descriptor: 4 KiB granularity, 32-bit, `access` = present | DPL | type.
+fn descriptor(base: u32, pages: u32, access: u8) -> u64 {
+    let mut d = (pages & 0xFFFF) as u64;
+    d |= ((base & 0xFF_FFFF) as u64) << 16;
+    d |= (access as u64) << 40;
+    d |= (((pages >> 16) & 0xF) as u64) << 48;
+    d |= 0xCu64 << 52;
+    d |= ((base >> 24) as u64) << 56;
+    d
+}
+
+/// Point FS at `base` (Unicorn ignores FS_BASE in 32-bit mode): a GDT with flat code and
+/// data segments, a ring-0 stack segment, and FS at `base`; the layout of Unicorn's own
+/// 32-bit GDT sample.
+fn set_fs<D: AnselHost>(e: &mut Machine<D>, base: u32) -> Result<(), String> {
+    let gdt = e.alloc(0x100, None)?;
+    let flat = 0xFFFFF;
+    let entries: [(u32, u64); 5] = [
+        (1, descriptor(0, flat, 0xFB)),    // CS: code, readable, conforming, DPL 3
+        (2, descriptor(0, flat, 0xF3)),    // DS/ES: data, writable, DPL 3
+        (3, descriptor(0, flat, 0x93)),    // SS: data, writable, DPL 0
+        (4, descriptor(base, flat, 0xF3)), // FS
+        (0, 0),
+    ];
+    for (i, d) in entries {
+        e.write(gdt + 8 * i, &d.to_le_bytes())?;
+    }
+    // uc_x86_mmr: u16 selector, (pad), u64 base, u32 limit, u32 flags
+    let mut mmr = [0u8; 24];
+    mmr[8..16].copy_from_slice(&(gdt as u64).to_le_bytes());
+    mmr[16..20].copy_from_slice(&0xFFu32.to_le_bytes());
+    let w = |e: &mut Machine<D>, r: RegisterX86, v: u64| e.uc.reg_write(r, v).map_err(uc_err);
+    e.uc.reg_write_long(RegisterX86::GDTR, &mmr).map_err(uc_err)?;
+    w(e, RegisterX86::CS, 1 << 3 | 3)?;
+    w(e, RegisterX86::DS, 2 << 3 | 3)?;
+    w(e, RegisterX86::ES, 2 << 3 | 3)?;
+    w(e, RegisterX86::SS, 3 << 3)?;
+    w(e, RegisterX86::FS, 4 << 3 | 3)
 }
 
 /// An OEM return code: 0 is success.

@@ -9,6 +9,9 @@
 
 pub mod adjust;
 pub mod balance;
+pub mod ast;
+pub mod pfd;
+pub mod citras;
 pub mod colour;
 pub mod decode;
 pub mod ebp;

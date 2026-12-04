@@ -407,6 +407,11 @@ fn rpd_after<S: ScpTable + ?Sized>(
         let dn = t[i0] + frac * (t[i0 + 1] - t[i0]) - n;
         o = o.map(|v| (v + dn).clamp(0.0, 4095.0));
     }
+    rpd_user(o, contrast, off)
+}
+
+/// The user's contrast and colour offsets, the last step of [`rpd_after`].
+fn rpd_user(o: [f32; 3], contrast: f32, off: Option<&[f32; 3]>) -> [f32; 3] {
     std::array::from_fn(|c| {
         let mut o = o[c];
         // after the balance: a neutral has equal RPD in the three channels only once the scene balance is
@@ -420,6 +425,67 @@ fn rpd_after<S: ScpTable + ?Sized>(
         }
         o
     })
+}
+
+/// How a per-frame tone LUT on the neutral (12-bit RPD) is applied.
+#[derive(Clone, Copy)]
+pub enum ToneScale<'a> {
+    /// To each pixel's mean of R, G, B (the CNA stage's own matrices -> LUT -> matrices).
+    Point(&'a [f32; 4096]),
+    /// Through PSI 3's Citras stage: to a blurred, edge-aware neutral ([`crate::citras`]).
+    Citras(&'a [f32; 4096]),
+    /// Through PSI 3's AST stage: to each pixel's neutral, the colour scaled by the LUT's slope
+    /// ([`crate::ast`]; Premium's choice for low-aggressiveness frames).
+    Ast(&'a [f32; 4096]),
+    /// Through PSI 3's PFD stage: to an edge-preserving pedestal of the neutral, the texture kept
+    /// ([`crate::pfd`]; Premium's choice for high-aggressiveness frames).
+    Pfd(&'a [f32; 4096]),
+}
+
+/// PFD on the RPD field (interleaved rows): the OEM op works on 12-bit integers, so the channels and
+/// the LUT are rounded.
+fn pfd_tone(rpd: &mut [Vec<f32>], w: usize, t: &[f32; 4096]) {
+    let h = rpd.len();
+    let lut: [i16; 4096] = std::array::from_fn(|i| (t[i] + 0.5).floor().clamp(0.0, 4095.0) as i16);
+    let mut px: Vec<i32> = rpd.iter().flat_map(|row| row.iter().map(|&v| (v + 0.5).clamp(0.0, 4095.0) as i32)).collect();
+    crate::pfd::Pfd::default().apply(&mut px, w, h, &lut);
+    rpd.par_iter_mut().zip(px.par_chunks(3 * w)).for_each(|(row, p)| {
+        for (v, &o) in row.iter_mut().zip(p) {
+            *v = o as f32;
+        }
+    });
+}
+
+/// AST on the RPD field: the OEM op works on 12-bit integers, so the channels and the LUT are rounded.
+fn ast_tone(rpd: &mut [Vec<f32>], t: &[f32; 4096]) {
+    let lut: [i16; 4096] = std::array::from_fn(|i| (t[i] + 0.5).floor().clamp(0.0, 4095.0) as i16);
+    let g = crate::ast::Ast::default().gains(&lut);
+    rpd.par_iter_mut().for_each(|row| {
+        for px in row.chunks_exact_mut(3) {
+            let o = crate::ast::Ast::apply(std::array::from_fn(|c| (px[c] + 0.5) as i32), &lut, &g);
+            for (v, o) in px.iter_mut().zip(o) {
+                *v = (o as f32).clamp(0.0, 4095.0);
+            }
+        }
+    });
+}
+
+/// Citras on the RPD field (interleaved rows): the OEM works on 12-bit integers, so the neutral and the
+/// LUT are rounded; the change it returns is added to the unrounded channels.
+fn citras_tone(rpd: &mut [Vec<f32>], w: usize, t: &[f32; 4096]) {
+    let h = rpd.len();
+    let n: Vec<i16> = rpd
+        .iter()
+        .flat_map(|row| row.chunks_exact(3).map(|p| ((p.iter().map(|&v| (v + 0.5) as i32).sum::<i32>() + 1) / 3) as i16))
+        .collect();
+    let lut: [i16; 4096] = std::array::from_fn(|i| (t[i] + 0.5).floor().clamp(0.0, 4095.0) as i16);
+    let d = crate::citras::Citras::default().delta(&n, w, h, &lut);
+    rpd.par_iter_mut().enumerate().for_each(|(y, row)| {
+        for (x, px) in row.chunks_exact_mut(3).enumerate() {
+            let dv = d[y * w + x] as f32;
+            px.iter_mut().for_each(|v| *v = (*v + dv).clamp(0.0, 4095.0));
+        }
+    });
 }
 
 /// 0..1 -> 0..65535, rounded half up and clamped.
@@ -455,7 +521,7 @@ pub fn render_oem_scp(
     scp_luts: Option<&[[u16; 4096]; 3]>,
     bal: Option<&Balance>,
     falloff: Option<&Falloff>,
-    tone: Option<&[f32; 4096]>,
+    tone: Option<ToneScale<'_>>,
     nra: Option<&crate::nra::Nra>,
     adj: Option<&Adjust>,
     grey: bool,
@@ -497,11 +563,29 @@ pub fn render_oem_scp(
                 Some(f) => std::array::from_fn(|c| f[(y * w + x) * 3 + c] as f32),
                 None => rpd_base(row.index_axis(Axis(0), x).as_slice().unwrap(), m, lut),
             };
-            v.extend(rpd_after(base, contrast, scp_luts, bal, fall.map_or(0.0, |f| f.at(x, y)), tone, off.as_ref()));
+            let fall = fall.map_or(0.0, |f| f.at(x, y));
+            v.extend(match tone {
+                Some(ToneScale::Citras(_) | ToneScale::Ast(_) | ToneScale::Pfd(_)) => rpd_after(base, 0.0, scp_luts, bal, fall, None, None),
+                Some(ToneScale::Point(t)) => rpd_after(base, contrast, scp_luts, bal, fall, Some(t), off.as_ref()),
+                None => rpd_after(base, contrast, scp_luts, bal, fall, None, off.as_ref()),
+            });
         }
         v
     };
-    let rpd: Vec<Vec<f32>> = (0..h).into_par_iter().map(rpd_of).collect();
+    let mut rpd: Vec<Vec<f32>> = (0..h).into_par_iter().map(rpd_of).collect();
+    if let Some(ToneScale::Citras(_) | ToneScale::Ast(_) | ToneScale::Pfd(_)) = tone {
+        match tone {
+            Some(ToneScale::Citras(t)) => citras_tone(&mut rpd, w, t),
+            Some(ToneScale::Ast(t)) => ast_tone(&mut rpd, t),
+            Some(ToneScale::Pfd(t)) => pfd_tone(&mut rpd, w, t),
+            _ => {}
+        }
+        rpd.par_iter_mut().for_each(|row| {
+            for px in row.chunks_exact_mut(3) {
+                px.copy_from_slice(&rpd_user([px[0], px[1], px[2]], contrast, off.as_ref()));
+            }
+        });
+    }
 
     out.axis_iter_mut(Axis(0)).into_par_iter().enumerate().for_each(|(y, mut orow)| {
         let v = &rpd[y];

@@ -4,7 +4,7 @@
 //! balances, renders and writes each frame.
 //!
 //! The environment switches are the Python app's: PAKON_LINEWIDTH /
-//! PAKON_IR_LANE, PAKON_FLAT, PAKON_EEPROM_DIR / PAKON_DATA, PAKON_OEM_SBA, PAKON_OEM_FLESH, PAKON_OEM_NRA,
+//! PAKON_IR_LANE, PAKON_FLAT, PAKON_EEPROM_DIR / PAKON_DATA, PAKON_OEM_SBA, PAKON_OEM_FLESH, PAKON_OEM_NRA, PAKON_OEM_CITRAS, PAKON_OEM_DRA, PAKON_OEM_CONTRAST,
 //! PAKON_SBA_DMIN, PAKON_OEM_DICE / PAKON_DICE_DLL, PAKON_EXPORT_THREADS
 //! ([`Env::from_env`]).
 
@@ -161,6 +161,16 @@ pub struct Env {
     pub psi3_ebp: bool,
     /// The OEM CNA tone scale after the scene balance (PSI 3 Premium Color Path only; `PAKON_OEM_CNA=1`).
     pub cna: bool,
+    /// The CNA tone scale through PSI 3's Citras stage, as Premium Color Path renders it (on, `PAKON_OEM_CITRAS=0`
+    /// applies it to each pixel instead).
+    pub citras: bool,
+    /// High-aggressiveness frames through PFD, as Premium Color Path exports them (on, `PAKON_OEM_PFD=0`
+    /// takes Citras instead).
+    pub pfd: bool,
+    /// DRA after CNA, refining its tone scale as Premium Color Path does (on, `PAKON_OEM_DRA=0` turns it off).
+    pub dra: bool,
+    /// ContrastAdjust's slope limits after DRA, as Premium Color Path does (on, `PAKON_OEM_CONTRAST=0` turns it off).
+    pub contrast_adjust: bool,
     /// The OEM lens falloff after the scene balance (PSI 3; on, `PAKON_OEM_FALLOFF=0` turns it off).
     pub falloff: bool,
     /// The OEM flesh (skin) exposure correction added to the scene balance (PSI 3; on,
@@ -294,6 +304,10 @@ impl Env {
             scp: var("PAKON_OEM_SCP").as_deref() != Some("0"),
             psi3_ebp: var("PAKON_PSI3_EBP").as_deref() == Some("1"),
             cna: var("PAKON_OEM_CNA").as_deref() == Some("1"),
+            citras: var("PAKON_OEM_CITRAS").as_deref() != Some("0"),
+            pfd: var("PAKON_OEM_PFD").as_deref() != Some("0"),
+            dra: var("PAKON_OEM_DRA").as_deref() != Some("0"),
+            contrast_adjust: var("PAKON_OEM_CONTRAST").as_deref() != Some("0"),
             falloff: var("PAKON_OEM_FALLOFF").as_deref() != Some("0"),
             flesh: var("PAKON_OEM_FLESH").as_deref() != Some("0"),
             nra: var("PAKON_OEM_NRA").as_deref() != Some("0"),
@@ -527,6 +541,27 @@ pub(crate) struct OemBalance {
     pub shifts: Vec<[f32; 3]>,
     pub scp: Option<sba::ScpLuts>,
     pub tones: Option<Vec<Box<[f32; 4096]>>>,
+    /// Per-frame AutoTone aggressiveness (1 low, 2 high) with the tones.
+    pub aggr: Option<Vec<u8>>,
+}
+
+/// ToneHelper's aggressiveness for a picture under `AllOnTree1` (`toneHelper-default.dpi`, the
+/// CN-Enhanced path): the root splits the luma standard deviation at 1.0, and every picture above
+/// it lands on class 4, high (2). Below it (a blank frame) the tree ends in class 2 or 3; we take
+/// the flat branch, class 2, low (1) [INF: the luma is CNA's neutral histogram].
+fn tone_helper_aggr(lum: &[u32]) -> u8 {
+    let (mut n, mut s, mut s2) = (0f64, 0f64, 0f64);
+    for (i, &c) in lum.iter().enumerate() {
+        let (c, x) = (c as f64, i as f64);
+        n += c;
+        s += c * x;
+        s2 += c * x * x;
+    }
+    if n < 2.0 {
+        return 1;
+    }
+    let var = (s2 - s * s / n) / (n - 1.0);
+    if var.max(0.0).sqrt() > 1.0 { 2 } else { 1 }
 }
 
 fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Option<&[ArrayView3<u16>]>, dpi: Option<&str>, dmin: Option<[i64; 3]>) -> Option<OemBalance> {
@@ -580,17 +615,69 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
         }
         let tones = if env.cna {
             let mut c = pakon_oem::cna::Cna::new(&dll, &pakon_oem::cna::cna_dpi(&env.repo), max_px)?;
+            // DRA refines CNA's scale from CNA's own histograms (analyzeAutoTone's order).
+            let mut d = if env.dra {
+                pakon_oem::dra::Dra::new(&dll, &pakon_oem::dra::dra_dpi(&env.repo)).map_err(|e| eprintln!("WARNING: OEM DRA off ({e})")).ok()
+            } else {
+                None
+            };
+            // ContrastAdjust then holds the curve's slope to the aggressiveness level's limits.
+            let mut k = if env.contrast_adjust {
+                pakon_oem::contrast::Contrast::new(&dll, &pakon_oem::contrast::contrast_dpi(&env.repo))
+                    .map_err(|e| eprintln!("WARNING: OEM ContrastAdjust off ({e})"))
+                    .ok()
+            } else {
+                None
+            };
             let mut t = Vec::with_capacity(imgs.len());
+            let mut aggr = Vec::with_capacity(imgs.len());
+            let mut ranges = Vec::new();
+            let mut held = 0;
             for (img, s) in imgs.iter().zip(&shifts) {
                 let img = mapped(img);
-                let lut = c.lut(img.view(), s.map(|v| v.round() as i16))?;
+                let mut lut = c.lut(img.view(), s.map(|v| v.round() as i16))?;
+                let (lum, edge) = c.histograms();
+                // resolveContrastAggressiveNess: ToneHelper's level, capped low by CNA's ELMO test
+                // (userContrast is never set by Pakon, so 0: the tree decides).
+                let a = if c.elmo() { 1 } else { tone_helper_aggr(&lum[..4096]) };
+                aggr.push(a);
+                if let Some(dra) = d.as_mut() {
+                    match dra.lut(&lum, &edge, &lut) {
+                        Ok(l) => {
+                            lut = l;
+                            ranges.push(format!("{:?}", dra.range()));
+                        }
+                        Err(e) => {
+                            eprintln!("WARNING: OEM DRA off ({e})");
+                            d = None;
+                        }
+                    }
+                }
+                if let Some(ca) = k.as_mut() {
+                    match ca.constrain(&lut, 0, a as u32) {
+                        Ok(l) => {
+                            held += ca.limits_hit().iter().any(|&x| x) as usize;
+                            lut = l;
+                        }
+                        Err(e) => {
+                            eprintln!("WARNING: OEM ContrastAdjust off ({e})");
+                            k = None;
+                        }
+                    }
+                }
                 t.push(Box::new(lut.map(|v| v as f32)));
             }
-            Some(t)
+            if !ranges.is_empty() {
+                eprintln!("OEM DRA ranges: {}", ranges.join(" "));
+            }
+            let low: Vec<String> = aggr.iter().enumerate().filter(|(_, &a)| a < 2).map(|(i, _)| (i + 1).to_string()).collect();
+            eprintln!("OEM AutoTone: {} of {} frames low aggressiveness ({}); ContrastAdjust held {held}", low.len(), aggr.len(), low.join(", "));
+            (Some(t), Some(aggr))
         } else {
-            None
+            (None, None)
         };
-        Ok(OemBalance { shifts, scp, tones })
+        let (tones, aggr) = tones;
+        Ok(OemBalance { shifts, scp, tones, aggr })
     };
     match run() {
         Ok(s) => {
@@ -1009,6 +1096,12 @@ struct Renderer {
     scp_smooth: Option<Box<[[f32; 4096]; 3]>>,
     /// Per-frame OEM CNA tone scales ([`engine::SceneBalance::tones`]).
     tones: Option<Vec<Box<[f32; 4096]>>>,
+    /// Per-frame AutoTone aggressiveness ([`engine::SceneBalance::aggr`]).
+    aggr: Option<Vec<u8>>,
+    /// Apply [`Self::tones`] through Citras ([`Env::citras`]).
+    citras: bool,
+    /// High-aggressiveness frames through PFD ([`Env::pfd`]).
+    pfd: bool,
     /// The engine's lens falloff ([`engine::Engine::falloff`]).
     falloff: Option<colour::Falloff>,
     /// The engine's noise reduction ([`engine::Engine::nra`]).
@@ -1160,7 +1253,7 @@ impl Renderer {
             }
             balance = engine.balance(env, req, crops, oem.as_ref(), roll);
         }
-        let engine::SceneBalance { shifts, scp_luts, tones } = balance;
+        let engine::SceneBalance { shifts, scp_luts, tones, aggr } = balance;
         let falloff = if slide.is_none() { engine.falloff(env) } else { None };
         let nra = if slide.is_none() { engine.nra(env) } else { None };
         Ok(Renderer {
@@ -1178,6 +1271,9 @@ impl Renderer {
             scp_smooth: scp_luts.as_deref().map(|l| colour::smooth_scp(l, 9)),
             scp_luts,
             tones,
+            aggr,
+            citras: env.citras,
+            pfd: env.pfd,
             falloff,
             nra,
             tables: TableCache::new(),
@@ -1693,6 +1789,9 @@ mod tests {
             tables: TableCache::new(),
             srgb_tables: TableCache::new(),
             tones: None,
+            aggr: None,
+            citras: false,
+            pfd: false,
             falloff: None,
             nra: None,
             psi3_ebp: false,

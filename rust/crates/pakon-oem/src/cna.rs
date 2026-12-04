@@ -183,4 +183,20 @@ impl Cna {
         lut.copy_from_slice(&v);
         Ok(lut)
     }
+
+    /// The last picture's ELMO test (results +0xE4): more than `elmoCriticalPercent` of its pixels dark
+    /// and saturated. `analyzeAutoTone` then caps the aggressiveness at `elmoAggressiveness` (1, low).
+    pub fn elmo(&self) -> bool {
+        emu::read(&self.e.uc, self.imp + 0xE4, 1)[0] != 0
+    }
+
+    /// The last picture's histograms of the neutral and of its edge pixels (results +0x90 and +0xA4,
+    /// `histSize` bins), which `analyzeAutoTone` hands to DRA.
+    pub fn histograms(&self) -> (Vec<u32>, Vec<u32>) {
+        let read = |off: u32| {
+            let p = self.e.u32(self.imp + off);
+            emu::read(&self.e.uc, p, 4 * HIST as usize).chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect()
+        };
+        (read(0x90), read(0xA4))
+    }
 }

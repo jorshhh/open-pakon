@@ -14,6 +14,10 @@ read as-is; nothing here is modified.
 | `ansel/sba/Pcode/pcode-dls_1.7` | SBA parameter tables (binary) | Decoded by the DLL's `SbaDecodePcode` |
 | `ansel/sba/Sfs/sfsTable35` | Subject-failure-suppression hue table (35 mm) | Built by the DLL's `Makesfs` |
 | `ansel/cna/ansel-cna-default-default.dpi` | The CNA tone scale's parameters | `AnsCnaCapabilityImpl` analysis after the scene balance (Premium Color Path only; `PAKON_OEM_CNA=1`) |
+| `ansel/dra/ansel-dra-default-default.dpi` | DRA (dynamic range to paper) parameters; built-in defaults differ (paper 860-1900, min slope 0.5) | `AnsDraCapabilityImpl::generateLut` after CNA (Premium Color Path; `rust/crates/pakon-oem/src/dra.rs`) |
+| `ansel/contrast/contrast-CNEnhanced.dpi` | ContrastAdjust's slope limits per level (`aLower/UpperMin/MaxSlope`) | `AnsContrastAdjustCapabilityImpl` slope constraint after DRA (Premium Color Path; `rust/crates/pakon-oem/src/contrast.rs`) |
+| `ansel/contrast/contrast.map` | Which ContrastAdjust file each path takes | Kept for reference: CN-Enhanced takes `contrast-CNEnhanced.dpi` |
+| `ansel/dra/*.ttc` | DRA tone transfer curves per lighting; only `lowBacklit` is not identity | Kept for reference: a Pakon scan has no lighting value, so the identity Normal curves are used |
 | `ansel/flesh/FleshDPI/flesh-srcType-metric-default-default.dpi` | Flesh (skin) detection and its exposure correction | `AnsFleshCapabilityImpl` analysis after the scene balance (`rust/crates/pakon-oem/src/flesh.rs`) |
 | `ansel/flesh/CondProbTables/condProbTbl-{l,s,t}.tbl` | Skin probability over L, S and T (32 bins each) | V1 skin detection |
 | `ansel/noiseTable/negative35-0100.tbl` | Noise σ per code value (R, G, B) for 35 mm colour negative | PSI 3's NRA noise reduction on the RPD picture (`rust/crates/pakon-image/src/nra.rs`; `PAKON_OEM_NRA=0` turns it off) |

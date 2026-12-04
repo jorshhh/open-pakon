@@ -36,6 +36,8 @@ pub(crate) struct SceneBalance {
     pub scp_luts: Option<Box<[[u16; 4096]; 3]>>,
     /// Per-frame tone scales on the neutral after the shift (the OEM CNA stage).
     pub tones: Option<Vec<Box<[f32; 4096]>>>,
+    /// Per-frame AutoTone aggressiveness with the tones (1 low: AST renders, 2 high: Citras).
+    pub aggr: Option<Vec<u8>>,
 }
 
 pub(crate) trait Engine: Sync {
@@ -101,7 +103,7 @@ pub(crate) fn render_table(r: &Renderer, o: &Oem, i: usize, part: ArrayView3<u16
         Some(a) if a.saturation != 0 || a.tone != Tone::None => Some(r.table_for(&o.table, &r.profiles.join(r.engine.rpd_profile()), a)?),
         _ => None,
     };
-    let out = colour::render_oem_scp(part, &o.negmat, &o.lut, t.as_deref().unwrap_or(&o.table), r.scp_luts.as_deref(), r.balance_of(i).as_ref(), r.falloff.as_ref(), r.tones.as_ref().and_then(|t| t.get(i)).map(|t| &**t), r.nra.as_ref(), adj, r.grey);
+    let out = colour::render_oem_scp(part, &o.negmat, &o.lut, t.as_deref().unwrap_or(&o.table), r.scp_luts.as_deref(), r.balance_of(i).as_ref(), r.falloff.as_ref(), r.tone_of(i), r.nra.as_ref(), adj, r.grey);
     let keep_colour = adj.is_some_and(|a| a.tone != Tone::None);
     let pos = if r.grey && !keep_colour { Picture16Owned::Grey(colour::to_grey(out.view())) } else { Picture16Owned::Rgb(out) };
     let u8s = output::to_u8(&pos.picture());
@@ -109,6 +111,23 @@ pub(crate) fn render_table(r: &Renderer, o: &Oem, i: usize, part: ArrayView3<u16
 }
 
 impl Renderer {
+    /// Frame `i`'s tone scale and how to apply it.
+    pub(crate) fn tone_of(&self, i: usize) -> Option<colour::ToneScale<'_>> {
+        let t = &**self.tones.as_ref()?.get(i)?;
+        if !self.citras {
+            return Some(colour::ToneScale::Point(t));
+        }
+        // exportAutoTone: high aggressiveness takes PFD (Pakon's mode 2 enables it), low takes AST.
+        let low = self.aggr.as_ref().and_then(|a| a.get(i)).is_some_and(|&a| a < 2);
+        Some(if low {
+            colour::ToneScale::Ast(t)
+        } else if self.pfd {
+            colour::ToneScale::Pfd(t)
+        } else {
+            colour::ToneScale::Citras(t)
+        })
+    }
+
     /// Frame `i`'s scene balance: the engine's per-frame shift, else the prescan's roll balance.
     pub(crate) fn balance_of(&self, i: usize) -> Option<Balance> {
         match &self.shifts {

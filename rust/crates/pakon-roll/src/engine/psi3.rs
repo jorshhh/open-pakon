@@ -44,7 +44,7 @@ impl Engine for Psi3 {
 
     fn balance(&self, env: &Env, req: &ExportRequest, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Option<&[ArrayView3<u16>]>) -> SceneBalance {
         match sba_shifts(env, crops, oem, roll, req.sba_dpi.as_deref(), req.scene_dmin) {
-            Some(b) => SceneBalance { shifts: Some(b.shifts), scp_luts: b.scp, tones: b.tones },
+            Some(b) => SceneBalance { shifts: Some(b.shifts), scp_luts: b.scp, tones: b.tones, aggr: b.aggr },
             None => SceneBalance::default(),
         }
     }
