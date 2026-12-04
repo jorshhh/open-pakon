@@ -131,7 +131,14 @@ impl Renderer {
     /// Frame `i`'s scene balance: the engine's per-frame shift, else the prescan's roll balance.
     pub(crate) fn balance_of(&self, i: usize) -> Option<Balance> {
         match &self.shifts {
-            Some(s) => Some(Balance { gain: [1.0; 3], offset: s[i] }),
+            Some(s) => {
+                let mut o = s[i];
+                if let Some(c) = self.roll_colour.filter(|_| self.colour_locked.load(std::sync::atomic::Ordering::SeqCst)) {
+                    let n = (o[0] + o[1] + o[2]) / 3.0;
+                    o = [n + c[0], n + c[1], n + c[2]];
+                }
+                Some(Balance { gain: [1.0; 3], offset: o })
+            }
             None => self.rpd_balance.map(|b| Balance { gain: b[0], offset: b[1] }),
         }
     }
