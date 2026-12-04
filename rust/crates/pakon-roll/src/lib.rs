@@ -162,6 +162,8 @@ pub struct Env {
     pub scp: bool,
     /// PSI 2.4's EBP stages on PSI 3's finished render (`PAKON_PSI3_EBP=1`).
     pub psi3_ebp: bool,
+    /// The EBP Noise Filter in PSI 2.4's render (on, `PAKON_EBP_NOISE=0` turns it off).
+    pub ebp_noise: bool,
     /// The OEM CNA tone scale after the scene balance (PSI 3 Premium Color Path only; `PAKON_OEM_CNA=1`).
     pub cna: bool,
     /// The CNA tone scale through PSI 3's Citras stage, as Premium Color Path renders it (on, `PAKON_OEM_CITRAS=0`
@@ -309,6 +311,7 @@ impl Env {
             sba_dmin: var("PAKON_SBA_DMIN").as_deref() != Some("0"),
             scp: var("PAKON_OEM_SCP").as_deref() != Some("0"),
             psi3_ebp: var("PAKON_PSI3_EBP").as_deref() == Some("1"),
+            ebp_noise: var("PAKON_EBP_NOISE").as_deref() != Some("0"),
             cna: var("PAKON_OEM_CNA").as_deref() == Some("1"),
             citras: var("PAKON_OEM_CITRAS").as_deref() != Some("0"),
             pfd: var("PAKON_OEM_PFD").as_deref() != Some("0"),
@@ -1181,6 +1184,8 @@ struct Renderer {
     srgb_tables: TableCache,
     /// EBP after the PSI 3 table render ([`Env::psi3_ebp`]).
     psi3_ebp: bool,
+    /// [`Env::ebp_noise`].
+    ebp_noise: bool,
     /// [`ExportRequest::black_point`].
     black_point: bool,
 }
@@ -1353,6 +1358,7 @@ impl Renderer {
             tables: TableCache::new(),
             srgb_tables: TableCache::new(),
             psi3_ebp: env.psi3_ebp,
+            ebp_noise: env.ebp_noise,
             black_point: req.black_point,
         })
     }
@@ -1950,6 +1956,7 @@ mod tests {
             falloff: None,
             nra: None,
             psi3_ebp: false,
+            ebp_noise: true,
             black_point: false,
         }
     }
