@@ -1,4 +1,4 @@
-//! PSI 3.x: the Kodak Ansel scene balance (with its SCP stage; `PAKON_OEM_CNA=1` adds each frame's CNA tone scale, a Premium Color Path stage) and PSI 3's `rpd.pf`
+//! PSI 3.x: the Kodak Ansel NRA noise reduction and scene balance (with its SCP and flesh stages; `PAKON_OEM_CNA=1` adds each frame's CNA tone scale, a Premium Color Path stage) and PSI 3's `rpd.pf`
 //! (followed by PSI 2.4's EBP stages when `PAKON_PSI3_EBP=1`: an experiment, PSI 3 itself runs no EBP on
 //! colour negative). Sliders act on the RPD image before the
 //! table; the render is the table render. Needs the unit's EEPROM archive.
@@ -32,6 +32,10 @@ impl Engine for Psi3 {
 
     fn falloff(&self, env: &Env) -> Option<pakon_image::colour::Falloff> {
         crate::lens_falloff(env)
+    }
+
+    fn nra(&self, env: &Env) -> Option<pakon_image::nra::Nra> {
+        crate::noise_reduction(env)
     }
 
     fn balance_on(&self, env: &Env) -> bool {

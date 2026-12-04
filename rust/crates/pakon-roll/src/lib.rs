@@ -4,7 +4,7 @@
 //! balances, renders and writes each frame.
 //!
 //! The environment switches are the Python app's: PAKON_LINEWIDTH /
-//! PAKON_IR_LANE, PAKON_FLAT, PAKON_EEPROM_DIR / PAKON_DATA, PAKON_OEM_SBA,
+//! PAKON_IR_LANE, PAKON_FLAT, PAKON_EEPROM_DIR / PAKON_DATA, PAKON_OEM_SBA, PAKON_OEM_FLESH, PAKON_OEM_NRA,
 //! PAKON_SBA_DMIN, PAKON_OEM_DICE / PAKON_DICE_DLL, PAKON_EXPORT_THREADS
 //! ([`Env::from_env`]).
 
@@ -163,6 +163,11 @@ pub struct Env {
     pub cna: bool,
     /// The OEM lens falloff after the scene balance (PSI 3; on, `PAKON_OEM_FALLOFF=0` turns it off).
     pub falloff: bool,
+    /// The OEM flesh (skin) exposure correction added to the scene balance (PSI 3; on,
+    /// `PAKON_OEM_FLESH=0` turns it off).
+    pub flesh: bool,
+    /// The OEM NRA noise reduction on the RPD picture (PSI 3; on, `PAKON_OEM_NRA=0` turns it off).
+    pub nra: bool,
     pub dice: bool,
     pub dice_dll: PathBuf,
     pub export_threads: Option<usize>,
@@ -192,6 +197,21 @@ pub(crate) fn lens_falloff(env: &Env) -> Option<colour::Falloff> {
         Err(e) => {
             static WARN: std::sync::Once = std::sync::Once::new();
             WARN.call_once(|| eprintln!("WARNING: OEM lens falloff off ({}: {e})", p.display()));
+            None
+        }
+    }
+}
+
+/// The OEM NRA noise reduction (PSI 3), unless `PAKON_OEM_NRA=0` or its noise table is missing.
+pub(crate) fn noise_reduction(env: &Env) -> Option<pakon_image::nra::Nra> {
+    if !env.nra {
+        return None;
+    }
+    match pakon_image::nra::Nra::load(&env.repo.join("oem/ansel")) {
+        Ok(n) => Some(n),
+        Err(e) => {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| eprintln!("WARNING: OEM NRA off ({e})"));
             None
         }
     }
@@ -275,6 +295,8 @@ impl Env {
             psi3_ebp: var("PAKON_PSI3_EBP").as_deref() == Some("1"),
             cna: var("PAKON_OEM_CNA").as_deref() == Some("1"),
             falloff: var("PAKON_OEM_FALLOFF").as_deref() != Some("0"),
+            flesh: var("PAKON_OEM_FLESH").as_deref() != Some("0"),
+            nra: var("PAKON_OEM_NRA").as_deref() != Some("0"),
             dice: var("PAKON_OEM_DICE").as_deref() != Some("0"),
             dice_dll: dice::default_dll(repo),
             export_threads: var("PAKON_EXPORT_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
@@ -533,16 +555,34 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
             None => sba::dpi_for(&dir, None, None, sba::SOURCE_NEGATIVE_35)?,
         };
         let dll = sba::default_dll(&env.repo);
-        let (shifts, scp) = sba::roll_balance(&dll, &dir, &imgs, &dpi, roll.as_deref(), dmin, scp.as_ref())?;
+        let (mut shifts, scp) = sba::roll_balance(&dll, &dir, &imgs, &dpi, roll.as_deref(), dmin, scp.as_ref())?;
+        let max_px = imgs.iter().map(|i| i.len() / 3).max().unwrap_or(0);
+        // The analysis images as the balance saw them (after the SCP LUTs).
+        let mapped = |img: &Array3<i16>| match &scp {
+            Some(l) => sba::apply_scp(img.view(), l),
+            None => img.clone(),
+        };
+        if env.flesh {
+            // Flesh: one exposure shift per frame from its skin, added to the balance (PSI 3's
+            // analyzePostBalance adds it to the SBA shifts before anything reads them).
+            let mut f = pakon_oem::flesh::Flesh::new(&dll, &pakon_oem::flesh::flesh_dir(&env.repo), max_px)?;
+            let mut found = Vec::new();
+            for (i, (img, s)) in imgs.iter().zip(shifts.iter_mut()).enumerate() {
+                let r = f.analyze(mapped(img).view(), s.map(|v| v.round() as i16))?;
+                if r.shift != [0; 3] {
+                    found.push(format!("{}: {}", i + 1, r.shift[1]));
+                }
+                for (v, d) in s.iter_mut().zip(r.shift) {
+                    *v += d as f32;
+                }
+            }
+            eprintln!("OEM flesh: {} of {} frames shifted ({})", found.len(), imgs.len(), found.join(", "));
+        }
         let tones = if env.cna {
-            let max_px = imgs.iter().map(|i| i.len() / 3).max().unwrap_or(0);
             let mut c = pakon_oem::cna::Cna::new(&dll, &pakon_oem::cna::cna_dpi(&env.repo), max_px)?;
             let mut t = Vec::with_capacity(imgs.len());
             for (img, s) in imgs.iter().zip(&shifts) {
-                let img = match &scp {
-                    Some(l) => sba::apply_scp(img.view(), l),
-                    None => img.clone(),
-                };
+                let img = mapped(img);
                 let lut = c.lut(img.view(), s.map(|v| v.round() as i16))?;
                 t.push(Box::new(lut.map(|v| v as f32)));
             }
@@ -732,7 +772,7 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
                 Balance { gain: [1.0; 3], offset: sum.map(|v| v / s.len() as f32) }
             }
         };
-        let out = colour::render_oem_scp(small.view(), &o.negmat, &o.lut, &o.table, scp.as_deref(), Some(&b), None, None, None, grey);
+        let out = colour::render_oem_scp(small.view(), &o.negmat, &o.lut, &o.table, scp.as_deref(), Some(&b), None, None, None, None, grey);
         if grey {
             Picture16Owned::Grey(colour::to_grey(out.view()))
         } else {
@@ -971,6 +1011,8 @@ struct Renderer {
     tones: Option<Vec<Box<[f32; 4096]>>>,
     /// The engine's lens falloff ([`engine::Engine::falloff`]).
     falloff: Option<colour::Falloff>,
+    /// The engine's noise reduction ([`engine::Engine::nra`]).
+    nra: Option<pakon_image::nra::Nra>,
     /// Saturation / tone tables, built once per (saturation, tone) (the last [`TABLES_KEPT`]).
     tables: TableCache,
     /// PSI 2.4 saturation / tone as an sRGB -> sRGB correction after EBP, the same way.
@@ -1120,6 +1162,7 @@ impl Renderer {
         }
         let engine::SceneBalance { shifts, scp_luts, tones } = balance;
         let falloff = if slide.is_none() { engine.falloff(env) } else { None };
+        let nra = if slide.is_none() { engine.nra(env) } else { None };
         Ok(Renderer {
             engine,
             grey: req.film.grey(),
@@ -1136,6 +1179,7 @@ impl Renderer {
             scp_luts,
             tones,
             falloff,
+            nra,
             tables: TableCache::new(),
             srgb_tables: TableCache::new(),
             psi3_ebp: env.psi3_ebp,
@@ -1650,6 +1694,7 @@ mod tests {
             srgb_tables: TableCache::new(),
             tones: None,
             falloff: None,
+            nra: None,
             psi3_ebp: false,
         }
     }

@@ -209,6 +209,22 @@ impl Host for AnselState {
     }
 }
 
+impl AnselState {
+    /// The bump heap's top, to return to with `set_heap` (one picture's scratch).
+    pub(crate) fn heap(&self) -> u32 {
+        self.heap
+    }
+
+    pub(crate) fn set_heap(&mut self, top: u32) {
+        self.heap = top;
+    }
+
+    /// Every stub address with its import name.
+    pub(crate) fn stub_names(&self) -> Vec<(u32, String)> {
+        self.stubs.iter().map(|(a, n)| (*a, n.clone())).collect()
+    }
+}
+
 impl AnselHost for AnselState {
     fn ansel(&self) -> &AnselState {
         self

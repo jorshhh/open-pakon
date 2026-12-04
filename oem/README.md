@@ -14,6 +14,11 @@ read as-is; nothing here is modified.
 | `ansel/sba/Pcode/pcode-dls_1.7` | SBA parameter tables (binary) | Decoded by the DLL's `SbaDecodePcode` |
 | `ansel/sba/Sfs/sfsTable35` | Subject-failure-suppression hue table (35 mm) | Built by the DLL's `Makesfs` |
 | `ansel/cna/ansel-cna-default-default.dpi` | The CNA tone scale's parameters | `AnsCnaCapabilityImpl` analysis after the scene balance (Premium Color Path only; `PAKON_OEM_CNA=1`) |
+| `ansel/flesh/FleshDPI/flesh-srcType-metric-default-default.dpi` | Flesh (skin) detection and its exposure correction | `AnsFleshCapabilityImpl` analysis after the scene balance (`rust/crates/pakon-oem/src/flesh.rs`) |
+| `ansel/flesh/CondProbTables/condProbTbl-{l,s,t}.tbl` | Skin probability over L, S and T (32 bins each) | V1 skin detection |
+| `ansel/noiseTable/negative35-0100.tbl` | Noise σ per code value (R, G, B) for 35 mm colour negative | PSI 3's NRA noise reduction on the RPD picture (`rust/crates/pakon-image/src/nra.rs`; `PAKON_OEM_NRA=0` turns it off) |
+| `ansel/noiseTable/noiseTable.map` | Selects the noise table by source type and ISO | Kept for reference: a scan has no ISO, so it picks `negative35-0100.tbl` |
+| `ansel/nra/nra-srcType-speed-negative35-default.dpi` | NRA window and scale (11, 1.0) | Kept for reference; the values are built in |
 | `ansel/falloff/falloff-srcType-SUC-NEGATIVE_35-NO.dpi` | The lens falloff for 35 mm colour negative | PSI 3's falloff after the scene balance (`PAKON_OEM_FALLOFF=0` turns it off) |
 | `ansel/SCPLut/SCPLut-scanner-prod-gen-default-default-default.dpi` | The SCP stage's parameters (the OEM's only SCP file) | `SbaBuildSCPLuts` before the scene balance (`PAKON_OEM_SCP=0` turns it off) |
 | `ansel/common/common-ProdCodeTable.dpi` | DX product/generation code → ISO, with a product-line label per product (revised to 2006) | Film name and ISO in the exports' metadata (`rust/crates/pakon-image/src/film.rs`) |

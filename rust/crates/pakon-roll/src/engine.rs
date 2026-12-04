@@ -61,6 +61,11 @@ pub(crate) trait Engine: Sync {
         None
     }
 
+    /// The OEM noise reduction the render runs on the RPD picture first, if the engine has one.
+    fn nra(&self, _env: &Env) -> Option<pakon_image::nra::Nra> {
+        None
+    }
+
     /// Whether [`Engine::balance`] can run here (its OEM files are present and the OEM SBA is on).
     fn balance_on(&self, env: &Env) -> bool;
 
@@ -96,7 +101,7 @@ pub(crate) fn render_table(r: &Renderer, o: &Oem, i: usize, part: ArrayView3<u16
         Some(a) if a.saturation != 0 || a.tone != Tone::None => Some(r.table_for(&o.table, &r.profiles.join(r.engine.rpd_profile()), a)?),
         _ => None,
     };
-    let out = colour::render_oem_scp(part, &o.negmat, &o.lut, t.as_deref().unwrap_or(&o.table), r.scp_luts.as_deref(), r.balance_of(i).as_ref(), r.falloff.as_ref(), r.tones.as_ref().and_then(|t| t.get(i)).map(|t| &**t), adj, r.grey);
+    let out = colour::render_oem_scp(part, &o.negmat, &o.lut, t.as_deref().unwrap_or(&o.table), r.scp_luts.as_deref(), r.balance_of(i).as_ref(), r.falloff.as_ref(), r.tones.as_ref().and_then(|t| t.get(i)).map(|t| &**t), r.nra.as_ref(), adj, r.grey);
     let keep_colour = adj.is_some_and(|a| a.tone != Tone::None);
     let pos = if r.grey && !keep_colour { Picture16Owned::Grey(colour::to_grey(out.view())) } else { Picture16Owned::Rgb(out) };
     let u8s = output::to_u8(&pos.picture());

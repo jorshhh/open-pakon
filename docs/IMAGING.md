@@ -801,8 +801,61 @@ Both modes take the `CN-Enhanced` path (`FUN_10001e70`, `PIAnselStartNewRoll`). 
 being the scan request's option word (`this + 0x300`, set at TLB `+0x32128`). That bit is the TLX scan dialog's
 **Premium Color Path** checkbox; Pakon's own automation script (`XPanPreScan.au3`) leaves it off
 (`$UsePremiumColorPath = False`). So a default PSI 3 scan has no AutoTone stage at all: its tone is SBA + SCP
-and `rpd.pf`, and the flat look on dim negatives is PSI 3 Standard's own. Standard stages still not modelled:
-flesh and NRA (FUGC and filmLut change nothing; falloff is below).
+and `rpd.pf`, and the flat look on dim negatives is PSI 3 Standard's own. Every Standard stage that changes
+the picture is now modelled (FUGC and filmLut change nothing; NRA, flesh and falloff are below). Not checked
+against an OEM scan yet.
+
+**NRA [C] (on; `PAKON_OEM_NRA=0` turns it off).** PSI 3's noise reduction, the first stage of the transform
+group: `exportNoise` (`FUN_101124e0`) appends it before the colour LUTs (filmLut, SCP, flesh, SBA), FUGC,
+falloff and AutoTone, so it filters the 12-bit RPD picture before the scene balance. The CN-Enhanced path
+declares its noise stage with selector 2 (`declareNoise`, `FUN_10111e00`; called from the path's vtable entry
+`FUN_10064ff0`): NRA on, PNR (the pyramid noise reduction) off. Ansel's separate CN-Premium path (`CN-Premium.cpp`), which
+Pakon does not use (its Premium Color Path is CN-Enhanced too), passes 3: PNR only.
+
+- Noise table: `noiseTable/negative35-0100.tbl`, picked by `noiseTable.map` for 35 mm negative of an ISO
+  outside the listed ranges. Pakon never puts `filmIso` in the scene, so the CN context's -1 (`FUN_1004fc20`)
+  is used. The table has σ per code value 0..4095 for R, G, B (17-31 / 18-31 / 23-70).
+- Analysis (`AnsNraCapabilityImpl::analyze`, around `0x1020cc80`): with `bUseFalloff` (default on in
+  `FUN_1020c530`; no OEM DPI sets it) it copies the table and ramps each band down below a knee
+  (`FUN_10255c20`): from code 700 / 1000 / 1300 (R / G / B), σ drops by 0.0387 / 0.0370 / 0.0419 per code
+  value, down to 0. The DPI (`nra-srcType-speed-negative35-*.dpi`, all alike) gives window 11 and
+  `NoiseScale` 1.0; its exposure limits (−1 / 999 high, 0 / −999 low) keep NRA on for every frame.
+- Render (`ImaNraOp`, `FUN_10253310` / `FUN_10252ec0`, the MMX loop `FUN_102530e0`): σ per band = round(scale ×
+  table) over the code value. Each pixel averages itself with those of its window's 40 others on the four
+  lines through the centre (row, column, both diagonals, 11 long) that differ from it by less than σ(centre),
+  strictly; σ = 0 leaves it alone. The mean is `sum × 4 × (2³⁰ / n + 1) >> 32`.
+
+`pakon_image::nra` ports it. `colour::render_oem_scp` rounds the RPD picture to integers, filters it, then runs
+the rest. The picture's edges are repeated for the window [INF: the OEM's border handling is not traced]. The
+preview strip has none. On roll 000028 (Base 16) the high-pass noise of the JPEGs fell by 8-20 % and the mean
+change was 1.7 levels; edges stay sharp. A roll takes about 4 s longer.
+
+**Flesh [C] (on; `PAKON_OEM_FLESH=0` turns it off).** A skin-based exposure correction, run right after the
+scene balance in `analyzePostBalance` (`FUN_100fdc40`, gate at `0x100fe255` on the CN options' first byte,
+which `analyzeSceneNoOrderWide` always sets). It finds skin in the analysis image, takes the weighted mean
+neutral of the skin, and returns **one shift for R, G and B alike**, which Ansel adds to the SBA shifts before
+anything else reads them (CNA included). It corrects brightness, not colour.
+
+- Detection (V1: `oneDTable = 1`, `useAdvanced = 0`): after the balance LUTs (`clamp(v + shift, 0, 4095)`),
+  each pixel goes to Kodak's LST, `L = R+G+B`, `S = R-B`, `T = 2G-R-B`, binned as `trunc((X - off) / scale)`
+  into 32 bins (`loff 1626 / lscale 189`, `soff -85 / 17`, `toff -600 / 30`). The skin probability is the
+  product of three 1D tables (`CondProbTables/condProbTbl-{l,s,t}.tbl`, peaks at L 18, S 19, T 14: about
+  R 1825, G 1616, B 1587 in RPD). Region growing (`FUN_102a1500`, `regionThreshold 0.05`) and a Gaussian centre
+  weighting (`FUN_10271bc0`, `axialProb`, `clipAmount`) then give each pixel a belief, 0..255; above 20 it counts.
+- Shift: `-(mean - fleshNeutralAim) * frontLitBeta` (`backLitBeta` below the aim), with `fleshNeutralAim =
+  2740` and both betas 0.69, rounded through the DLL's own steps. Zero when the skin covers less than
+  `fleshCountThresh` (0.625 %) of the picture, or the exposure level is under `exposureLimit` (-4).
+- The 3D LUT (`ROMM_LST_SkinProb_041403_v5_pack`) and the Bayes net (`skinSBA.bn`) are for the advanced path
+  and debug images only; they are not used.
+
+We run the DLL's own `AnsFleshCapabilityImpl::analyze` (`FUN_101c92c0`) on each frame's analysis image (the
+one the SBA saw, after the SCP LUTs) with its SBA shifts (`pakon_oem::flesh`). The code is written on Kodak's
+IEM image classes, whose type descriptors are made by the DLL's C++ static initializers (the `__xi`/`__xc`
+table, .data `0x10690000..0x10690660`), so the host runs those first, with a small MSVCP71 `std::string`, an
+FS segment for SEH frames, and `type_info::name`; 4 of 392 initializers (wide strings, a log file) are skipped.
+On roll 000028 (flash portraits) it shifted 31 of 35 frames, mostly by -30 to -130 RPD (darker; the mean luma
+of the JPEGs fell by up to 35 levels): faces against a bright curtain lose their glare. Warm wood can pass for
+skin (one frame got +41), as V1 detection allows.
 
 **Lens falloff [C] (on; `PAKON_OEM_FALLOFF=0` turns it off).** A cos⁴ vignetting correction added to every RPD
 channel after the scene balance, by distance from the picture's centre. Analysis (`AnsFalloffCapabilityImpl::

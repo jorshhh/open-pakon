@@ -367,9 +367,27 @@ fn rpd_adjusted<S: ScpTable + ?Sized>(
     tone: Option<&[f32; 4096]>,
     off: Option<&[f32; 3]>,
 ) -> [f32; 3] {
+    rpd_after(rpd_base(px, m, lut), contrast, scp_luts, bal, fall, tone, off)
+}
+
+/// The RPD picture of one negative pixel: density, then the NegMatrix, clamped to 12 bits.
+fn rpd_base(px: &[u16], m: &Matrix, lut: &[f32]) -> [f32; 3] {
     let d: [f32; 3] = std::array::from_fn(|c| density_lut(px[c] as f32, lut));
+    std::array::from_fn(|c| poly(&m[c], d[0], d[1], d[2]).clamp(0.0, 4095.0))
+}
+
+/// What follows the RPD picture in [`rpd_adjusted`]: SCP LUT, balance, falloff, tone, contrast, offsets.
+fn rpd_after<S: ScpTable + ?Sized>(
+    rpd: [f32; 3],
+    contrast: f32,
+    scp_luts: Option<&S>,
+    bal: Option<&Balance>,
+    fall: f32,
+    tone: Option<&[f32; 4096]>,
+    off: Option<&[f32; 3]>,
+) -> [f32; 3] {
     let mut o: [f32; 3] = std::array::from_fn(|c| {
-        let mut o = poly(&m[c], d[0], d[1], d[2]).clamp(0.0, 4095.0);
+        let mut o = rpd[c];
         if let Some(scp) = scp_luts {
             let i0 = (o as usize).min(4094);
             let frac = o - i0 as f32;
@@ -423,7 +441,7 @@ pub fn render_oem(
     adj: Option<&Adjust>,
     grey: bool,
 ) -> Array3<u16> {
-    render_oem_scp(rgb, m, lut, table, None, bal, None, None, adj, grey)
+    render_oem_scp(rgb, m, lut, table, None, bal, None, None, None, adj, grey)
 }
 
 /// Like [`render_oem`], applying optional KCDFS per-channel 12-bit SCP LUTs
@@ -438,6 +456,7 @@ pub fn render_oem_scp(
     bal: Option<&Balance>,
     falloff: Option<&Falloff>,
     tone: Option<&[f32; 4096]>,
+    nra: Option<&crate::nra::Nra>,
     adj: Option<&Adjust>,
     grey: bool,
 ) -> Array3<u16> {
@@ -453,13 +472,32 @@ pub fn render_oem_scp(
     }
     let rgb = rgb.as_standard_layout();
 
+    // PSI 3's NRA runs on the RPD picture (12-bit integers) before everything else.
+    let filtered = nra.map(|n| {
+        let mut base = vec![0u16; h * w * 3];
+        base.par_chunks_exact_mut(3 * w).enumerate().for_each(|(y, out)| {
+            let row = rgb.index_axis(Axis(0), y);
+            for x in 0..w {
+                let o = rpd_base(row.index_axis(Axis(0), x).as_slice().unwrap(), m, lut);
+                for c in 0..3 {
+                    out[3 * x + c] = (o[c] + 0.5) as u16;
+                }
+            }
+        });
+        n.apply(&mut base, w, h);
+        base
+    });
+
     // RPD of every pixel (the unsharp mask needs the neighbours).
     let rpd_of = |y: usize| -> Vec<f32> {
         let row = rgb.index_axis(Axis(0), y);
         let mut v = Vec::with_capacity(3 * w);
         for x in 0..w {
-            let p = row.index_axis(Axis(0), x);
-            v.extend(rpd_adjusted(p.as_slice().unwrap(), m, lut, contrast, scp_luts, bal, fall.map_or(0.0, |f| f.at(x, y)), tone, off.as_ref()));
+            let base = match &filtered {
+                Some(f) => std::array::from_fn(|c| f[(y * w + x) * 3 + c] as f32),
+                None => rpd_base(row.index_axis(Axis(0), x).as_slice().unwrap(), m, lut),
+            };
+            v.extend(rpd_after(base, contrast, scp_luts, bal, fall.map_or(0.0, |f| f.at(x, y)), tone, off.as_ref()));
         }
         v
     };

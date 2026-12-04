@@ -21,7 +21,7 @@ Python app and C tools are kept at the git tag `python-final`.
 | `pakon-proto` | Pure logic, no USB: frames, setup / configure / scan start / teardown streams, light-calibration steps, EEPROM decoder, DX decoder, calibration cache, capture scripts. |
 | `pakon-scan` | The one crate that uses both: OEM reply rules and busy polls (`cmd`), the event service, opening and model detection (`session`), light calibration (`calib`), the code-built scan (`scan`), eject and advance (`transport`), EEPROM read (`eeprom_read`), replay of captured scripts (`replay`). Everything goes through the `Link` trait, so the rules are tested against a simulated scanner. |
 | `pakon-image` | Raw stream to pictures: row layout, marker alignment and R/G/B registration (`decode`, `ribbon`), flat field (`flat`), OEM colour (`colour`), the PSI 2.4 render (`psi24`: Kodak CMM table, then `ebp`: Enhanced Black Printing), the no-EEPROM fallback (`fallback`), slide path (`slide`), film base and roll balance (`balance`), saturation / tone (`adjust`), TLX framing (`framing`), our IR dust removal (`ice`), DX film metadata (`film`), TIFF / JPEG / thumbnails / contact sheet (`output`), numpy-exact percentile and median (`stats`). |
-| `pakon-oem` | The OEM DLLs run under Unicorn: Digital ICE (`oem/DMLDICELib.dll`, `dice`) and Kodak Ansel scene and roll balance (`oem/PakonIMAu.dll`, `sba`), PSI 2.4's KCDFS balance (`oem/psi24/PakonIMAu.dll`, `kcdfs`), with its own PE32 loader (`pe`) and the machine and import stubs the two `PakonIMAu.dll` hosts share (`emu`). |
+| `pakon-oem` | The OEM DLLs run under Unicorn: Digital ICE (`oem/DMLDICELib.dll`, `dice`) and Kodak Ansel scene and roll balance (`oem/PakonIMAu.dll`, `sba`), with PSI 3's flesh (`flesh`) and CNA (`cna`) analyses, PSI 2.4's KCDFS balance (`oem/psi24/PakonIMAu.dll`, `kcdfs`), with its own PE32 loader (`pe`) and the machine and import stubs the two `PakonIMAu.dll` hosts share (`emu`). |
 | `pakon-roll` | A roll from raw to exported frames: prescan (ribbon cache, preview strip), auto-frame, export (crop, ICE, balance, render, write). The colour engines (`engine/`: PSI 3, PSI 2.4) behind one `Engine` trait. Reads the image switches (`Env::from_env`). |
 | `pakon-web` | The web service (axum + tokio): the `/api/*` routes and event streams the page uses, the order folders, EEPROM auto-archive, telemetry, update check. Binary `pakon_web`. |
 | `pakon-app` | The window (tao + wry + muda): WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux, around the service on a free localhost port. Binary `pakon_app` (`Pakon` in the Mac bundle). |
@@ -112,6 +112,7 @@ crunch real data. What `cargo test` covers:
 | `pakon-usb` unit tests | Intel HEX parsing; the firmware load built from HEX equals all 1104 transfers of `resources/f135.pakfw`; `0xA2` refused |
 | `pakon-scan/tests/sim.rs` | Reply rules, busy polls, event service, scan loop, end of roll, teardown guards and "an unsafe sequence sends nothing", on a simulated scanner |
 | `pakon-oem/tests/pe.rs` | The PE loader on the OEM DLLs |
+| `pakon-oem/tests/flesh.rs` | PSI 3's flesh analysis under emulation: no shift on grey, one equal shift on a skin patch |
 | `pakon-web/tests/api.rs` | The HTTP routes |
 | unit tests in each crate | EEPROM fixtures in `test/fixtures/eeprom`, DX in `test/fixtures/dx`, and the rest |
 
@@ -290,6 +291,12 @@ counts as unset.
 | `PAKON_FLAT=0` | No flat field |
 | `PAKON_LINEWIDTH=N` (+ `PAKON_IR_LANE=0/1`) | Force the row layout (samples per row, IR lane) instead of detecting it per raw |
 | `PAKON_OEM_SBA=0` | Skip the OEM scene balance |
+| `PAKON_OEM_NRA=0` | PSI 3: no NRA noise reduction on the RPD picture |
+| `PAKON_OEM_SCP=0` | PSI 3: no SCP LUTs before the scene balance |
+| `PAKON_OEM_FLESH=0` | PSI 3: no flesh (skin) exposure shift |
+| `PAKON_OEM_FALLOFF=0` | PSI 3: no lens falloff correction |
+| `PAKON_OEM_CNA=1` | PSI 3: add the CNA tone scale (a Premium Color Path stage) |
+| `PAKON_PSI3_EBP=1` | PSI 3: run PSI 2.4's EBP on the finished render (experiment) |
 | `PAKON_SBA_DMIN=0` | Don't give the scene balance the strip's measured film base |
 | `PAKON_OEM_DICE=0` | Use our ICE port instead of the OEM's Digital ICE |
 | `PAKON_DICE_DLL=FILE` | Another `DMLDICELib.dll` |

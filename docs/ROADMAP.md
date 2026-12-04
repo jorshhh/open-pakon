@@ -110,8 +110,9 @@ film-sensor eject (#16), from the CLI and the app. Left:
 
 ### Image
 
-- The remaining OEM scene-balance stages (issue #22), and a scan made with
-  the OEM TLX software to compare against.
+- PSI 3 Standard against the OEM (issue #22): every stage that changes the
+  picture now runs (NRA, SBA, SCP, flesh, falloff); a scan made with the OEM
+  TLX software is needed to compare against.
 - PSI 3 Premium Color Path: the TLX checkbox that turns on Ansel's
   AutoTone modules (CNA, Citras, AST, DRA, PFD, ToneHelper). CNA is ported;
   Citras, a spatial filter, is the hard part (issue #126, `docs/IMAGING.md`).
