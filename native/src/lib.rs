@@ -12,6 +12,8 @@
 //! `{"ok": true, ...}` or `{"ok": false, "error": "..."}`; free it with [`pf_free_string`]. JPEG bytes are
 //! freed with [`pf_free_bytes`]. Calls block: the app makes them off its UI thread.
 
+mod alloc;
+
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -21,6 +23,9 @@ use pakon_image::framing::Format;
 use pakon_folder::{Crop, Scan};
 use pakon_roll::{ColorEngine, Env, ExportRequest, FilmKind, Meta, Orient, Previewer};
 use serde_json::{json, Value};
+
+#[global_allocator]
+static ALLOCATOR: alloc::Allocator = alloc::Allocator;
 
 /// Progress: a step's name and how far along (0..1). Called from worker threads; the receiver owns the
 /// string and frees it with [`pf_free_string`] (Dart's listeners run after the call returns).
@@ -92,7 +97,9 @@ fn engine_of(name: &str) -> ColorEngine {
 
 /// The library's environment for a folder roll: resources under `repo` (`oem/`, `profiles/`), no scanner
 /// archive (the generic negative matrix), no Pakon lens falloff, no flesh correction (it takes warm surfaces
-/// for skin on these).
+/// for skin on these), no noise reduction: PSI 3's NRA (its window and noise table are the Pakon's, ~6 MP: on 24 MP
+/// camera scans it clumped the grain into blotches and made skin waxy) or PSI 2.4's EBP Noise Filter (it
+/// measures the grain as noise at full strength and smeared hair and water).
 fn folder_env(repo: &Path, work: &Path) -> Env {
     let mut env = Env::from_env(repo, None);
     env.work_dir = work.to_path_buf();
@@ -100,6 +107,8 @@ fn folder_env(repo: &Path, work: &Path) -> Env {
     env.generic_matrix = true;
     env.flesh = false;
     env.falloff = false;
+    env.nra = false;
+    env.ebp_noise = false;
     env
 }
 
@@ -156,7 +165,8 @@ fn engines_json(env: &Env) -> Value {
     json!(pakon_roll::engines(env, FilmKind::C41))
 }
 
-/// Open the folder of raws `folder`: decode every scan into the work folder `work` and find its picture.
+/// Open the folder of raws `folder`: decode every scan and find its picture (keeping a small copy and a preview
+/// of each in the work folder `work`).
 /// `repo` holds `oem/` and `profiles/`. Gives `scans`: each `name`, `w`, `h` (pixels) and `box`, the picture
 /// found as `[x0, y0, x1, y1, angle]` (0..1 across the scan before the turn; degrees clockwise about its
 /// centre, following the film's own lean), `base` (its film base, raw counts) and `camera`.
@@ -171,7 +181,7 @@ pub extern "C" fn pf_open(repo: *const c_char, work: *const c_char, folder: *con
         let env = folder_env(&repo, &work);
         std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
         *roll() = None; // the old roll's previews hold memory and its files are about to be replaced
-        // the old roll's decoded scans and ribbon go first (several GB), not as they are overwritten
+        // the old roll's files and ribbon go first (several GB), not as they are overwritten
         env.clear_work(true);
         let progress = progress_fn(cb);
         let scans = pakon_folder::stage(&files, &work, Some(&progress))?;
@@ -188,52 +198,26 @@ pub extern "C" fn pf_open(repo: *const c_char, work: *const c_char, folder: *con
     })
 }
 
-/// Scan `i` whole, its long side at `px` or under, as a JPEG (`*len` set): a quick inversion (each channel's
-/// density from its film base, stretched between its 0.5th and 99.5th percentiles), for placing the box.
+/// Scan `i` whole, its long side at `px` or under, as a JPEG (`*len` set): a quick inversion
+/// ([`pakon_folder::quick_invert`], made when the folder was opened), for placing the box.
 /// Null on error: [`pf_last_error`] says why.
 #[no_mangle]
 pub extern "C" fn pf_scan_preview(i: usize, px: usize, len: *mut usize) -> *mut u8 {
     bytes_out(len, || {
         let scan = roll().as_ref().ok_or("no roll open")?.scans.get(i).cloned().ok_or_else(|| format!("no scan {}", i + 1))?;
-        let npy = pakon_roll::Npy::open(&scan.path)?;
-        let a = npy.view3()?;
-        let f = scan.h.max(scan.w).div_ceil(px.clamp(100, 4000)).max(1);
-        let (h, w) = (scan.h.div_ceil(f), scan.w.div_ceil(f));
-        let mut d = vec![0f32; h * w * 3];
-        for y in 0..h {
-            for x in 0..w {
-                for c in 0..3 {
-                    let v = a[(y * f, x * f, c)] as f32;
-                    d[(y * w + x) * 3 + c] = (scan.base[c].max(1.0) / v.max(1.0)).log10();
-                }
-            }
+        let jpg = std::fs::read(&scan.preview).map_err(|e| format!("{}: {e}", scan.preview.display()))?;
+        let img = image::load_from_memory_with_format(&jpg, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?.to_rgb8();
+        let px = px.clamp(100, 4000);
+        let long = img.width().max(img.height()) as usize;
+        if long <= px {
+            return Ok(jpg);
         }
-        let mut out = vec![0u8; h * w * 3];
-        // stretched by the picture found, not the holder or clear film around it
-        let fb = scan.found;
-        let inside = |k: usize| {
-            let (y, x) = (k / w * f, k % w * f);
-            y >= fb.y0 && y < fb.y1 && x >= fb.x0 && x < fb.x1
-        };
-        for c in 0..3 {
-            let mut ch: Vec<f32> = d.iter().skip(c).step_by(3).enumerate().filter(|(k, _)| inside(*k)).map(|(_, v)| *v).collect();
-            if ch.is_empty() {
-                ch = d.iter().skip(c).step_by(3).copied().collect();
-            }
-            let last = (ch.len() - 1) as f64;
-            let k = |q: f64| (last * q) as usize;
-            let lo = *ch.select_nth_unstable_by(k(0.005), f32::total_cmp).1;
-            let hi = *ch.select_nth_unstable_by(k(0.995), f32::total_cmp).1;
-            let span = (hi - lo).max(1e-3);
-            for (o, v) in out.iter_mut().skip(c).step_by(3).zip(d.iter().skip(c).step_by(3)) {
-                *o = (((v - lo) / span).clamp(0.0, 1.0).powf(0.8) * 255.0).round() as u8;
-            }
-        }
-        let mut jpg = vec![];
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 85)
-            .encode(&out, w as u32, h as u32, image::ExtendedColorType::Rgb8)
-            .map_err(|e| e.to_string())?;
-        Ok(jpg)
+        let f = long as f64 / px as f64;
+        let (w, h) = (((img.width() as f64 / f).round() as u32).max(1), ((img.height() as f64 / f).round() as u32).max(1));
+        let small = image::imageops::resize(&img, w, h, image::imageops::FilterType::Triangle);
+        let mut out = vec![];
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode(small.as_raw(), w, h, image::ExtendedColorType::Rgb8).map_err(|e| e.to_string())?;
+        Ok(out)
     })
 }
 
@@ -475,34 +459,73 @@ pub extern "C" fn pf_export(request_json: *const c_char, cb: Option<ProgressCb>)
 
         // the export sizes its workers by memory: give back what the previews keep beyond their crops
         previews.release_kept();
+        let mut env = env;
+        let frame_px = frames.iter().map(|&i| widths[i] * meta.cols).max().unwrap_or(0);
+        // PAKON_EXPORT_THREADS still overrides it
+        env.export_threads = env.export_threads.or(Some(export_workers(frame_px)));
         let progress = progress_fn(cb);
-        let rendering = |s: &str, p: f64| progress(s, p * 0.9);
-        let done = pakon_roll::export_frames(&env, &req, Some(&rendering))?;
-
-        std::fs::create_dir_all(&out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-        let mut written = vec![];
-        for (k, f) in done.iter().enumerate() {
-            progress(&format!("Saving {}/{}", k + 1, done.len()), 0.9 + 0.1 * k as f64 / done.len() as f64);
+        for fmt in &formats {
+            if fmt != "tiff" && fmt != "jpeg" {
+                return Err(format!("unknown format: {fmt}"));
+            }
+            // one folder per format: TIFF/, JPEG/
+            let dir = out_dir.join(if fmt == "tiff" { "TIFF" } else { "JPEG" });
+            std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        // each frame written straight into the export folder as it is rendered, under a temporary name until whole
+        let save = |f: &pakon_roll::Exported| -> Result<Vec<String>, String> {
             let src = &files[frames[f.index - 1]];
             let stem = src.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| format!("frame_{:02}", f.index));
+            let mut written = vec![];
             for fmt in &formats {
-                let (from, name) = match fmt.as_str() {
-                    "tiff" => (&f.tiff, format!("{stem}.tif")),
-                    "jpeg" => (&f.jpg, format!("{stem}.jpg")),
-                    other => return Err(format!("unknown format: {other}")),
-                };
-                // one folder per format: TIFF/, JPEG/
-                let dir = out_dir.join(if fmt == "tiff" { "TIFF" } else { "JPEG" });
-                std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-                let to = dir.join(name);
-                std::fs::copy(from, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+                let tiff = fmt == "tiff";
+                let to = out_dir.join(if tiff { "TIFF" } else { "JPEG" }).join(format!("{stem}.{}", if tiff { "tif" } else { "jpg" }));
+                let part = to.with_extension("part");
+                let r = if tiff { pakon_image::output::write_tiff16(&part, &f.positive, f.dx) } else { pakon_image::output::write_jpeg(&part, f.rendered, 92, f.dx) };
+                if let Err(e) = r.and_then(|_| std::fs::rename(&part, &to).map_err(|e| format!("{}: {e}", to.display()))) {
+                    let _ = std::fs::remove_file(&part);
+                    return Err(e);
+                }
                 written.push(to.to_string_lossy().into_owned());
             }
-        }
-        env.clear_work(false);
+            Ok(written)
+        };
+        let done = pakon_roll::export_frames_with(&env, &req, Some(&progress), save);
+        let written: Vec<String> = done?.into_iter().flatten().collect();
+        let count = written.len() / formats.len();
         progress("Done", 1.0);
-        Ok(json!({"folder": out_dir.to_string_lossy(), "count": done.len(), "files": written}))
+        Ok(json!({"folder": out_dir.to_string_lossy(), "count": count, "files": written}))
     })
+}
+
+/// Bytes of memory one export worker takes per pixel of its frame (its copy of the negative, the render's
+/// float planes, the 16-bit positive, its 8-bit rendering and the JPEG's buffers): measured ~35 on 19 MP
+/// frames from a Sony ARW roll, with room to spare.
+const EXPORT_BYTES_PER_PX: f64 = 45.0;
+
+/// Frames exported at once, at most, to keep the app within ~2.5 GB: on a 10-core M-series Mac, 40 frames of
+/// 19 MP took 84 s two at a time, 48 s four (2.2 to 2.9 GB), 45 s six (5.5 GB) and 45 s ten (9 to 11 GB).
+const EXPORT_WORKERS_MAX: usize = 3;
+
+/// Frames exported at once for frames of `frame_px` pixels: as many as fit in a quarter of the physical memory
+/// (several rolls of frames may be open in other apps too), at most [`EXPORT_WORKERS_MAX`] and the cores, at
+/// least one. (pakon-roll's own count budgets a Pakon frame, ~6 MP; a camera's is 4 to 8 times that.)
+fn export_workers(frame_px: usize) -> usize {
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let Some(ram) = total_ram() else { return 2 };
+    let fit = (ram as f64 / 4.0 / (frame_px.max(1) as f64 * EXPORT_BYTES_PER_PX)).floor() as usize;
+    fit.min(EXPORT_WORKERS_MAX).min(cpus).max(1)
+}
+
+/// Physical memory in bytes.
+fn total_ram() -> Option<u64> {
+    extern "C" {
+        fn sysctlbyname(name: *const c_char, old: *mut std::ffi::c_void, oldlen: *mut usize, new: *mut std::ffi::c_void, newlen: usize) -> i32;
+    }
+    let (mut v, mut len) = (0u64, std::mem::size_of::<u64>());
+    // SAFETY: a NUL-terminated name, and a u64 with its size for the answer.
+    let r = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&mut v as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
+    (r == 0 && v > 0).then_some(v)
 }
 
 /// One colour balance for the whole roll (`on`), or each frame its own (the scene balance's colour; each
@@ -521,8 +544,8 @@ pub extern "C" fn pf_set_colour_lock(on: bool) -> *mut c_char {
     })
 }
 
-/// Close the roll and free what it holds: its memory, and its files in the work folder (the decoded scans
-/// and the ribbon, several GB; the session beside the raws stays).
+/// Close the roll and free what it holds: its memory, and its files in the work folder (the ribbon, several
+/// GB, and the scans' small copies; the session beside the raws stays).
 #[no_mangle]
 pub extern "C" fn pf_close() {
     let closed = roll().take();

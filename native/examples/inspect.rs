@@ -4,6 +4,8 @@
 //! OUT/scans/NN.jpg: each scan whole (quick inversion); OUT/frames/NN.jpg: each frame rendered; scans.json.
 //! When FOLDER has a session (inversion/roll.json), its boxes and turns are used instead of the found ones,
 //! and frames_saved/ has each frame with its saved colour edits (with the roll's colour lock as saved).
+//! INSPECT_PX: frames_saved/'s long side (default 900; 6000 for full size). INSPECT_ENGINE: psi3 (default),
+//! psi3premium or psi24.
 use std::ffi::{c_char, CStr, CString};
 
 fn take(p: *mut c_char) -> String {
@@ -50,7 +52,7 @@ fn main() {
     let boxes: Vec<serde_json::Value> = scans.iter().map(|s| saved(&s["name"]).map_or(s["box"].clone(), |f| f["box"].clone())).collect();
     // the turn: the session's, else what framing found
     let turn = |i: usize, found: &serde_json::Value| saved(&scans[i]["name"]).and_then(|f| f["edit"]["rotate"].as_i64()).unwrap_or(found.as_i64().unwrap_or(0));
-    let r = take(pakon_film::pf_frame(c(&serde_json::to_string(&boxes).unwrap()).as_ptr(), c("psi3").as_ptr(), None));
+    let r = take(pakon_film::pf_frame(c(&serde_json::to_string(&boxes).unwrap()).as_ptr(), c(&std::env::var("INSPECT_ENGINE").unwrap_or_else(|_| "psi3".into())).as_ptr(), None));
     let f: serde_json::Value = serde_json::from_str(&r).unwrap();
     assert_eq!(f["ok"], true, "{r}");
     for (i, fr) in f["frames"].as_array().unwrap().iter().enumerate() {
@@ -92,7 +94,8 @@ fn main() {
                 }
             }
             let mut len = 0;
-            let jpg = bytes(pakon_film::pf_preview(i, c(&serde_json::Value::Object(e).to_string()).as_ptr(), 900, &mut len), len);
+            let px = std::env::var("INSPECT_PX").ok().and_then(|v| v.parse().ok()).unwrap_or(900);
+            let jpg = bytes(pakon_film::pf_preview(i, c(&serde_json::Value::Object(e).to_string()).as_ptr(), px, &mut len), len);
             std::fs::write(out.join(format!("frames_saved/{:02}.jpg", i + 1)), jpg).unwrap();
         }
     }

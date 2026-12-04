@@ -4,12 +4,15 @@
 //! the black holder around the picture are cut off), its film base scaled to the Pakon's, and the frames are
 //! stacked into a ribbon the rest of the roll code uses as it is: one frame after the other along the rows,
 //! upright (the export turns nothing), all scaled to the widest one's width.
-//! [`stage`] decodes and finds the boxes, [`prescan`] cuts to them (changed or not), writes the ribbon and
-//! gives the roll's [`Meta`] for pakon-roll's previewer and export.
+//! [`stage`] decodes and finds the boxes, keeping only a small copy and a quick preview of each scan;
+//! [`prescan`] decodes the raws again and cuts them to their boxes (changed or not) straight into the ribbon,
+//! and gives the roll's [`Meta`] for pakon-roll's previewer and export. Nothing kept grows with a scan's
+//! full size but the ribbon: a roll of three films (108 frames of 24 MP) would otherwise keep 16 GB of decoded
+//! scans beside its 12 GB ribbon.
 //! Portrait frames are stored turned to landscape and turned back by their saved edit.
 //!
 //! Camera photos come out flat: their density is raised around the neutral by [`GAIN`] (contrast) and
-//! [`SPREAD`] (colour) before the scaling.
+//! [`SPREAD`] (colour) before the scaling, eased off in the highlights ([`boost`]).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -63,6 +66,29 @@ pub const SPREAD: f32 = 1.3;
 /// every tone on three Sony ARW rolls. About the median, not the film base: the roll's overall colour stays
 /// where it was (from the base, a dense roll of warm scenes went red, the roll balance taking out only half).
 pub const CHANNEL: [f32; 3] = [1.3, 1.0, 1.0];
+
+/// Camera photos' densities `d` (R, G, B) with [`GAIN`] and [`SPREAD`], eased off in the highlights: in full up
+/// to the roll's median neutral density `mid`, then the contrast's slope and the colour's spread ease to none
+/// over `span` (to the roll's 99.5th percentile), and stay none beyond. In full, a sunlit white went past the
+/// top of the Pakon's range, flat, and cyan: a camera's blue sees little through the orange mask in the
+/// densest parts of the negative, so the whites' blue strays furthest from neutral and the spread pushed it
+/// further (DSC01189, a white umbrella: blue at 255 on 2.4 % of the frame, 0.3 % eased).
+pub fn boost(d: [f32; 3], mid: f32, span: f32) -> [f32; 3] {
+    let (k, sp) = (GAIN, SPREAD);
+    let span = span.max(0.05);
+    let dn = (d[0] + d[1] + d[2]) / 3.0;
+    // 0 to 1 over the span
+    let t = ((dn - mid) / span).clamp(0.0, 1.0);
+    let n = if dn <= mid {
+        k * dn
+    } else {
+        // the slope k at `mid`, easing linearly to 1 at `mid + span`, 1 beyond: continuous and rising
+        let x = (dn - mid).min(span);
+        k * mid + k * x + (1.0 - k) * x * x / (2.0 * span) + (dn - mid - x)
+    };
+    let chroma = (k + (1.0 - k) * t) * (sp + (1.0 - sp) * t);
+    d.map(|c| n + chroma * (c - dn))
+}
 
 const EXTS: &[&str] = &["dng", "nef", "nrw", "arw", "srf", "sr2", "cr2", "cr3", "crw", "raf", "orf", "rw2", "pef", "srw", "3fr", "iiq", "erf", "kdc", "mef", "mos"];
 
@@ -286,13 +312,16 @@ fn p999(rgb: ArrayView3<u16>) -> [f32; 3] {
     [0, 1, 2].map(|k| quantile(&mut small.index_axis(Axis(2), k).iter().map(|&v| v as f32).collect::<Vec<_>>(), 0.999))
 }
 
-/// A scan decoded whole into the work folder, with where its picture was found.
+/// A scan, decoded once to find its picture: what is kept of it in the work folder. The full picture is
+/// decoded again from the raw when it is cut ([`assemble`]).
 #[derive(Debug, Clone)]
 pub struct Scan {
     /// The raw file.
     pub source: PathBuf,
-    /// The decoded picture (.npy, u16, rows × cols × 3), uncropped.
-    pub path: PathBuf,
+    /// The scan shrunk [`STEP`] times (every [`STEP`]th pixel each way; .npy, u16, rows × cols × 3).
+    pub small: PathBuf,
+    /// The scan whole, quickly inverted ([`quick_invert`]), its long side at [`PREVIEW_PX`] or under (.jpg).
+    pub preview: PathBuf,
     pub h: usize,
     pub w: usize,
     /// A camera's (mosaic) raw: framed and given the density gain; else a scanner's file, used whole.
@@ -358,19 +387,27 @@ fn cut_turned(a: ArrayView3<u16>, b: Crop) -> Array3<u16> {
 }
 
 /// The median density (log10 of film base over value) per channel over the camera photos' boxes, sampled every
-/// 16th pixel each way (zero for a roll of scanner files).
-fn camera_median(scans: &[Scan], boxes: &[Crop]) -> Result<[f32; 3], String> {
+/// 16th pixel each way (from the small copies; zero for a roll of scanner files).
+fn camera_median(scans: &[Scan], boxes: &[Crop]) -> Result<([f32; 3], f32, f32), String> {
     let mut v: [Vec<f32>; 3] = Default::default();
+    let mut n: Vec<f32> = vec![];
     for (st, b) in scans.iter().zip(boxes).filter(|(s, _)| s.camera) {
-        let npy = Npy::open(&st.path)?;
-        let full = npy.view3()?;
-        for p in full.slice(s![b.y0..b.y1;16, b.x0..b.x1;16, ..]).lanes(Axis(2)) {
+        let npy = Npy::open(&st.small)?;
+        let small = npy.view3()?;
+        let (h, w, _) = small.dim();
+        let at = |v: usize, n: usize| (v / STEP).min(n.saturating_sub(1));
+        let (y0, x0) = (at(b.y0, h), at(b.x0, w));
+        let (y1, x1) = (at(b.y1, h).max(y0 + 1), at(b.x1, w).max(x0 + 1));
+        for p in small.slice(s![y0..y1;16 / STEP, x0..x1;16 / STEP, ..]).lanes(Axis(2)) {
+            let d = [0, 1, 2].map(|c| (st.base[c].max(1.0) / (p[c] as f32).max(1.0)).log10());
             for c in 0..3 {
-                v[c].push((st.base[c].max(1.0) / (p[c] as f32).max(1.0)).log10());
+                v[c].push(d[c]);
             }
+            n.push((d[0] + d[1] + d[2]) / 3.0);
         }
     }
-    Ok([0, 1, 2].map(|c| if v[c].is_empty() { 0.0 } else { quantile(&mut v[c], 0.5) }))
+    let (mid, hi) = if n.is_empty() { (0.0, 1.0) } else { (quantile(&mut n, 0.5), quantile(&mut n, 0.995)) };
+    Ok(([0, 1, 2].map(|c| if v[c].is_empty() { 0.0 } else { quantile(&mut v[c], 0.5) }), mid, hi))
 }
 
 /// What [`assemble`] made: the ribbon's size, and per frame its rows on the ribbon and its turn (degrees
@@ -382,13 +419,40 @@ pub struct Built {
     pub turns: Vec<i32>,
 }
 
-/// Decode `files` whole into `work` and find each one's picture and film base (stage 1 of [`build`]: the
-/// boxes can be changed before [`assemble`]).
+/// Raws decoded at once: a 24 MP raw takes ~0.5 GB while rawler develops it (a third did not open a roll faster).
+const DECODERS: usize = 2;
+
+/// The scan previews' long side, at most (the box editor asks for up to 3000).
+pub const PREVIEW_PX: usize = 3000;
+
+/// A scan quickly inverted for placing its box, shrunk `f` times (every `f`th pixel): each channel's density
+/// from its film base `base`, stretched between its 0.5th and 99.5th percentiles within the picture `found`
+/// (not the holder or the clear film around it).
+pub fn quick_invert(a: ArrayView3<u16>, f: usize, base: [f32; 3], found: Crop) -> Array3<u8> {
+    let (fh, fw, _) = a.dim();
+    let (h, w) = (fh.div_ceil(f), fw.div_ceil(f));
+    let d = Array3::from_shape_fn((h, w, 3), |(y, x, c)| (base[c].max(1.0) / (a[(y * f, x * f, c)] as f32).max(1.0)).log10());
+    let inside = |y: usize, x: usize| (found.y0..found.y1).contains(&(y * f)) && (found.x0..found.x1).contains(&(x * f));
+    let mut out = Array3::<u8>::zeros((h, w, 3));
+    for c in 0..3 {
+        let plane = d.index_axis(Axis(2), c);
+        let mut ch: Vec<f32> = plane.indexed_iter().filter(|((y, x), _)| inside(*y, *x)).map(|(_, v)| *v).collect();
+        if ch.is_empty() {
+            ch = plane.iter().copied().collect();
+        }
+        let (lo, hi) = (quantile(&mut ch, 0.005), quantile(&mut ch, 0.995));
+        let span = (hi - lo).max(1e-3);
+        out.index_axis_mut(Axis(2), c).zip_mut_with(&plane, |o, v| *o = (((v - lo) / span).clamp(0.0, 1.0).powf(0.8) * 255.0).round() as u8);
+    }
+    out
+}
+
+/// Decode `files` and find each one's picture and film base (stage 1 of [`build`]: the boxes can be changed
+/// before [`assemble`]). Each scan's small copy and preview go into `work`; the full picture is let go.
 pub fn stage(files: &[PathBuf], work: &Path, progress: Option<Progress>) -> Result<Vec<Scan>, String> {
     let n = files.len();
     let done = std::sync::atomic::AtomicUsize::new(0);
-    // a 24 MP frame is ~145 MB as u16 and twice that while decoding: a few at a time
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().map_err(|e| e.to_string())?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(DECODERS).build().map_err(|e| e.to_string())?;
     let scans: Vec<Result<Scan, String>> = pool.install(|| {
         files
             .par_iter()
@@ -403,11 +467,15 @@ pub fn stage(files: &[PathBuf], work: &Path, progress: Option<Progress>) -> Resu
                 } else {
                     (Crop::straight(0, h, 0, w), p999(rgb.view()))
                 };
-                let path = work.join(format!("folder_{i:03}.npy"));
-                write_npy(&path, &rgb)?;
+                let small = work.join(format!("scan_{i:03}.npy"));
+                write_npy(&small, &rgb.slice(s![..;STEP, ..;STEP, ..]).as_standard_layout())?;
+                let preview = work.join(format!("scan_{i:03}.jpg"));
+                let quick = quick_invert(rgb.view(), h.max(w).div_ceil(PREVIEW_PX).max(1), base, found);
+                drop(rgb);
+                output::write_jpeg(&preview, quick.view(), 90, None)?;
                 let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 emit(progress, &format!("Read {d}/{n}"), d as f64 / n as f64);
-                Ok(Scan { source: f.clone(), path, h, w, camera, base, found })
+                Ok(Scan { source: f.clone(), small, preview, h, w, camera, base, found })
             })
             .collect()
     });
@@ -417,7 +485,7 @@ pub fn stage(files: &[PathBuf], work: &Path, progress: Option<Progress>) -> Resu
 /// `a` resized to `w` columns (and rows in proportion), bilinear.
 fn resize_to_width(a: ArrayView3<u16>, w: usize) -> Array3<u16> {
     let (h0, w0, _) = a.dim();
-    let h = ((h0 as f64 * w as f64 / w0 as f64).round() as usize).max(1);
+    let h = rows_at_width(h0, w0, w);
     let (sy, sx) = (h0 as f32 / h as f32, w0 as f32 / w as f32);
     let mut out = Array3::<u16>::zeros((h, w, 3));
     out.axis_iter_mut(Axis(0)).into_par_iter().enumerate().for_each(|(y, mut row)| {
@@ -439,9 +507,19 @@ fn resize_to_width(a: ArrayView3<u16>, w: usize) -> Array3<u16> {
     out
 }
 
-/// Cut each scan to its box and write the ribbon to `ribbon` (.npy, u16, rows × cols × 3): portrait boxes
-/// turned to landscape, every frame scaled to the widest one's width (boxes of different sizes keep all of
-/// their picture; a frame as wide as the widest is not resampled), its film base scaled to the Pakon's.
+/// The rows `a` gets once [`resize_to_width`] brings its `w0` columns to `w` (`h0` when it is that wide).
+fn rows_at_width(h0: usize, w0: usize, w: usize) -> usize {
+    if w0 == w {
+        h0
+    } else {
+        ((h0 as f64 * w as f64 / w0 as f64).round() as usize).max(1)
+    }
+}
+
+/// Decode each scan again, cut it to its box and write the ribbon to `ribbon` (.npy, u16, rows × cols × 3):
+/// portrait boxes turned to landscape, every frame scaled to the widest one's width (boxes of different sizes
+/// keep all of their picture; a frame as wide as the widest is not resampled), its film base scaled to the
+/// Pakon's. [`DECODERS`] raws at a time; each frame goes to the file as it is done.
 pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, progress: Option<Progress>) -> Result<Built, String> {
     if boxes.len() != scans.len() {
         return Err(format!("{} boxes for {} scans", boxes.len(), scans.len()));
@@ -450,26 +528,35 @@ pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, progress: Option<
     let boxes: Vec<Crop> = scans.iter().zip(boxes).map(|(s, b)| b.clamp(s.h, s.w)).collect();
     // clearly portrait only: a square 6x6 frame stays as it is
     let turned: Vec<bool> = boxes.iter().map(|b| (b.y1 - b.y0) * 10 > (b.x1 - b.x0) * 11).collect();
-    let width = |b: &Crop, t: bool| if t { b.y1 - b.y0 } else { b.x1 - b.x0 };
-    let cols = boxes.iter().zip(&turned).map(|(b, &t)| width(b, t)).max().unwrap_or(0);
+    // each box's (rows, cols) once landscape
+    let upright = |b: &Crop, t: bool| if t { (b.x1 - b.x0, b.y1 - b.y0) } else { (b.y1 - b.y0, b.x1 - b.x0) };
+    let cols = boxes.iter().zip(&turned).map(|(b, &t)| upright(b, t).1).max().unwrap_or(0);
+    // every frame's rows known first, so the header goes before the frames
+    let heights: Vec<usize> = boxes.iter().zip(&turned).map(|(b, &t)| upright(b, t)).map(|(h0, w0)| rows_at_width(h0, w0, cols)).collect();
+    let mut frames = vec![];
+    let mut rows = 0usize;
+    for &h in &heights {
+        frames.push((rows, rows + h));
+        rows += h;
+    }
 
     // scanner files share the roll's film base (the median of their own)
     let scan: Vec<&Scan> = scans.iter().filter(|s| !s.camera).collect();
     let roll_base = (!scan.is_empty()).then(|| [0, 1, 2].map(|k| quantile(&mut scan.iter().map(|s| s.base[k]).collect::<Vec<_>>(), 0.5)));
 
     // camera photos: the roll's median density per channel, about which [`CHANNEL`] scales
-    let pivot = camera_median(scans, &boxes)?;
+    let (pivot, mid, hi) = camera_median(scans, &boxes)?;
+    let span = hi - mid;
 
-    let tmp = ribbon.with_extension("body");
-    let f = std::fs::File::create(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
-    let mut out = std::io::BufWriter::with_capacity(1 << 22, f);
-    let (mut frames, mut rows) = (vec![], 0usize);
-    for (i, st) in scans.iter().enumerate() {
-        emit(progress, &format!("Framing {}/{n}", i + 1), i as f64 / n as f64);
-        let npy = Npy::open(&st.path)?;
-        let full = npy.view3()?;
+    // frame `i` on the ribbon: its rows of interleaved R, G, B
+    let frame = |i: usize| -> Result<Vec<u16>, String> {
+        let st = &scans[i];
+        let (full, _) = decode(&st.source)?;
+        if full.dim().0 != st.h || full.dim().1 != st.w {
+            return Err(format!("{}: changed since the folder was opened", st.source.display()));
+        }
         let b = boxes[i];
-        let tilted = (b.angle != 0.0).then(|| cut_turned(full, b));
+        let tilted = (b.angle != 0.0).then(|| cut_turned(full.view(), b));
         let mut v = match &tilted {
             Some(t) => t.view(),
             None => full.slice(s![b.y0..b.y1, b.x0..b.x1, ..]),
@@ -479,39 +566,44 @@ pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, progress: Option<
             v.swap_axes(0, 1);
             v.invert_axis(Axis(1));
         }
-        let a: Array3<u16> = if v.dim().1 == cols { v.as_standard_layout().into_owned() } else { resize_to_width(v, cols) };
-        let h = a.dim().0;
+        let resized = (v.dim().1 != cols).then(|| resize_to_width(v, cols));
+        let a = resized.as_ref().map_or(v, |r| r.view());
+        let h = heights[i];
+        debug_assert_eq!(a.dim().0, h);
         let base = if st.camera { st.base } else { roll_base.unwrap_or(st.base) };
-        let (k, sp) = if st.camera { (GAIN, SPREAD) } else { (1.0, 1.0) };
         let m = if st.camera { CHANNEL } else { [1.0; 3] };
         let mut buf = vec![0u16; cols * 3 * h];
         buf.par_chunks_mut(cols * 3).enumerate().for_each(|(y, row)| {
             for x in 0..cols {
                 let d = [0, 1, 2].map(|c| pivot[c] + m[c] * ((base[c].max(1.0) / (a[(y, x, c)] as f32).max(1.0)).log10() - pivot[c]));
-                let dn = (d[0] + d[1] + d[2]) / 3.0;
+                let d = if st.camera { boost(d, mid, span) } else { d };
                 for c in 0..3 {
-                    let dd = k * (dn + sp * (d[c] - dn));
-                    row[x * 3 + c] = (TARGET[c] * 10f32.powf(-dd)).clamp(0.0, 65535.0) as u16;
+                    row[x * 3 + c] = (TARGET[c] * 10f32.powf(-d[c])).clamp(0.0, 65535.0) as u16;
                 }
             }
         });
-        let bytes: Vec<u8> = buf.iter().flat_map(|v| v.to_le_bytes()).collect();
-        out.write_all(&bytes).map_err(|e| e.to_string())?;
-        frames.push((rows, rows + h));
-        rows += h;
+        Ok(buf)
+    };
+
+    let f = std::fs::File::create(ribbon).map_err(|e| format!("{}: {e}", ribbon.display()))?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 22, f);
+    let io = |e: std::io::Error| format!("{}: {e}", ribbon.display());
+    out.write_all(&npy_header(&[rows, cols, 3])).map_err(io)?;
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(DECODERS).build().map_err(|e| e.to_string())?;
+    let mut bytes = vec![];
+    for start in (0..n).step_by(DECODERS) {
+        let end = (start + DECODERS).min(n);
+        emit(progress, &format!("Framing {end}/{n}"), start as f64 / n as f64);
+        let done: Vec<Result<Vec<u16>, String>> = pool.install(|| (start..end).into_par_iter().map(frame).collect());
+        for buf in done {
+            for chunk in buf?.chunks(1 << 20) {
+                bytes.clear();
+                bytes.extend(chunk.iter().flat_map(|v| v.to_le_bytes()));
+                out.write_all(&bytes).map_err(io)?;
+            }
+        }
     }
-    out.flush().map_err(|e| e.to_string())?;
-    drop(out);
-    // the header needs the rows: write it, then the body after it
-    {
-        let f = std::fs::File::create(ribbon).map_err(|e| format!("{}: {e}", ribbon.display()))?;
-        let mut w = std::io::BufWriter::with_capacity(1 << 22, f);
-        w.write_all(&npy_header(&[rows, cols, 3])).map_err(|e| e.to_string())?;
-        let mut body = std::fs::File::open(&tmp).map_err(|e| e.to_string())?;
-        std::io::copy(&mut body, &mut w).map_err(|e| e.to_string())?;
-        w.flush().map_err(|e| e.to_string())?;
-    }
-    let _ = std::fs::remove_file(&tmp);
+    out.flush().map_err(io)?;
     Ok(Built { rows, cols, frames, turns: turned.iter().map(|&t| if t { 270 } else { 0 }).collect() })
 }
 
@@ -665,6 +757,32 @@ mod tests {
         assert!(((b.x1 - b.x0) as f32 - 806.0).abs() < 40.0 && ((b.y1 - b.y0) as f32 - 538.0).abs() < 40.0, "{b:?}");
         let base = base.unwrap();
         assert!((base[0] - 9000.0).abs() < 200.0 && (base[2] - 2000.0).abs() < 100.0, "{base:?}");
+    }
+
+    #[test]
+    fn boost_is_in_full_below_the_median_and_eases_off_above() {
+        let (mid, span) = (0.6, 0.8);
+        // below the median: GAIN and SPREAD as they were
+        let d = [0.3, 0.5, 0.7];
+        let dn = 0.5;
+        let old = d.map(|c| GAIN * (dn + SPREAD * (c - dn)));
+        let got = boost(d, mid, span);
+        assert!(got.iter().zip(old).all(|(g, o)| (g - o).abs() < 1e-5), "{got:?} {old:?}");
+        // past the span: the colour is the scan's own (no spread), the neutral one rises at slope 1
+        let hi = boost([1.4, 1.6, 2.0], mid, span);
+        let n = (hi[0] + hi[1] + hi[2]) / 3.0;
+        assert!(((hi[2] - n) - (2.0 - 5.0 / 3.0)).abs() < 1e-5, "{hi:?}");
+        let further = boost([1.5, 1.7, 2.1], mid, span);
+        assert!((further[1] - hi[1] - 0.1).abs() < 1e-5);
+        // the neutral tone is continuous and keeps rising through the span
+        let grey = |v: f32| boost([v; 3], mid, span)[0];
+        let mut last = grey(0.0);
+        for k in 1..=300 {
+            let v = k as f32 * 0.01;
+            let g = grey(v);
+            assert!(g > last && g - last < 0.013, "{v}: {last} -> {g}");
+            last = g;
+        }
     }
 
     #[test]

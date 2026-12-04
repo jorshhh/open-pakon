@@ -71,6 +71,18 @@ Findings on the RAF roll:
 - The automatic film bases were already right: a hand mark on bare film agreed within 0.2 %. Marking the film base by hand was tried and removed on 2026-12-04, so the film base is automatic only.
 - The uneven colour across frames came from each frame's own scene balance. "One colour for the roll" evens it out.
 
+Findings on a Sony ARW roll (2026-12-04): sunlit whites came out flat, noisy and cyan. A camera's blue sees little
+through the orange mask in the densest parts of the negative (51–193 counts of 65535 there), so the whites' blue
+strays furthest from neutral, and the camera photos' contrast and colour boost (`GAIN`, `SPREAD`) pushed it past the
+top of the Pakon's range. The boost now eases off from the roll's median density to its 99.5th percentile
+(`pakon_folder::boost`): mid-tones as before, whites neutral with their shading (blue at 255: 2.4 % → 0.3 % of the frame).
+Frames whose saved edits added red or yellow against the cyan may now need them taken back.
+
+Noise reduction is off for this app's rolls (2026-12-04): PSI 3's NRA and PSI 2.4's EBP Noise Filter were made for
+the Pakon's ~6 MP scans. On 24 MP camera scans NRA clumped the grain into blotches (waxy skin), and the Noise Filter,
+which sets its strength from the noise it measures, took the grain for noise and smeared hair, water and faces (fine
+detail 6.9 → 11.7 with it off). The grain stays as the film has it. `Env::nra` / `Env::ebp_noise` in `folder_env`.
+
 ## Not done yet
 
 1. Commit: this folder is not a git repository yet. Then swap the path dependencies on pakon-macos for a
@@ -83,4 +95,6 @@ Findings on the RAF roll:
 
 - Tilt detection needs bare film in view around the frame. Without it the box comes out straight.
 - Colour lock is all or nothing for the roll. There is no per-group lock.
-- The work folder (default `~/Library/Caches/pakon-film/work`) holds several GB per roll while it is open.
+- The work folder (default `~/Library/Caches/pakon-film/work`) holds the ribbon while a roll is open: ~6 bytes a pixel of
+  the frames (4.6 GB for 40 frames of 24 MP), plus a small copy and a preview of each scan (~3 MB). The scans are
+  decoded twice (on opening, and again when cut on the way to Adjust) rather than kept decoded.

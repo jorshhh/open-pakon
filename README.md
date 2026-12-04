@@ -43,7 +43,9 @@ Needs Flutter (stable), rustup, CMake (Unicorn is built from source) and Xcode, 
 
     flutter test integration_test/roll_test.dart -d macos --dart-define=RAWS=/raws --dart-define=OUT=/out --dart-define=WORK=/out/work
     cd native && cargo run --release --example smoke -- ../../pakon-macos /raws /out
+    cd native && cargo run --release --example bench -- ../../pakon-macos /raws /out   # time, peak memory and disk per step
     cargo test -p pakon-folder
 
 `--dart-define=OPEN=/raws` opens a folder at start (development); `--dart-define=WORK=/dir` moves the
-work folder (default `~/Library/Caches/pakon-film/work`, several GB for a roll).
+work folder (default `~/Library/Caches/pakon-film/work`: the ribbon, ~6 bytes a pixel of the frames, 4.6 GB for 40
+frames of 24 MP, plus a few MB a scan).
