@@ -1049,11 +1049,15 @@ pub struct HqOptions {
     /// from the C code (signed truncation toward zero of `/4`, `/2`, `(4u+3)/6`, `(8u+3)/6`, the blur floors,
     /// Gamma's chroma term) and applied at full strength; no fitted constants. Off gives the pure float chain.
     pub loss_model: bool,
+    /// Run the Noise Filter (default). Off: Gain and Offset, Gamma and Black Print only. The filter's strength
+    /// follows the noise it measures at the pixel scale, which suits a Pakon scan; a camera's 24 MP photo of
+    /// grainy film measures high, and the filter smeared its detail.
+    pub noise_filter: bool,
 }
 
 impl Default for HqOptions {
     fn default() -> Self {
-        HqOptions { loss_model: true }
+        HqOptions { loss_model: true, noise_filter: true }
     }
 }
 
@@ -1062,7 +1066,9 @@ impl Default for HqOptions {
 pub fn hq_apply(f: &mut FPlanes, p: &HqParams, opts: HqOptions) {
     go_hq(f, &p.gain);
     gamma_hq(f, p.gain.p, p.gamma, opts.loss_model);
-    noise_filter_hq(f, p.nv, opts.loss_model);
+    if opts.noise_filter {
+        noise_filter_hq(f, p.nv, opts.loss_model);
+    }
     black_print_hq(f, p.bp_mean);
 }
 

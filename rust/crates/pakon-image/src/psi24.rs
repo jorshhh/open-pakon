@@ -452,6 +452,11 @@ pub fn hq_decisions_shifted(base: &[Vec<f32>], off: Option<[f32; 3]>, gamma: Gam
 
 /// [`render_hq`] with the decisions given instead of estimated ([`hq_decisions`]).
 pub fn render_hq_given(rpd: &[Vec<f32>], params: &ebp::HqParams) -> Array3<u16> {
+    render_hq_given_with(rpd, params, HqOptions::default())
+}
+
+/// [`render_hq_given`] with the HQ chain's options.
+pub fn render_hq_given_with(rpd: &[Vec<f32>], params: &ebp::HqParams, opts: HqOptions) -> Array3<u16> {
     let h = rpd.len();
     let w = if h > 0 { rpd[0].len() / 3 } else { 0 };
     let mut out = Array3::<u16>::zeros((h, w, 3));
@@ -460,7 +465,7 @@ pub fn render_hq_given(rpd: &[Vec<f32>], params: &ebp::HqParams) -> Array3<u16> 
     }
     // the 8-bit planes are only for making decisions, which are given: the type-5 pass alone
     let mut f = pre_ebp_planes(rpd, None, false, true).1.unwrap();
-    ebp::hq_apply(&mut f, params, HqOptions::default());
+    ebp::hq_apply(&mut f, params, opts);
     out.axis_iter_mut(ndarray::Axis(0)).into_par_iter().enumerate().for_each(|(y, mut orow)| {
         for x in 0..w {
             for c in 0..3 {
@@ -473,7 +478,12 @@ pub fn render_hq_given(rpd: &[Vec<f32>], params: &ebp::HqParams) -> Array3<u16> 
 
 /// 16-bit output of [`render_hq_f32`] (`v * 257`, so 8-bit levels map to the same codes as [`render`]).
 pub fn render_hq(rpd: &[Vec<f32>], gamma: Gamma) -> (Array3<u16>, f64) {
-    let (rows, w, h, g) = render_hq_f32(rpd, gamma);
+    render_hq_with(rpd, gamma, HqOptions::default())
+}
+
+/// [`render_hq`] with the HQ chain's options.
+pub fn render_hq_with(rpd: &[Vec<f32>], gamma: Gamma, opts: HqOptions) -> (Array3<u16>, f64) {
+    let (rows, w, h, g) = render_hq_f32_with(rpd, gamma, opts);
     let mut out = Array3::<u16>::zeros((h, w, 3));
     out.axis_iter_mut(ndarray::Axis(0)).into_par_iter().enumerate().for_each(|(y, mut orow)| {
         for x in 0..w {

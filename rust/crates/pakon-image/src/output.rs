@@ -68,16 +68,27 @@ pub(crate) fn push_ifd(out: &mut Vec<u8>, entries: &[[u8; 12]]) {
 /// endian; with a film, its name as ImageDescription and the XMP packet
 /// (tag 700), as `dx.tiff_kwargs` gives tifffile.
 pub fn tiff16_bytes(pic: &Picture16, film: Option<&Film>) -> Vec<u8> {
+    let mut out = tiff16_header(pic, film);
+    out.reserve(tiff16_pixel_len(pic));
+    write_tiff16_pixels(&mut out, pic).expect("writing to a Vec does not fail");
+    out
+}
+
+/// The pixels' byte count in [`tiff16_bytes`].
+fn tiff16_pixel_len(pic: &Picture16) -> usize {
+    2 * match pic {
+        Picture16::Rgb(a) => a.len(),
+        Picture16::Grey(a) => a.len(),
+    }
+}
+
+/// [`tiff16_bytes`] up to its pixels (the header, the IFD and its values).
+fn tiff16_header(pic: &Picture16, film: Option<&Film>) -> Vec<u8> {
     let (h, w, spp, photometric) = match pic {
         Picture16::Rgb(a) => (a.len_of(Axis(0)), a.len_of(Axis(1)), 3u16, 2u16),
         Picture16::Grey(a) => (a.nrows(), a.ncols(), 1, 1),
     };
-    let mut pixels = Vec::with_capacity(2 * h * w * spp as usize);
-    match pic {
-        Picture16::Rgb(a) => a.iter().for_each(|v| pixels.extend_from_slice(&v.to_le_bytes())),
-        Picture16::Grey(a) => a.iter().for_each(|v| pixels.extend_from_slice(&v.to_le_bytes())),
-    }
-    // ndarray iterates in logical (row-major) order whatever the layout
+    let pixels = tiff16_pixel_len(pic);
 
     let mut tags: Vec<Tag> = Vec::new();
     let short = |v: u16| v.to_le_bytes().to_vec();
@@ -95,7 +106,7 @@ pub fn tiff16_bytes(pic: &Picture16, film: Option<&Film>) -> Vec<u8> {
     tags.push((273, 4, 1, long(0))); // StripOffsets, patched below
     tags.push((277, 3, 1, short(spp)));
     tags.push((278, 4, 1, long(h as u32)));
-    tags.push((279, 4, 1, long(pixels.len() as u32)));
+    tags.push((279, 4, 1, long(pixels as u32)));
     tags.push((284, 3, 1, short(1)));
     if let Some(f) = film {
         let x = film::xmp(f);
@@ -108,18 +119,36 @@ pub fn tiff16_bytes(pic: &Picture16, film: Option<&Film>) -> Vec<u8> {
     if let Some(k) = tags.iter().position(|t| t.0 == 273) {
         entries[k][8..12].copy_from_slice(&strip_at.to_le_bytes());
     }
-    let mut out = Vec::with_capacity(strip_at as usize + pixels.len());
+    let mut out = Vec::with_capacity(strip_at as usize);
     out.extend_from_slice(b"II*\0");
     out.extend_from_slice(&(ifd_at as u32).to_le_bytes());
     push_ifd(&mut out, &entries);
     out.extend_from_slice(&extra);
-    out.extend_from_slice(&pixels);
     out
 }
 
+/// The pixels of [`tiff16_bytes`] onto `out`, a row at a time (ndarray's logical, row-major order whatever
+/// the layout).
+fn write_tiff16_pixels(out: &mut impl Write, pic: &Picture16) -> std::io::Result<()> {
+    let mut row = vec![];
+    let mut put = |out: &mut dyn Write, vals: &mut dyn Iterator<Item = u16>| {
+        row.clear();
+        vals.for_each(|v| row.extend_from_slice(&v.to_le_bytes()));
+        out.write_all(&row)
+    };
+    match pic {
+        Picture16::Rgb(a) => a.outer_iter().try_for_each(|r| put(out, &mut r.iter().copied())),
+        Picture16::Grey(a) => a.outer_iter().try_for_each(|r| put(out, &mut r.iter().copied())),
+    }
+}
+
+/// [`tiff16_bytes`] into `path`, streamed: no copy of the picture is made.
 pub fn write_tiff16(path: &Path, pic: &Picture16, film: Option<&Film>) -> Result<(), String> {
-    let mut f = std::fs::File::create(path).map_err(io_err(path))?;
-    f.write_all(&tiff16_bytes(pic, film)).map_err(io_err(path))
+    let f = std::fs::File::create(path).map_err(io_err(path))?;
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
+    w.write_all(&tiff16_header(pic, film)).map_err(io_err(path))?;
+    write_tiff16_pixels(&mut w, pic).map_err(io_err(path))?;
+    w.flush().map_err(io_err(path))
 }
 
 /// libjpeg's RGB -> YCbCr (`jccolor.c`, 16-bit fixed point): Y rounds half
@@ -495,6 +524,26 @@ mod tests {
         let dec = image::load_from_memory(&bytes).unwrap().to_rgb8();
         let mean = |c: usize| dec.pixels().map(|p| p[c] as f64).sum::<f64>() / (64.0 * 64.0);
         assert!(mean(2) > 150.0 && mean(0) < 120.0, "R {} B {}", mean(0), mean(2));
+    }
+
+    #[test]
+    fn write_tiff16_is_tiff16_bytes() {
+        let a = Array3::<u16>::from_shape_fn((5, 7, 3), |(y, x, c)| (y * 1000 + x * 10 + c) as u16);
+        // turned: not in standard layout
+        let t = a.view().permuted_axes([1, 0, 2]);
+        let f = Film { name: Some("Kodak Gold 400 Gen 9".into()), iso: 400, product: 96, generation: 1 };
+        let dir = std::env::temp_dir().join(format!("tiff16_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (k, pic) in [Picture16::Rgb(a.view()), Picture16::Rgb(t)].iter().enumerate() {
+            let p = dir.join(format!("{k}.tif"));
+            write_tiff16(&p, pic, Some(&f)).unwrap();
+            assert_eq!(std::fs::read(&p).unwrap(), tiff16_bytes(pic, Some(&f)));
+        }
+        let g = Array2::<u16>::from_shape_fn((3, 4), |(y, x)| (y * 4 + x) as u16);
+        let p = dir.join("g.tif");
+        write_tiff16(&p, &Picture16::Grey(g.t()), None).unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), tiff16_bytes(&Picture16::Grey(g.t()), None));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

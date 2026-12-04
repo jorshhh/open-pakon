@@ -162,6 +162,8 @@ pub struct Env {
     pub scp: bool,
     /// PSI 2.4's EBP stages on PSI 3's finished render (`PAKON_PSI3_EBP=1`).
     pub psi3_ebp: bool,
+    /// The EBP Noise Filter in PSI 2.4's render (on, `PAKON_EBP_NOISE=0` turns it off).
+    pub ebp_noise: bool,
     /// The OEM CNA tone scale after the scene balance (PSI 3 Premium Color Path only; `PAKON_OEM_CNA=1`).
     pub cna: bool,
     /// The CNA tone scale through PSI 3's Citras stage, as Premium Color Path renders it (on, `PAKON_OEM_CITRAS=0`
@@ -309,6 +311,7 @@ impl Env {
             sba_dmin: var("PAKON_SBA_DMIN").as_deref() != Some("0"),
             scp: var("PAKON_OEM_SCP").as_deref() != Some("0"),
             psi3_ebp: var("PAKON_PSI3_EBP").as_deref() == Some("1"),
+            ebp_noise: var("PAKON_EBP_NOISE").as_deref() != Some("0"),
             cna: var("PAKON_OEM_CNA").as_deref() == Some("1"),
             citras: var("PAKON_OEM_CITRAS").as_deref() != Some("0"),
             pfd: var("PAKON_OEM_PFD").as_deref() != Some("0"),
@@ -1181,6 +1184,8 @@ struct Renderer {
     srgb_tables: TableCache,
     /// EBP after the PSI 3 table render ([`Env::psi3_ebp`]).
     psi3_ebp: bool,
+    /// [`Env::ebp_noise`].
+    ebp_noise: bool,
     /// [`ExportRequest::black_point`].
     black_point: bool,
 }
@@ -1353,6 +1358,7 @@ impl Renderer {
             tables: TableCache::new(),
             srgb_tables: TableCache::new(),
             psi3_ebp: env.psi3_ebp,
+            ebp_noise: env.ebp_noise,
             black_point: req.black_point,
         })
     }
@@ -1450,13 +1456,56 @@ fn rot_k(rotate: i32) -> usize {
     rotate.div_euclid(90).rem_euclid(4) as usize
 }
 
+/// One exported frame, as [`export_frames_with`] hands it over.
+pub struct Exported<'a> {
+    /// 1-based, in the request's order.
+    pub index: usize,
+    /// The negative as rendered (cleaned and turned, 16-bit, uninverted).
+    pub negative: ArrayView3<'a, u16>,
+    /// The 16-bit positive.
+    pub positive: Picture16<'a>,
+    /// Its 8-bit rendering.
+    pub rendered: ArrayView3<'a, u8>,
+    /// Degrees clockwise that put it back as it lies on the negative ([`Orient::sheet_turn`]).
+    pub sheet_turn: i32,
+    /// The request's film, for the files' metadata.
+    pub dx: Option<&'a Film>,
+}
+
 /// Stage 2: crop the cached ribbon at each centre, remove dust, balance,
 /// render and write the TIFFs and JPEGs. Frames render in parallel, as many
 /// as memory allows.
 pub fn export_frames(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> Result<Vec<FrameFiles>, String> {
     std::fs::create_dir_all(&env.work_dir).map_err(|e| format!("{}: {e}", env.work_dir.display()))?;
     env.clear_work(false);
+    export_frames_with(env, req, progress, |f| {
+        let k = f.index;
+        let files = FrameFiles {
+            index: k,
+            raw_tiff: env.work_dir.join(format!("frame_{k:02}_raw.tif")),
+            tiff: env.work_dir.join(format!("frame_{k:02}.tif")),
+            jpg: env.work_dir.join(format!("frame_{k:02}.jpg")),
+            thumb: env.work_dir.join(format!("thumb_{k:02}.jpg")),
+            sheet_turn: f.sheet_turn,
+        };
+        // raw negative (uninverted, 16-bit), for inverting in another tool
+        output::write_tiff16(&files.raw_tiff, &Picture16::Rgb(f.negative), f.dx)?;
+        output::write_tiff16(&files.tiff, &f.positive, f.dx)?;
+        output::write_jpeg(&files.jpg, f.rendered, 92, f.dx)?;
+        output::write_jpeg(&files.thumb, output::thumbnail(f.rendered).view(), 85, None)?;
+        Ok(files)
+    })
+}
 
+/// [`export_frames`] with each frame handed to `save` as it is rendered (on the worker that rendered it),
+/// instead of written into the work folder: the caller writes what it needs, where it needs it. Gives what
+/// `save` gave, in the request's order.
+pub fn export_frames_with<T: Send>(
+    env: &Env,
+    req: &ExportRequest,
+    progress: Option<Progress>,
+    save: impl Fn(&Exported) -> Result<T, String> + Sync,
+) -> Result<Vec<T>, String> {
     let npy = Npy::open(&req.ribbon)?;
     let rgb = npy.view3()?;
     let base_k = rot_k(req.rotate);
@@ -1478,8 +1527,9 @@ pub fn export_frames(env: &Env, req: &ExportRequest, progress: Option<Progress>)
     let roll = req.roll_rows(rgb.len_of(Axis(0))).map(|r| row_views(rgb, &r));
     let renderer = Renderer::new(env, req, &crops, roll.as_deref(), progress)?;
 
-    let clean = |i: usize, part: ArrayView3<u16>| -> Result<Array3<u16>, String> {
-        let Some(ir_rib) = &ir_rib else { return Ok(part.to_owned()) };
+    // frame `i` with its dust removed (when there is an IR plane), None without
+    let clean = |i: usize, part: ArrayView3<u16>| -> Result<Option<Array3<u16>>, String> {
+        let Some(ir_rib) = &ir_rib else { return Ok(None) };
         let (a, b) = frame_rows[i];
         let ir = ir_rib.slice(s![a..b, ..]);
         let (out, mask) = if use_dice {
@@ -1489,32 +1539,26 @@ pub fn export_frames(env: &Env, req: &ExportRequest, progress: Option<Progress>)
         };
         let pct = 100.0 * mask.iter().filter(|&&m| m).count() as f64 / mask.len().max(1) as f64;
         eprintln!("ICE frame {} ({}): {pct:.2}% rebuilt", i + 1, if use_dice { "OEM" } else { "ours" });
-        Ok(out)
+        Ok(Some(out))
     };
 
-    let render = |i: usize| -> Result<FrameFiles, String> {
-        let cleaned = clean(i, crops[i])?;
+    let render = |i: usize| -> Result<T, String> {
         let orient = req.orient.as_ref().and_then(|o| o.get(i).copied()).unwrap_or_default();
-        let part = orient.apply(cleaned.view(), base_k).as_standard_layout().into_owned();
+        // one copy of the frame: turned straight from the ribbon (or from the cleaned frame)
+        let part = match clean(i, crops[i])? {
+            Some(cleaned) => orient.apply(cleaned.view(), base_k).as_standard_layout().into_owned(),
+            None => orient.apply(crops[i], base_k).as_standard_layout().into_owned(),
+        };
         let adj = req.adjustments.as_ref().and_then(|a| a.get(i).copied().flatten());
         let (pos, rendered) = renderer.render(i, part.view(), adj.as_ref())?;
-
-        let k = i + 1;
-        let files = FrameFiles {
-            index: k,
-            raw_tiff: env.work_dir.join(format!("frame_{k:02}_raw.tif")),
-            tiff: env.work_dir.join(format!("frame_{k:02}.tif")),
-            jpg: env.work_dir.join(format!("frame_{k:02}.jpg")),
-            thumb: env.work_dir.join(format!("thumb_{k:02}.jpg")),
+        save(&Exported {
+            index: i + 1,
+            negative: part.view(),
+            positive: pos.picture(),
+            rendered: rendered.view(),
             sheet_turn: orient.sheet_turn(),
-        };
-        let dx = req.dx_film.as_ref();
-        // raw negative (uninverted, 16-bit), for inverting in another tool
-        output::write_tiff16(&files.raw_tiff, &Picture16::Rgb(part.view()), dx)?;
-        output::write_tiff16(&files.tiff, &pos.picture(), dx)?;
-        output::write_jpeg(&files.jpg, rendered.view(), 92, dx)?;
-        output::write_jpeg(&files.thumb, output::thumbnail(rendered.view()).view(), 85, None)?;
-        Ok(files)
+            dx: req.dx_film.as_ref(),
+        })
     };
 
     let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
@@ -1523,7 +1567,7 @@ pub fn export_frames(env: &Env, req: &ExportRequest, progress: Option<Progress>)
     emit(progress, &format!("Exporting {n} frames{what}"), 0.0);
     let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().map_err(|e| e.to_string())?;
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<Result<FrameFiles, String>> = pool.install(|| {
+    let results: Vec<Result<T, String>> = pool.install(|| {
         use rayon::prelude::*;
         (0..n)
             .into_par_iter()
@@ -1912,6 +1956,7 @@ mod tests {
             falloff: None,
             nra: None,
             psi3_ebp: false,
+            ebp_noise: true,
             black_point: false,
         }
     }
