@@ -26,7 +26,7 @@ const _siteId = String.fromEnvironment('PAKON_RYBBIT_SITE_ID');
 const _domain = String.fromEnvironment('PAKON_RYBBIT_DOMAIN');
 // the app's version on Windows, where there is no Info.plist: tool/windows/build.sh sets it from pubspec.yaml
 const _windowsVersion = String.fromEnvironment('PAKON_VERSION');
-const pages = ['open', 'frames', 'adjust', 'export'];
+const pages = ['open', 'frames', 'adjust', 'export', 'settings'];
 
 final telemetry = Telemetry();
 
