@@ -1,4 +1,4 @@
-// pakon-film app icon: a strip of 35 mm film on a light box, cut by one diagonal.
+// pakon-invert app icon: a strip of 35 mm film on a light box, cut by one diagonal.
 // Left of the cut it is a colour negative (orange base, inverted scene); right of it the same scene positive.
 // Usage: swift tool/app_icon.swift icon.png, then sips -z N N into macos/Runner/Assets.xcassets/AppIcon.appiconset
 import AppKit

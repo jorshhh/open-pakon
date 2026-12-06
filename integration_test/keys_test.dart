@@ -6,8 +6,8 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
-import 'package:pakon_film/main.dart';
-import 'package:pakon_film/src/roll.dart';
+import 'package:pakon_invert/main.dart';
+import 'package:pakon_invert/src/roll.dart';
 
 const raws = String.fromEnvironment('RAWS');
 const work = String.fromEnvironment('WORK');
@@ -22,7 +22,7 @@ void main() {
     if (old.existsSync()) old.deleteSync();
     final roll = Roll(sessionDir: '$work/session');
     await tester.runAsync(() => roll.open(raws));
-    await tester.pumpWidget(PakonFilm(roll: roll));
+    await tester.pumpWidget(PakonInvert(roll: roll));
     await tester.pump();
 
     Future<void> key(LogicalKeyboardKey k, {List<LogicalKeyboardKey> held = const []}) async {

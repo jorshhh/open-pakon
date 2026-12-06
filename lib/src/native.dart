@@ -1,6 +1,6 @@
 // The Rust library (native/src/lib.rs) through dart:ffi. Its calls block, so each runs in a short-lived
 // isolate; progress comes back to this isolate through a listener callback.
-@DefaultAsset('package:pakon_film/pakon_film.dart')
+@DefaultAsset('package:pakon_invert/pakon_invert.dart')
 library;
 
 import 'dart:convert';
@@ -114,9 +114,21 @@ String workDir() {
       ? override
       : Platform.isWindows
           ? '${Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path}\\pakon-film\\work'
-          : '${Platform.environment['HOME']}/Library/Caches/pakon-film/work');
+          : '${Platform.environment['HOME']}/Library/Caches/pakon-invert/work');
   dir.createSync(recursive: true);
   return dir.path;
+}
+
+/// Delete the files in the work folder: a roll's decoded scans and ribbon (several GB), left by a roll that
+/// was open when the app last quit or crashed. Its folders, if any, stay. Call it with no roll open.
+void clearWork() {
+  try {
+    for (final f in Directory(workDir()).listSync()) {
+      if (f is File) f.deleteSync();
+    }
+  } on FileSystemException {
+    // a file still in use or already gone: the next open clears it
+  }
 }
 
 /// Open the folder of raws [folder]: each scan decoded and its picture found. `scans`: each `name`, `w`,

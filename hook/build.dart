@@ -1,5 +1,5 @@
 // Builds the Rust library (native/, over crates/pakon-folder and ../pakon-macos's pakon-roll) with cargo and bundles it as the
-// app's code asset `package:pakon_film/pakon_film.dart`.
+// app's code asset `package:pakon_invert/pakon_invert.dart`.
 import 'dart:io';
 
 import 'package:code_assets/code_assets.dart';
@@ -23,11 +23,11 @@ void main(List<String> args) async {
     } else if (code.targetOS == OS.windows) {
       lib = await _cargoWindows(code, native, targetDir);
     } else {
-      throw UnsupportedError('pakon_film builds for macOS and Windows only (asked for ${code.targetOS})');
+      throw UnsupportedError('pakon_invert builds for macOS and Windows only (asked for ${code.targetOS})');
     }
     output.assets.code.add(CodeAsset(
       package: input.packageName,
-      name: 'pakon_film.dart',
+      name: 'pakon_invert.dart',
       linkMode: DynamicLoadingBundled(),
       file: lib,
     ));
@@ -76,7 +76,7 @@ Future<Uri> _cargoMac(CodeConfig code, Uri native, Uri targetDir) async {
     'MACOSX_DEPLOYMENT_TARGET': code.macOS.deploymentVersion.major.toString(),
     if (sdk.exitCode == 0) 'SDKROOT': (sdk.stdout as String).trim(),
   });
-  return targetDir.resolve('$target/release/libpakon_film.dylib');
+  return targetDir.resolve('$target/release/libpakon_invert.dylib');
 }
 
 /// On Windows, with Visual Studio's C++ tools, CMake and LLVM (bindgen) installed: the MSVC target.
@@ -90,8 +90,8 @@ Future<Uri> _cargoWindows(CodeConfig code, Uri native, Uri targetDir) async {
   final path = ['$profile\\.cargo\\bin', Platform.environment['PATH'] ?? ''].join(';');
   await _run(native, ['build', '--release', '--lib', '--target', target, '--target-dir', targetDir.toFilePath()], {
     'PATH': path,
-    // the C runtime linked in: pakon_film.dll needs no VC++ redistributable of its own
+    // the C runtime linked in: pakon_invert.dll needs no VC++ redistributable of its own
     'RUSTFLAGS': '-C target-feature=+crt-static',
   });
-  return targetDir.resolve('$target/release/pakon_film.dll');
+  return targetDir.resolve('$target/release/pakon_invert.dll');
 }

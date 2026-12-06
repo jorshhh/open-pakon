@@ -11,10 +11,10 @@
 # packaging/windows/build.sh does for the Rust app:
 #
 #   here, with Flutter:  the assets (`flutter build bundle`; Linux's are Windows's: same shaders) and the
-#                        Dart kernel (Flutter's frontend server, for Windows, with pakon_film.dll as the
+#                        Dart kernel (Flutter's frontend server, for Windows, with pakon_invert.dll as the
 #                        library behind native.dart's @Native functions)
 #   in Docker (Dockerfile here: MinGW, Wine, Rust's x86_64-pc-windows-gnu, NSIS):
-#     pakon_film.dll     native/ and ../pakon-macos's crates, cross-compiled with MinGW, linked statically
+#     pakon_invert.dll     native/ and ../pakon-macos's crates, cross-compiled with MinGW, linked statically
 #     data/app.so        the kernel compiled ahead of time by Flutter's own gen_snapshot.exe, under Wine
 #     Pakon Film.exe     windows/runner, Flutter's C++ wrapper and the file_selector_windows plugin, built
 #                        with MinGW against Flutter's prebuilt flutter_windows.dll
@@ -60,7 +60,7 @@ if [ "${1:-}" != --inside ]; then
     flutter build bundle --release --target-platform linux-x64 --asset-dir "$OUT/flutter_assets" >/dev/null
     rm -rf "$OUT/flutter_assets/native_assets"
     # where the engine finds the code asset native.dart names: beside the .exe
-    NATIVE='{"format-version":[1,0,0],"native-assets":{"windows_x64":{"package:pakon_film/pakon_film.dart":["absolute","pakon_film.dll"]}}}'
+    NATIVE='{"format-version":[1,0,0],"native-assets":{"windows_x64":{"package:pakon_invert/pakon_invert.dart":["absolute","pakon_invert.dll"]}}}'
     printf '%s' "$NATIVE" > "$OUT/flutter_assets/NativeAssetsManifest.json"
     printf '%s' "$NATIVE" > "$OUT/native_assets.json"
 
@@ -77,7 +77,7 @@ if [ "${1:-}" != --inside ]; then
         --source "file://$REGISTRANT" --source package:flutter/src/dart_plugin_registrant.dart \
         "-Dflutter.dart_plugin_registrant=file://$REGISTRANT" \
         --native-assets "$OUT/native_assets.json" --verbosity=error \
-        package:pakon_film/main.dart >/dev/null
+        package:pakon_invert/main.dart >/dev/null
     [ -s "$OUT/app.dill" ] || { echo "the kernel was not written" >&2; exit 1; }
 
     step "Flutter's Windows engine ($ENGINE)"
@@ -121,7 +121,7 @@ CXX=x86_64-w64-mingw32-g++-posix
 STAGE="$DIST/stage/$NAME"
 rm -rf "$DIST/stage" && mkdir -p "$STAGE/data"
 
-step "pakon_film.dll ($TRIPLE)"
+step "pakon_invert.dll ($TRIPLE)"
 # Unicorn's build script links pthread as a DLL: a folder searched first whose "import library" is the
 # static libwinpthread.a, so the DLL needs no libwinpthread-1.dll (as open-pakon's build.sh)
 STATIC="$OUT/static-libs"
@@ -130,9 +130,9 @@ cp "$("$CC" -print-file-name=libwinpthread.a)" "$STATIC/libpthread.dll.a"
 cp "$STATIC/libpthread.dll.a" "$STATIC/libpthread.a"
 CARGO_TARGET_DIR="$OUT/target" CC_x86_64_pc_windows_gnu="$CC" CXX_x86_64_pc_windows_gnu="$CXX" \
     BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="-I$("$CC" -print-file-name=include) --sysroot=/usr/x86_64-w64-mingw32" \
-    cargo rustc --release --locked -p pakon_film --lib --crate-type cdylib --target "$TRIPLE" \
+    cargo rustc --release --locked -p pakon_invert --lib --crate-type cdylib --target "$TRIPLE" \
     -- -L "native=$STATIC" -C target-feature=+crt-static
-x86_64-w64-mingw32-strip -o "$STAGE/pakon_film.dll" "$OUT/target/$TRIPLE/release/pakon_film.dll"
+x86_64-w64-mingw32-strip -o "$STAGE/pakon_invert.dll" "$OUT/target/$TRIPLE/release/pakon_invert.dll"
 
 step "data/app.so (gen_snapshot.exe under Wine)"
 # Wine's own 32-bit noise ("rosetta error", syswow64) is harmless; it wants a prefix it owns
@@ -178,7 +178,7 @@ cp "$ENG/icudtl.dat" "$STAGE/data/"
 cp -R "$OUT/flutter_assets" "$STAGE/data/"
 cp "$REPO/windows/runner/resources/app_icon.ico" "$DIST/stage/app_icon.ico"
 # only Windows' own DLLs, and the two beside them
-for f in "$STAGE/$NAME.exe" "$STAGE/pakon_film.dll"; do
+for f in "$STAGE/$NAME.exe" "$STAGE/pakon_invert.dll"; do
     BAD="$(x86_64-w64-mingw32-objdump -p "$f" | sed -n 's/^\s*DLL Name: //p' \
         | grep -v -i -E '^(kernel32|user32|gdi32|advapi32|shell32|shlwapi|ole32|oleaut32|comdlg32|dwmapi|ws2_32|bcrypt|bcryptprimitives|ntdll|userenv|msvcrt|api-ms-win-[a-z0-9-]*|flutter_windows)\.dll$' || true)"
     [ -z "$BAD" ] || { echo "$(basename "$f") needs DLLs Windows does not have:" $BAD >&2; exit 1; }

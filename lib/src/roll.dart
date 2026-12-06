@@ -10,6 +10,7 @@ import 'package:flutter/foundation.dart';
 
 import 'edit.dart';
 import 'native.dart' as native;
+import 'telemetry.dart';
 
 enum Step { open, frames, adjust, export }
 
@@ -144,6 +145,7 @@ class Roll extends ChangeNotifier {
   Future<void> open(String path) async {
     error = note = null;
     _busy('Opening ${native.baseName(path)}', 'Reading the raws', 0);
+    final clock = Stopwatch()..start();
     try {
       final r = await native.openFolder(path, _progress);
       folder = path;
@@ -168,8 +170,15 @@ class Roll extends ChangeNotifier {
       step = Step.frames;
       _saved = null;
       await _restore();
+      telemetry.private = [path, for (final s in scans) s.name];
+      telemetry.event('open_done', {
+        'frames': scans.length,
+        'raw': ({for (final s in scans) s.name.split('.').last.toUpperCase()}.toList()..sort()).join(','),
+        'seconds': clock.elapsed.inSeconds,
+      });
     } on native.PakonError catch (e) {
       error = e.message;
+      telemetry.error('OpenFailed', e.message);
     } finally {
       busy = null;
       notifyListeners();
@@ -199,6 +208,7 @@ class Roll extends ChangeNotifier {
   Future<bool> _cut() async {
     error = note = null;
     _busy('Cutting ${scans.length} frames', 'Framing', 0);
+    final clock = Stopwatch()..start();
     try {
       final r = await native.frame([for (final b in boxes) [b.rect.left, b.rect.top, b.rect.right, b.rect.bottom, b.angle]], engine, _progress);
       final auto = [for (final f in r['frames'] as List) f['rotate'] as int];
@@ -209,9 +219,11 @@ class Roll extends ChangeNotifier {
       _cutWith = List.of(boxes);
       _engines(r);
       _newRenders();
+      telemetry.event('cut_done', {'frames': scans.length, 'turned': boxes.where((b) => b.angle != 0).length, 'seconds': clock.elapsed.inSeconds});
       return true;
     } on native.PakonError catch (e) {
       error = e.message;
+      telemetry.error('CutFailed', e.message);
       return false;
     } finally {
       busy = null;
@@ -357,8 +369,10 @@ class Roll extends ChangeNotifier {
       engine = r['engine'] as String;
       adjustable = r['adjustable'] as bool;
       _newRenders();
+      telemetry.event('engine', {'engine': engine});
     } on native.PakonError catch (e) {
       error = e.message;
+      telemetry.error('Error', 'engine $id: ${e.message}');
     } finally {
       busy = null;
       notifyListeners();
@@ -373,8 +387,10 @@ class Roll extends ChangeNotifier {
       await native.setColourLock(on);
       colourLock = on;
       _newRenders();
+      telemetry.event('colour_lock', {'on': on});
     } on native.PakonError catch (e) {
       error = e.message;
+      telemetry.error('Error', 'colour lock: ${e.message}');
     } finally {
       notifyListeners();
     }
@@ -467,6 +483,7 @@ class Roll extends ChangeNotifier {
       if (r['at_limit'] == true) note = 'A colour slider reached its end: the spot is as grey as the sliders go.';
     } on native.PakonError catch (err) {
       error = err.message;
+      telemetry.error('Error', 'white balance pick: ${err.message}');
     } finally {
       pickBusy = false;
       notifyListeners();
@@ -560,6 +577,7 @@ class Roll extends ChangeNotifier {
     exported = null;
     final list = checked.toList()..sort();
     _busy('Exporting ${list.length} frame${list.length == 1 ? '' : 's'}', 'Scene balance', 0);
+    final clock = Stopwatch()..start();
     try {
       final r = await native.export({
         'out': out,
@@ -569,8 +587,19 @@ class Roll extends ChangeNotifier {
         'formats': formats.toList(),
       }, _progress);
       exported = (r['folder'] as String, r['count'] as int);
+      telemetry.event('export_done', {
+        'frames': list.length,
+        'of': scans.length,
+        'formats': (formats.toList()..sort()).join(','),
+        'engine': engine,
+        'colour_lock': colourLock,
+        'sharpen': adjustable ? sharpen : 'off',
+        'adjusted': edits.where((e) => e.hasColour).length,
+        'seconds': clock.elapsed.inSeconds,
+      });
     } on native.PakonError catch (e) {
       error = e.message;
+      telemetry.error('ExportFailed', e.message);
     } finally {
       busy = null;
       notifyListeners();
@@ -635,6 +664,7 @@ class Roll extends ChangeNotifier {
       _saved = text;
     } on FileSystemException catch (e) {
       error = 'Could not save the session: ${e.message} (${e.path})';
+      telemetry.error('SessionNotSaved', '${e.message} (${e.path}) ${e.osError ?? ''}');
     }
   }
 

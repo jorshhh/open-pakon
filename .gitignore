@@ -54,6 +54,8 @@ app.*.map.json
 # Copied from ../pakon-macos by tool/sync_resources.sh
 /assets/pakon/
 
-# Release builds and their private settings
+# notarized DMGs (tool/notarize.sh)
 /dist/
-release.env
+
+# release-only build settings (Rybbit); see release.env.example
+/release.env

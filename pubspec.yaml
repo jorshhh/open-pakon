@@ -1,4 +1,4 @@
-name: pakon_film
+name: pakon_invert
 description: "Open a folder of camera or scanner raws of film negatives, invert them with the Pakon colour engine, adjust, export."
 publish_to: 'none'
 version: 0.1.0+1

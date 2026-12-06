@@ -8,8 +8,8 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:integration_test/integration_test.dart';
-import 'package:pakon_film/main.dart';
-import 'package:pakon_film/src/roll.dart';
+import 'package:pakon_invert/main.dart';
+import 'package:pakon_invert/src/roll.dart';
 
 const raws = String.fromEnvironment('RAWS');
 const out = String.fromEnvironment('OUT');
@@ -26,7 +26,7 @@ void main() {
     tester.view.devicePixelRatio = 2;
     final key = GlobalKey();
     final roll = Roll(sessionDir: '$out/session');
-    await tester.pumpWidget(RepaintBoundary(key: key, child: PakonFilm(roll: roll)));
+    await tester.pumpWidget(RepaintBoundary(key: key, child: PakonInvert(roll: roll)));
 
     Future<void> settle([int ms = 2500]) async {
       for (var t = 0; t < ms; t += 250) {

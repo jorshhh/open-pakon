@@ -2,7 +2,7 @@
 import 'package:flutter/gestures.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:pakon_film/src/ui/common.dart';
+import 'package:pakon_invert/src/ui/common.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 Widget _app(Widget child) => ShadApp(

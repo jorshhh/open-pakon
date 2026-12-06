@@ -7,10 +7,17 @@ import 'package:shadcn_ui/shadcn_ui.dart';
 
 import 'src/native.dart' as native;
 import 'src/roll.dart';
+import 'src/telemetry.dart';
 import 'src/ui/common.dart';
+import 'src/ui/reports.dart';
 import 'src/ui/steps.dart';
 
-void main() => runApp(const PakonFilm());
+void main() {
+  // what the last run left in the work folder (a crash, a forced quit): no roll is open yet
+  native.clearWork();
+  telemetry.start();
+  runApp(const PakonInvert());
+}
 
 /// Zinc, dark: near-black surfaces, hairline borders, white for what is primary.
 final _theme = ShadThemeData(
@@ -19,8 +26,8 @@ final _theme = ShadThemeData(
   radius: BorderRadius.circular(8),
 );
 
-class PakonFilm extends StatelessWidget {
-  const PakonFilm({super.key, this.roll});
+class PakonInvert extends StatelessWidget {
+  const PakonInvert({super.key, this.roll});
 
   /// The roll to show (tests); else a new one.
   final Roll? roll;
@@ -28,7 +35,7 @@ class PakonFilm extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return ShadApp(
-      title: 'Pakon Film',
+      title: 'Pakon Invert',
       theme: _theme,
       darkTheme: _theme,
       home: Shell(roll: roll),
@@ -46,11 +53,14 @@ class Shell extends StatefulWidget {
 class _ShellState extends State<Shell> {
   late final Roll roll = widget.roll ?? Roll();
   String? _shownError, _shownNote;
+  Step? _shownStep;
 
-  /// Quitting writes the session file first (it is otherwise written a moment after each change).
+  /// Quitting writes the session file first (it is otherwise written a moment after each change), then closes
+  /// the roll, which deletes its files in the work folder.
   late final _life = AppLifecycleListener(
     onExitRequested: () async {
       roll.saveSession();
+      native.close();
       return AppExitResponse.exit;
     },
   );
@@ -60,6 +70,8 @@ class _ShellState extends State<Shell> {
     super.initState();
     roll.addListener(_onRoll);
     _life;
+    _shownStep = Step.open;
+    telemetry.pageview('open');
     // development: `flutter run --dart-define=OPEN=/path/to/raws` opens that folder at start
     const open = String.fromEnvironment('OPEN');
     if (open.isNotEmpty) roll.open(open);
@@ -77,6 +89,11 @@ class _ShellState extends State<Shell> {
       _shownError = roll.error;
       ShadToaster.of(context)
           .show(ShadToast.destructive(title: const Text('Something went wrong'), description: Text(roll.error!), duration: const Duration(seconds: 8)));
+    }
+    final at = roll.isOpen ? roll.step : Step.open;
+    if (at != _shownStep) {
+      _shownStep = at;
+      telemetry.pageview(at.name);
     }
     if (roll.note != null && roll.note != _shownNote) {
       _shownNote = roll.note;
@@ -121,6 +138,7 @@ class _ShellState extends State<Shell> {
               _StepTabs(roll: roll),
             ],
           ),
+          const ConsentPrompt(),
           if (roll.busy case final b?) ...[
             const ModalBarrier(dismissible: false, color: Color(0xA0000000)),
             Center(
@@ -160,7 +178,7 @@ class _TopBar extends StatelessWidget {
         children: [
           Icon(LucideIcons.aperture, size: 18, color: cs.foreground),
           const SizedBox(width: 8),
-          Text('Pakon Film', style: theme.textTheme.small.copyWith(fontWeight: FontWeight.w600)),
+          Text('Pakon Invert', style: theme.textTheme.small.copyWith(fontWeight: FontWeight.w600)),
           Expanded(
             child: roll.folder == null
                 ? const SizedBox()
@@ -191,6 +209,7 @@ class _TopBar extends StatelessWidget {
               onPressed: () => pickFolder(roll),
               child: const Text('Open folder'),
             ),
+          const ReportsMenu(),
         ],
       ),
     );
