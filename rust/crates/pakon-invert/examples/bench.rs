@@ -21,6 +21,7 @@ fn take(p: *mut c_char) -> String {
     s
 }
 
+#[cfg(target_os = "macos")]
 #[repr(C)]
 #[derive(Default)]
 struct RusageInfoV2 {
@@ -45,15 +46,23 @@ struct RusageInfoV2 {
     diskio_byteswritten: u64,
 }
 
+#[cfg(target_os = "macos")]
 extern "C" {
     fn proc_pid_rusage(pid: i32, flavor: i32, buffer: *mut RusageInfoV2) -> i32;
 }
 
 /// (footprint, resident, bytes written) of this process.
+#[cfg(target_os = "macos")]
 fn usage() -> (u64, u64, u64) {
     let mut r = RusageInfoV2::default();
     unsafe { proc_pid_rusage(std::process::id() as i32, 2, &mut r) };
     (r.phys_footprint, r.resident_size, r.diskio_byteswritten)
+}
+
+/// Measured on macOS only: elsewhere the memory columns read 0.
+#[cfg(not(target_os = "macos"))]
+fn usage() -> (u64, u64, u64) {
+    (0, 0, 0)
 }
 
 fn dir_size(p: &Path) -> u64 {
