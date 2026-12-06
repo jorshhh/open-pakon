@@ -8,7 +8,8 @@
 # with the Mac feed's key (Sparkle's sign_update, so it runs on a Mac),
 # for 64-bit Windows, run as `/S /UPDATE` (installer.nsi: silent, waits for
 # the app to quit, starts the new one), with the release notes as Markdown.
-# PAKON_DOWNLOAD_BASE replaces the download URL (a test).
+# PAKON_DOWNLOAD_BASE replaces the download URL (a test; Pakon Invert's
+# releases repository), PAKON_APPCAST_TITLE the app's name (Pakon).
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 [ $# -eq 4 ] || { echo "usage: appcast.sh VERSION SETUP.exe NOTES.md OUT.xml" >&2; exit 1; }
@@ -20,15 +21,16 @@ BIN="$("$HERE/../macos/sparkle.sh")/bin"
 ENC="$(printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | "$BIN/sign_update" --ed-key-file - "$SETUP")"
 [[ "$ENC" == sparkle:edSignature=* ]] || { echo "sign_update: $ENC" >&2; exit 1; }
 URL="${PAKON_DOWNLOAD_BASE:-https://github.com/jorshhh/open-pakon/releases/download}/v$VERSION/$(basename "$SETUP")"
+TITLE="${PAKON_APPCAST_TITLE:-Pakon}"
 DATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
 {
     cat <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">
 <channel>
-<title>Pakon</title>
+<title>$TITLE</title>
 <item>
-<title>Pakon $VERSION</title>
+<title>$TITLE $VERSION</title>
 <pubDate>$DATE</pubDate>
 <sparkle:version>$VERSION</sparkle:version>
 <sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>
