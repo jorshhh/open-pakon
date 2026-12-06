@@ -521,6 +521,7 @@ fn export_workers(frame_px: usize) -> usize {
 }
 
 /// Physical memory in bytes.
+#[cfg(target_os = "macos")]
 fn total_ram() -> Option<u64> {
     extern "C" {
         fn sysctlbyname(name: *const c_char, old: *mut std::ffi::c_void, oldlen: *mut usize, new: *mut std::ffi::c_void, newlen: usize) -> i32;
@@ -529,6 +530,33 @@ fn total_ram() -> Option<u64> {
     // SAFETY: a NUL-terminated name, and a u64 with its size for the answer.
     let r = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&mut v as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
     (r == 0 && v > 0).then_some(v)
+}
+
+/// Physical memory in bytes.
+#[cfg(windows)]
+fn total_ram() -> Option<u64> {
+    // MEMORYSTATUSEX
+    #[repr(C)]
+    struct Status {
+        length: u32,
+        load: u32,
+        total_phys: u64,
+        rest: [u64; 6],
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
+    }
+    let mut s = Status { length: std::mem::size_of::<Status>() as u32, load: 0, total_phys: 0, rest: [0; 6] };
+    // SAFETY: a MEMORYSTATUSEX with its length set, as the call asks.
+    let ok = unsafe { GlobalMemoryStatusEx(&mut s) };
+    (ok != 0 && s.total_phys > 0).then_some(s.total_phys)
+}
+
+/// Physical memory in bytes: not known here (two exports at once).
+#[cfg(not(any(target_os = "macos", windows)))]
+fn total_ram() -> Option<u64> {
+    None
 }
 
 /// One colour balance for the whole roll (`on`), or each frame its own (the scene balance's colour; each

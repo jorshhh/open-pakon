@@ -12,6 +12,11 @@ class MainFlutterWindow: NSWindow {
 
     RegisterGeneratedPlugins(registry: flutterViewController)
 
+    // in-place updates (Sparkle, AppDelegate.swift), once the app menu is there
+    NotificationCenter.default.addObserver(
+      forName: NSApplication.didFinishLaunchingNotification, object: nil, queue: .main
+    ) { _ in Updater.start() }
+
     super.awakeFromNib()
   }
 }

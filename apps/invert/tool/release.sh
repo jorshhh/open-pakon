@@ -14,7 +14,12 @@ if [ -f release.env ]; then
     fi
 fi
 [ ${#define[@]} -gt 0 ] || echo "reports: off (no release.env with PAKON_RYBBIT_URL / _SITE_ID / _DOMAIN)"
+# the version: INVERT_VERSION (the release workflow, from the tag), else pubspec.yaml's. Sparkle compares the
+# feed's version with CFBundleVersion, so that is the version too, not pubspec's build number
+version="${INVERT_VERSION:-$(sed -n 's/^version: *//p' pubspec.yaml)}"
+version="${version%%+*}"
+echo "version: $version"
 # a stale bundle keeps its old signature parts: start the app from scratch
 rm -rf "build/macos/Build/Products/Release/Pakon Invert.app"
-flutter build macos --release ${define[@]+"${define[@]}"}
+flutter build macos --release --build-name "$version" --build-number "$version" ${define[@]+"${define[@]}"}
 [ "${NOTARIZE:-1}" = 0 ] || ./tool/notarize.sh

@@ -25,6 +25,11 @@
 #
 # INVERT_VERSION (e.g. 0.2.0) overrides pubspec.yaml's version: the release workflow sets it from the tag.
 #
+# In-place updates (WinSparkle, windows/runner/updater.cpp): WinSparkle.dll goes beside the .exe (the
+# repository's packaging/windows/winsparkle.sh, pinned), and the feed (the releases repository's latest
+# appcast-windows.xml) and its key (packaging/macos/sparkle-public-key) are compiled in. INVERT_SPARKLE_FEED
+# and INVERT_SPARKLE_PUBLIC_KEY replace them (a test).
+#
 # The installer is not signed, so SmartScreen warns the first time ("More info", then "Run anyway").
 set -euo pipefail
 
@@ -115,9 +120,9 @@ if [ "${1:-}" != --inside ]; then
     # the C++ of each Windows plugin windows/flutter/generated_plugin_registrant.cc registers
     rm -rf "$OUT/plugins" && mkdir -p "$OUT/plugins"
     for p in $(sed -n 's/^#include <\([a-z_]*\)\/.*/\1/p' "$REPO/windows/flutter/generated_plugin_registrant.cc"); do
-        ROOT="$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(next(x["rootUri"] for x in c["packages"] if x["name"]==sys.argv[2]))' \
+        PLUGIN="$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print(next(x["rootUri"] for x in c["packages"] if x["name"]==sys.argv[2]))' \
             "$REPO/.dart_tool/package_config.json" "$p")"
-        cp -R "${ROOT#file://}/windows" "$OUT/plugins/$p"
+        cp -R "${PLUGIN#file://}/windows" "$OUT/plugins/$p"
     done
 
     step "the rest in Docker"
@@ -125,7 +130,8 @@ if [ "${1:-}" != --inside ]; then
     mkdir -p "$OUT/cargo-registry" "$DIST"
     exec docker run --rm --platform linux/amd64 -u "$(id -u):$(id -g)" -e HOME=/tmp -e ENGINE="$ENGINE" \
         -v "$OUT/cargo-registry:/usr/local/cargo/registry" \
-        -e INVERT_VERSION="${INVERT_VERSION:-}" -v "$ROOT:$ROOT" -w "$REPO" "$IMAGE" "$HERE/build.sh" --inside
+        -e INVERT_VERSION="${INVERT_VERSION:-}" -e INVERT_SPARKLE_FEED="${INVERT_SPARKLE_FEED:-}" \
+        -e INVERT_SPARKLE_PUBLIC_KEY="${INVERT_SPARKLE_PUBLIC_KEY:-}" -v "$ROOT:$ROOT" -w "$REPO" "$IMAGE" "$HERE/build.sh" --inside
 fi
 
 # ---- in Docker ----
@@ -163,6 +169,10 @@ OBJ="$OUT/obj"; rm -rf "$OBJ"; mkdir -p "$OBJ"
 sed -i '/^_COM_SMARTPTR_TYPEDEF(IFileDialog, IID_IFileDialog);$/d' "$OUT/plugins/file_selector_windows/file_selector_plugin.cpp"
 FLAGS=(-std=c++17 -O2 -DUNICODE -D_UNICODE -DNOMINMAX -DFLUTTER_PLUGIN_IMPL -D_HAS_EXCEPTIONS=1
        -I"$ENG" -I"$W/include" -I"$W/include/flutter" -I"$REPO/windows")
+FEED="${INVERT_SPARKLE_FEED:-https://github.com/jorshhh/open-pakon-invert/releases/latest/download/appcast-windows.xml}"
+KEY="$(echo "${INVERT_SPARKLE_PUBLIC_KEY:-$(cat "$ROOT/packaging/macos/sparkle-public-key")}" | tr -d '[:space:]')"
+echo "updates: WinSparkle, $FEED"
+FLAGS+=(-DINVERT_FEED="\"$FEED\"" -DINVERT_SPARKLE_KEY="\"$KEY\"" -DINVERT_VERSION="\"$VERSION\"")
 VER=(-DFLUTTER_VERSION_MAJOR="$MAJOR" -DFLUTTER_VERSION_MINOR="$MINOR" -DFLUTTER_VERSION_PATCH="$PATCH"
      -DFLUTTER_VERSION_BUILD="$BUILD")
 SRC=("$REPO"/windows/runner/*.cpp "$REPO/windows/flutter/generated_plugin_registrant.cc"
@@ -188,6 +198,8 @@ x86_64-w64-mingw32-strip "$STAGE/$NAME.exe"
 
 step "the app folder"
 cp "$ENG/flutter_windows.dll" "$STAGE/"
+# in-place updates: loaded at run time by windows/runner/updater.cpp
+cp "$("$ROOT/packaging/windows/winsparkle.sh" "$OUT/winsparkle")" "$STAGE/WinSparkle.dll"
 cp "$ENG/icudtl.dat" "$STAGE/data/"
 cp -R "$OUT/flutter_assets" "$STAGE/data/"
 cp "$REPO/windows/runner/resources/app_icon.ico" "$DIST/stage/app_icon.ico"

@@ -1,8 +1,9 @@
 # Pakon Invert — status
 
-Last updated 2026-12-04. macOS only. A standalone Flutter app that inverts a folder of colour-negative
-raws (camera photos of film, or other scanners' raw DNGs) with the Pakon colour engine from
-`../pakon-macos` (`pakon-roll`).
+Last updated 2026-12-06. macOS and Windows. A Flutter app that inverts a folder of colour-negative raws (camera
+photos of film, or other scanners' raw DNGs) with the Pakon colour engine (`pakon-roll`). It lives in open-pakon
+as `apps/invert` since 2026-12-06 (imported with its history from the openpakon-invert repository's main); its
+releases go to jorshhh/open-pakon-invert.
 
 ## What works
 
@@ -25,36 +26,37 @@ UI: shadcn_ui, zinc dark, following openpakon's page rules:
 
 ## How it is built
 
-- `crates/pakon-folder/`: the folder side, owned by this app: decoding raws (rawler), finding the box and its
+- `rust/crates/pakon-folder/`: the folder side, owned by this app: decoding raws (rawler), finding the box and its
   turn, cutting the boxes into a ribbon, and the roll's `Meta` (preview strip, roll balance) for pakon-roll.
-- `native/`: a Rust cdylib with a JSON C API (`pf_open`, `pf_scan_preview`, `pf_frame`, `pf_set_engine`,
+- `rust/crates/pakon-invert/`: a Rust cdylib with a JSON C API (`pf_open`, `pf_scan_preview`, `pf_frame`, `pf_set_engine`,
   `pf_preview`, `pf_pick_neutral`, `pf_set_colour_lock`, `pf_export`, `pf_close`).
   It uses `pakon-folder` to open and cut, and `pakon-roll` for previews and export.
-- One Cargo workspace at the root (`native`, `crates/pakon-folder`); pakon-roll, pakon-image and pakon-oem come
-  from `../pakon-macos` by path.
+- Both crates are members of the repository's Rust workspace (`rust/Cargo.toml`), beside pakon-roll, pakon-image
+  and pakon-oem.
 - `hook/build.dart`: Flutter's native-assets hook runs cargo. Dart reaches the library through
   `@Native` bindings (`lib/src/native.dart`), and every call runs off the UI isolate.
 - `lib/src/roll.dart`: the app state (boxes, edits, previews cache, export).
 - `lib/src/ui/`: the steps, the box editor, the adjust panel and the filmstrip.
-- `tool/sync_resources.sh`: copies `oem/` and `profiles/` from pakon-macos into `assets/pakon/`.
+- `tool/sync_resources.sh`: copies the repository's `oem/` and `profiles/` into `assets/pakon/`.
+- Releases: `.github/workflows/invert.yml` (macOS DMG, Windows installer and zip, a draft release in
+  jorshhh/open-pakon-invert on an `invert-v*` tag); updates with Sparkle / WinSparkle (README).
 
-## What it needs from pakon-macos
+## What it needs from pakon-roll
 
-The folder code moved out of pakon-roll into `crates/pakon-folder` on 2026-12-04. What the app needs from
-pakon-macos is small and generic, merged to its main on 2026-12-04 (open-pakon #129, which closes #128):
+The folder code moved out of pakon-roll into `pakon-folder` on 2026-12-04. What the app needs from
+pakon-roll is small and generic, merged to its main on 2026-12-04 (open-pakon #129, which closes #128):
 
 - `Env.generic_matrix`: without an EEPROM archive, every engine takes the generic negative matrix
 - `ExportRequest.black_point`, with `pakon_image::output::auto_black_point` doing the work
 - the roll colour lock (`ExportRequest.colour_lock`, `Previewer::set_colour_lock` / `roll_colour`)
 
 openpakon's scans are unchanged: `Env::from_env` turns the matrix flag off, and pakon-web sets the two new
-`ExportRequest` fields to off. rawler is not in pakon-macos. The path dependencies still point at a
-`../pakon-macos` checkout on main; a git rev would pin them. The openpakon UI for folder mode was discarded on 2026-12-04: this
+`ExportRequest` fields to off. Only pakon-folder uses rawler. The openpakon UI for folder mode was discarded on 2026-12-04: this
 app replaces it.
 
 ## Tests
 
-- `cd native && cargo run --release --example smoke|inspect -- <pakon-macos> <raws> <out>`: the C API
+- `cd rust && cargo run --release -p pakon_invert --example smoke|inspect -- <resources> <raws> <out>`: the C API
   end to end. `inspect` writes each scan, each frame, and the frames with one colour for the roll.
 - `flutter test integration_test/roll_test.dart -d macos --dart-define=RAWS=… --dart-define=OUT=…
   --dart-define=WORK=…` (optional `PICK`): open → hand-drawn turned box → cut → picker →
@@ -64,7 +66,7 @@ app replaces it.
   --dart-define=WORK=… [--dart-define=SIZE=1100x720]`: a PNG of every step, for looking at the UI.
 - `flutter test integration_test/keys_test.dart -d macos --dart-define=RAWS=… --dart-define=WORK=…`: Frames' and
   Adjust's keys on a real roll.
-- `cargo test -p pakon-folder`: the turned crop, angle clamping, tilt detection, the turned frame finder.
+- `cd rust && cargo test -p pakon-folder -p pakon_invert`: the turned crop, angle clamping, tilt detection, the turned frame finder.
 - pakon-roll and pakon-image unit tests cover the colour lock and the automatic black point.
 
 Findings on the RAF roll:
@@ -90,9 +92,12 @@ opt-in Rybbit reports like openpakon's (`lib/src/telemetry.dart`, settings from 
 
 ## Not done yet
 
-1. Swap the path dependencies on pakon-macos for a git rev (main at the #129 merge).
-2. Distribution: Developer ID signed and notarized (`tool/release.sh`), app sandbox off (the app reads any
-   folder you pick), no auto-update; Intel builds untested.
+1. Distribution: Developer ID signed and notarized (`tool/release.sh`), app sandbox off (the app reads any
+   folder you pick); Intel builds untested. Auto-update (2026-12-06): a local test showed the Mac app loading
+   Sparkle, reading a signed feed and downloading and verifying the update; installing it was not seen through
+   (an ad hoc build, no window access). Check it with the first two real releases, on both systems.
+2. Pakon planar raws, 16-bit TIFFs and black-and-white film: work in progress on the old repository's
+   `pakon-planar-tiff` branch, not yet brought here.
 3. The Pakon resources (`oem/`, `profiles/`) are bundled: check before a wide public release.
 4. Digital ICE and dust removal: not offered (camera raws have no infrared channel).
 
