@@ -18,7 +18,7 @@ void main() {
   testWidgets('framing keys', (tester) async {
     if (raws.isEmpty) return markTestSkipped('needs --dart-define=RAWS=...');
     // start fresh: a session left by an earlier run would be restored
-    final old = File('$work/session/roll.json');
+    final old = File('$work/session/pakon-invert.json');
     if (old.existsSync()) old.deleteSync();
     final roll = Roll(sessionDir: '$work/session');
     await tester.runAsync(() => roll.open(raws));

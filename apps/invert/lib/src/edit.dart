@@ -51,7 +51,7 @@ class Edit {
         if (flipV) 'flip_v': true,
       };
 
-  /// For the session file (`inversion/roll.json`): the clicks, the turn and mirrors.
+  /// For the session file (`pakon-invert.json`): the clicks, the turn and mirrors.
   Map<String, dynamic> toSession() => {
         if (clicks.isNotEmpty) 'clicks': clicks,
         'rotate': rotate,

@@ -2,7 +2,7 @@
 //! `cargo run --release --example inspect -- REPO FOLDER OUT` (work folder: OUT/work).
 //! Then frames_locked/: the frames with one balance for the roll.
 //! OUT/scans/NN.jpg: each scan whole (quick inversion); OUT/frames/NN.jpg: each frame rendered; scans.json.
-//! When FOLDER has a session (inversion/roll.json), its boxes and turns are used instead of the found ones,
+//! When FOLDER has a session (pakon-invert.json, or an earlier build's inversion/roll.json), its boxes and turns are used instead of the found ones,
 //! and frames_saved/ has each frame with its saved colour edits (with the roll's colour lock as saved).
 //! INSPECT_PX: frames_saved/'s long side (default 900; 6000 for full size). INSPECT_ENGINE: psi3 (default),
 //! psi3premium or psi24.
@@ -42,13 +42,14 @@ fn main() {
         std::fs::write(out.join(format!("scans/{:02}.jpg", i + 1)), jpg).unwrap();
     }
     // the session's boxes and edits, matched to the scans by file name (a scan not in it: found box, no edit)
-    let session: Option<serde_json::Value> = std::fs::read_to_string(std::path::Path::new(&a[1]).join("inversion/roll.json"))
+    let session: Option<serde_json::Value> = std::fs::read_to_string(std::path::Path::new(&a[1]).join("pakon-invert.json"))
+        .or_else(|_| std::fs::read_to_string(std::path::Path::new(&a[1]).join("inversion/roll.json")))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok());
     let saved = |name: &serde_json::Value| -> Option<serde_json::Value> {
         session.as_ref()?["frames"].as_array()?.iter().find(|f| f["raw"] == *name).cloned()
     };
-    println!("session: {}", if session.is_some() { "inversion/roll.json (its boxes)" } else { "none (found boxes)" });
+    println!("session: {}", if session.is_some() { "saved (its boxes)" } else { "none (found boxes)" });
     let boxes: Vec<serde_json::Value> = scans.iter().map(|s| saved(&s["name"]).map_or(s["box"].clone(), |f| f["box"].clone())).collect();
     // the turn: the session's, else what framing found
     let turn = |i: usize, found: &serde_json::Value| saved(&scans[i]["name"]).and_then(|f| f["edit"]["rotate"].as_i64()).unwrap_or(found.as_i64().unwrap_or(0));

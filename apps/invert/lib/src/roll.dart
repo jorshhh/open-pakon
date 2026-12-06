@@ -63,7 +63,7 @@ class Busy {
 const sharpenLevels = ['off', 'low', 'medium', 'high'];
 
 class Roll extends ChangeNotifier {
-  /// [sessionDir]: where the session file goes instead of `inversion/` in the raws folder (tests).
+  /// [sessionDir]: where the session file goes instead of the raws folder (tests).
   Roll({this.sessionDir}) {
     addListener(_saveSoon);
   }
@@ -108,18 +108,16 @@ class Roll extends ChangeNotifier {
   bool picking = false;
   bool pickBusy = false;
 
-  /// Export: where to (null: `positives` beside the raws), and as what (`tiff`, `jpeg`).
+  /// Export: the folder picked (null: none), and as what (`tiff`, `jpeg`).
   String? exportDir;
   Set<String> formats = {'tiff'};
 
   /// The last export: its folder and count.
   (String, int)? exported;
 
-  /// The roll's own folder beside the raws: the session file only.
-  String get inversionDir => sessionDir ?? '$folder/inversion';
-
-  /// Where exports go: their own folder, apart from the session (default `positives` beside the raws).
-  String get exportTo => exportDir ?? '$folder/positives';
+  /// Where exports go (their TIFF/ and JPEG/ folders): a folder named as the raws' folder in the one picked, so
+  /// nothing already there is overwritten; with none picked, the raws' folder itself.
+  String get exportTo => exportDir == null ? folder! : '$exportDir/${native.baseName(folder!)}';
 
   /// Bumped whenever the renders change for the same edit (another cut or engine): names the preview set.
   int generation = 0;
@@ -606,9 +604,12 @@ class Roll extends ChangeNotifier {
     }
   }
 
-  // ── session: inversion/roll.json ──────────────────────────────────────────
+  // ── session: pakon-invert.json beside the raws ────────────────────────────
 
-  String get _sessionFile => '$inversionDir/roll.json';
+  String get _sessionFile => '${sessionDir ?? folder}/pakon-invert.json';
+
+  /// Where earlier builds kept it: read when there is no pakon-invert.json yet.
+  String? get _oldSessionFile => sessionDir == null ? '$folder/inversion/roll.json' : null;
   Timer? _saveTimer;
 
   /// What was last written (or read): nothing is written when it has not changed.
@@ -670,7 +671,8 @@ class Roll extends ChangeNotifier {
 
   /// The boxes, edits and settings from the session file, for the raws that are still there.
   Future<void> _restore() async {
-    final f = File(_sessionFile);
+    var f = File(_sessionFile);
+    if (!f.existsSync() && _oldSessionFile != null) f = File(_oldSessionFile!);
     if (!f.existsSync()) return;
     try {
       final m = jsonDecode(f.readAsStringSync()) as Map<String, dynamic>;

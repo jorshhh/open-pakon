@@ -23,7 +23,7 @@ void main() {
   testWidgets('open, frames, adjust, export', (tester) async {
     if (raws.isEmpty || out.isEmpty) return markTestSkipped('needs --dart-define=RAWS=... and OUT=...');
     // start fresh: a session left by an earlier run would be restored
-    final old = File('$out/session/roll.json');
+    final old = File('$out/session/pakon-invert.json');
     if (old.existsSync()) old.deleteSync();
     final roll = Roll(sessionDir: '$out/session');
     final steps = <String>[];
@@ -92,19 +92,21 @@ void main() {
     await tester.runAsync(() => roll.go(Step.export));
     roll.checked = {0, 1};
     roll.formats = {'tiff', 'jpeg'};
+    expect(roll.exportTo, raws, reason: 'with no folder picked, exports go beside the raws');
     roll.setExportDir('$out/export');
+    expect(roll.exportTo, '$out/export/${native.baseName(raws)}', reason: 'a folder named as the raws\' in the one picked');
     await tester.runAsync(roll.export);
     expect(roll.error, isNull);
     expect(roll.exported!.$2, 2);
     for (final i in [0, 1]) {
       final name = roll.scans[i].name.split('.').first;
-      expect(File('$out/export/TIFF/$name.tif').existsSync(), isTrue);
-      expect(File('$out/export/JPEG/$name.jpg').existsSync(), isTrue);
+      expect(File('${roll.exportTo}/TIFF/$name.tif').existsSync(), isTrue);
+      expect(File('${roll.exportTo}/JPEG/$name.jpg').existsSync(), isTrue);
     }
 
     // Session: written beside the raws (here $out/session), read back when the folder is opened again
     roll.saveSession();
-    expect(File('$out/session/roll.json').existsSync(), isTrue);
+    expect(File('$out/session/pakon-invert.json').existsSync(), isTrue);
     final again = Roll(sessionDir: '$out/session');
     await tester.runAsync(() => again.open(raws));
     expect(again.error, isNull);

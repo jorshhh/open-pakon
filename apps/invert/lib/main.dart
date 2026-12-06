@@ -10,6 +10,7 @@ import 'src/roll.dart';
 import 'src/telemetry.dart';
 import 'src/ui/common.dart';
 import 'src/ui/reports.dart';
+import 'src/ui/settings.dart';
 import 'src/ui/steps.dart';
 
 void main() {
@@ -55,6 +56,21 @@ class _ShellState extends State<Shell> {
   String? _shownError, _shownNote;
   Step? _shownStep;
 
+  /// Settings is showing instead of the roll's step.
+  bool _settings = false;
+
+  void _showSettings(bool on) {
+    if (on == _settings) return;
+    setState(() => _settings = on);
+    telemetry.pageview(on ? 'settings' : (roll.isOpen ? roll.step : Step.open).name);
+  }
+
+  /// A step's tab: out of Settings, then to the step.
+  void _goStep(Step s) {
+    _showSettings(false);
+    roll.go(s);
+  }
+
   /// Quitting writes the session file first (it is otherwise written a moment after each change), then closes
   /// the roll, which deletes its files in the work folder.
   late final _life = AppLifecycleListener(
@@ -93,7 +109,7 @@ class _ShellState extends State<Shell> {
     final at = roll.isOpen ? roll.step : Step.open;
     if (at != _shownStep) {
       _shownStep = at;
-      telemetry.pageview(at.name);
+      if (!_settings) telemetry.pageview(at.name);
     }
     if (roll.note != null && roll.note != _shownNote) {
       _shownNote = roll.note;
@@ -129,13 +145,14 @@ class _ShellState extends State<Shell> {
               Expanded(
                 child: CallbackShortcuts(
                   bindings: {
-                    const SingleActivator(LogicalKeyboardKey.enter, meta: true): () => roll.busy == null ? _main?.call() : null,
+                    const SingleActivator(LogicalKeyboardKey.enter, meta: true): () => roll.busy == null && !_settings ? _main?.call() : null,
                     const SingleActivator(LogicalKeyboardKey.keyO, meta: true): () => roll.busy == null ? pickFolder(roll) : null,
+                    const SingleActivator(LogicalKeyboardKey.comma, meta: true): () => _showSettings(!_settings),
                   },
-                  child: step,
+                  child: _settings ? const SettingsPage() : step,
                 ),
               ),
-              _StepTabs(roll: roll),
+              _StepTabs(roll: roll, settings: _settings, onStep: _goStep, onSettings: () => _showSettings(true)),
             ],
           ),
           const ConsentPrompt(),
@@ -209,7 +226,6 @@ class _TopBar extends StatelessWidget {
               onPressed: () => pickFolder(roll),
               child: const Text('Open folder'),
             ),
-          const ReportsMenu(),
         ],
       ),
     );
@@ -218,8 +234,13 @@ class _TopBar extends StatelessWidget {
 
 /// The steps along the bottom, in order, and the way on to the next.
 class _StepTabs extends StatelessWidget {
-  const _StepTabs({required this.roll});
+  const _StepTabs({required this.roll, required this.settings, required this.onStep, required this.onSettings});
   final Roll roll;
+
+  /// Settings is showing: its tab is on, and the step's hints and action are hidden.
+  final bool settings;
+  final void Function(Step) onStep;
+  final VoidCallback onSettings;
 
   static const _steps = [
     (Step.open, 'Open', LucideIcons.folderOpen),
@@ -235,7 +256,7 @@ class _StepTabs extends StatelessWidget {
     final at = roll.isOpen ? roll.step : Step.open;
     final n = roll.scans.length, checked = roll.checked.length;
     // the step's main action, always at the right
-    final Widget? action = switch (at) {
+    final Widget? action = settings ? null : switch (at) {
       Step.open when roll.isOpen => ShadButton(
         trailing: const Icon(LucideIcons.arrowRight, size: 16),
         onPressed: () => roll.go(Step.frames),
@@ -275,12 +296,14 @@ class _StepTabs extends StatelessWidget {
             child: Row(
               children: [
                 for (final (s, name, icon) in _steps)
-                  _Tab(name: name, icon: icon, on: s == at, enabled: s == Step.open || roll.isOpen, onTap: () => roll.go(s)),
+                  _Tab(name: name, icon: icon, on: !settings && s == at, enabled: s == Step.open || roll.isOpen, onTap: () => onStep(s)),
+                Container(width: 1, height: 18, margin: const EdgeInsets.symmetric(horizontal: 4), color: cs.border),
+                _Tab(name: 'Settings', icon: LucideIcons.settings, on: settings, enabled: true, onTap: onSettings),
               ],
             ),
           ),
           const SizedBox(width: 24),
-          Expanded(child: KeyHints(stepHints(roll))),
+          Expanded(child: settings ? const SizedBox() : KeyHints(stepHints(roll))),
           const SizedBox(width: 16),
           ?action,
         ],
