@@ -151,6 +151,72 @@ pub fn write_tiff16(path: &Path, pic: &Picture16, film: Option<&Film>) -> Result
     w.flush().map_err(io_err(path))
 }
 
+/// A 16-bit RGB TIFF that [`write_tiff16`] wrote (little-endian, uncompressed, one strip), read back.
+pub fn read_tiff16_rgb(path: &Path) -> Result<Array3<u16>, String> {
+    let b = std::fs::read(path).map_err(io_err(path))?;
+    let bad = || format!("{}: not a 16-bit RGB TIFF written by this app", path.display());
+    let u16_at = |i: usize| b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
+    let u32_at = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
+    if b.get(..4) != Some(b"II*\0") {
+        return Err(bad());
+    }
+    let ifd = u32_at(4).ok_or_else(bad)? as usize;
+    let n = u16_at(ifd).ok_or_else(bad)? as usize;
+    let (mut w, mut h, mut spp, mut strip, mut compression) = (0usize, 0usize, 0usize, 0usize, 1u16);
+    for k in 0..n {
+        let e = ifd + 2 + 12 * k;
+        let (tag, kind) = (u16_at(e).ok_or_else(bad)?, u16_at(e + 2).ok_or_else(bad)?);
+        // a SHORT value sits in the entry's first two bytes, a LONG in all four
+        let value = if kind == 3 { u16_at(e + 8).map(u32::from) } else { u32_at(e + 8) }.ok_or_else(bad)? as usize;
+        match tag {
+            256 => w = value,
+            257 => h = value,
+            259 => compression = value as u16,
+            273 => strip = value,
+            277 => spp = value,
+            _ => {}
+        }
+    }
+    if spp != 3 || compression != 1 || w == 0 || h == 0 || b.len() < strip + w * h * 6 {
+        return Err(bad());
+    }
+    let px = &b[strip..strip + w * h * 6];
+    Ok(Array3::from_shape_fn((h, w, 3), |(y, x, c)| {
+        let i = 2 * ((y * w + x) * 3 + c);
+        u16::from_le_bytes([px[i], px[i + 1]])
+    }))
+}
+
+/// A Pakon planar raw, as the Pakon software saves a frame with no colour correction: a 16-byte header (u32
+/// LE: header size 16, width, height, 48 bits per pixel), then the R, G and B planes of u16 LE, each `height`
+/// rows of `width`. Its samples are the flat-fielded 14-bit counts with the dark level taken out (the open
+/// gate at 16000): `a`'s counts (a raw negative, the open gate at 64300) as `(v - RAW_BLACK) / 4`.
+pub fn write_planar_raw(path: &Path, a: ArrayView3<u16>) -> Result<(), String> {
+    let (h, w, c) = a.dim();
+    if c != 3 {
+        return Err(format!("{}: a planar raw needs RGB, not {c} channels", path.display()));
+    }
+    let f = std::fs::File::create(path).map_err(io_err(path))?;
+    let mut out = std::io::BufWriter::with_capacity(1 << 20, f);
+    let mut head = vec![];
+    for v in [16u32, w as u32, h as u32, 48] {
+        head.extend_from_slice(&v.to_le_bytes());
+    }
+    out.write_all(&head).map_err(io_err(path))?;
+    let mut row = Vec::with_capacity(w * 2);
+    for k in 0..3 {
+        for y in 0..h {
+            row.clear();
+            for x in 0..w {
+                let v = ((a[(y, x, k)] as f32 - crate::RAW_BLACK) / 4.0).round().clamp(0.0, 16383.0) as u16;
+                row.extend_from_slice(&v.to_le_bytes());
+            }
+            out.write_all(&row).map_err(io_err(path))?;
+        }
+    }
+    out.flush().map_err(io_err(path))
+}
+
 /// libjpeg's RGB -> YCbCr (`jccolor.c`, 16-bit fixed point): Y rounds half
 /// up, Cb / Cr round with `ONE_HALF - 1`.
 fn ycbcr(r: u8, g: u8, b: u8) -> [i32; 3] {
@@ -456,6 +522,34 @@ pub fn write_contact_sheet(path: &Path, frames: &[(usize, &Path, i32)]) -> Resul
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn raw_negative_to_planar_raw() {
+        use ndarray::Array3;
+        let dir = std::env::temp_dir().join(format!("planar-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // a raw negative: the open gate (64300), the dark level (300), and below it
+        let a = Array3::from_shape_fn((3, 5, 3), |(y, x, c)| [64300u16, 300, 100, 4300 + 4 * x as u16][(y + c) % 4]);
+        let tif = dir.join("neg.tif");
+        super::write_tiff16(&tif, &super::Picture16::Rgb(a.view()), None).unwrap();
+        let back = super::read_tiff16_rgb(&tif).unwrap();
+        assert_eq!(back, a, "the TIFF reads back as written");
+
+        let raw = dir.join("neg.raw");
+        super::write_planar_raw(&raw, back.view()).unwrap();
+        let b = std::fs::read(&raw).unwrap();
+        let word = |k: usize| u32::from_le_bytes(b[4 * k..4 * k + 4].try_into().unwrap());
+        assert_eq!([word(0), word(1), word(2), word(3)], [16, 5, 3, 48]);
+        assert_eq!(b.len(), 16 + 5 * 3 * 6);
+        // plane c, row y, column x
+        let at = |c: usize, y: usize, x: usize| u16::from_le_bytes(b[16 + 2 * ((c * 3 + y) * 5 + x)..][..2].try_into().unwrap());
+        for (y, x, c) in [(0, 0, 0), (1, 2, 0), (2, 4, 1), (0, 3, 2), (2, 1, 2)] {
+            let want = ((a[(y, x, c)] as f32 - 300.0) / 4.0).round().clamp(0.0, 16383.0) as u16;
+            assert_eq!(at(c, y, x), want, "({y}, {x}, {c})");
+        }
+        assert_eq!(at(0, 0, 0), 16000, "the open gate at the Pakon's 16000");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn auto_black_point_lifts_grey_shadows_to_black() {
         use ndarray::Array2;

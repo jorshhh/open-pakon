@@ -25,6 +25,9 @@ final _theme = ShadThemeData(
   brightness: Brightness.dark,
   colorScheme: const ShadZincColorScheme.dark(background: Color(0xFF09090B), card: Color(0xFF0F0F12), popover: Color(0xFF111114)),
   radius: BorderRadius.circular(8),
+  // messages at the top left, under the top bar (48): at the bottom right they covered the side panel's controls
+  primaryToastTheme: const ShadToastTheme(alignment: Alignment.topLeft, offset: Offset(16, 60)),
+  destructiveToastTheme: const ShadToastTheme(alignment: Alignment.topLeft, offset: Offset(16, 60)),
 );
 
 class PakonInvert extends StatelessWidget {

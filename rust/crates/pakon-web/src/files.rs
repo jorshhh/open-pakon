@@ -260,8 +260,8 @@ pub async fn api_app_focus(State(app): State<Arc<App>>) -> Response {
     }
 }
 
-/// The system's own dialog for the work folder ("kind": "folder") or a
-/// .raw to open ("kind": "raw"), starting in "start": {"path"}, null when
+/// The system's own dialog for the work folder ("kind": "folder"), a
+/// .raw to open ("kind": "raw") or a folder of planar raws ("kind": "planar"), starting in "start": {"path"}, null when
 /// cancelled. Only the window app has one; a browser uses /api/browse.
 pub async fn api_pick(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let Some(picker) = app.picker() else { return error(StatusCode::NOT_FOUND, "no app window") };
@@ -269,6 +269,7 @@ pub async fn api_pick(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let kind = match f.get("kind").and_then(Value::as_str) {
         Some("folder") => crate::Pick::Folder,
         Some("raw") => crate::Pick::Raw,
+        Some("planar") => crate::Pick::Planar,
         _ => return missing("kind"),
     };
     let start = f.get("start").and_then(Value::as_str).map(expand_user).filter(|p| p.is_dir());

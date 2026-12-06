@@ -688,6 +688,47 @@ fn mean_colour(shifts: &[[f32; 3]]) -> Option<[f32; 3]> {
 /// ran; None when the balance cannot run or fails (`_sba_shifts`). Flesh, CNA,
 /// DRA and ContrastAdjust are optional: one that fails is left out for the
 /// whole roll, with a warning, and the balance is kept.
+/// A ribbon's preview strip through the OEM colour path, as the prescan renders it: `small` (the ribbon
+/// shrunk for the strip) with the roll's mean OEM scene balance shift over its frames (`rgb` in full, frames
+/// `fw` rows wide about `centres`), else the roll balance; the export applies each frame's own. Gives the
+/// strip, and the roll balance (RPD) for the export.
+#[allow(clippy::too_many_arguments)]
+pub fn oem_strip(
+    env: &Env,
+    rgb: ArrayView3<u16>,
+    small: ArrayView3<u16>,
+    centres: &[i64],
+    fw: i64,
+    o: &Oem,
+    sba_dpi: Option<&str>,
+    scene_dmin: Option<[i64; 3]>,
+    grey: bool,
+) -> (Array3<u16>, Balance) {
+    let rows = rgb.len_of(Axis(0));
+    let bal = balance::roll_balance(small, &o.negmat, &o.lut, balance::OEM_BALANCE);
+    let crops: Vec<ArrayView3<u16>> =
+        centres.iter().map(|&c| rgb.slice(s![(c - fw / 2).max(0) as usize..((c + fw / 2).max(0) as usize).min(rows), .., ..])).collect();
+    let oemb = sba_shifts(env, &crops, Some(o), None, sba_dpi, scene_dmin);
+    let (shifts, scp) = match oemb {
+        Some(b) => (Some(b.shifts), b.scp),
+        None => (None, None),
+    };
+    let b = match &shifts {
+        None => bal,
+        Some(s) => {
+            let mut sum = [0.0f32; 3];
+            for v in s {
+                for c in 0..3 {
+                    sum[c] += v[c];
+                }
+            }
+            Balance { gain: [1.0; 3], offset: sum.map(|v| v / s.len() as f32) }
+        }
+    };
+    let out = colour::render_oem_scp(small, &o.negmat, &o.lut, &o.table, scp.as_deref(), Some(&b), None, None, None, None, grey);
+    (out, bal)
+}
+
 fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Option<&[ArrayView3<u16>]>, dpi: Option<&str>, dmin: Option<[i64; 3]>) -> Option<OemBalance> {
     let oem = oem?;
     if crops.is_empty() || !env.sba_on() {
@@ -896,31 +937,9 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
         flare = Some(fl);
         Picture16Owned::Rgb(slide::render_slide(small.view(), &env.slide_path()?, Some(fl)))
     } else if let Some(o) = &oem {
-        let bal = balance::roll_balance(small.view(), &o.negmat, &o.lut, balance::OEM_BALANCE);
-        rpd_balance = Some(bal);
         let fw = frame_w.min(pitch) as i64;
-        let crops: Vec<ArrayView3<u16>> =
-            centres.iter().map(|&c| rgb.slice(s![(c - fw / 2).max(0) as usize..((c + fw / 2).max(0) as usize).min(rows), .., ..])).collect();
-        let oemb = sba_shifts(env, &crops, Some(o), None, sba_dpi.as_deref(), scene_dmin);
-        let (shifts, scp) = match oemb {
-            Some(b) => (Some(b.shifts), b.scp),
-            None => (None, None),
-        };
-        // The strip gets the roll's mean OEM shift; the export applies each
-        // frame's own.
-        let b = match &shifts {
-            None => bal,
-            Some(s) => {
-                let mut sum = [0.0f32; 3];
-                for v in s {
-                    for c in 0..3 {
-                        sum[c] += v[c];
-                    }
-                }
-                Balance { gain: [1.0; 3], offset: sum.map(|v| v / s.len() as f32) }
-            }
-        };
-        let out = colour::render_oem_scp(small.view(), &o.negmat, &o.lut, &o.table, scp.as_deref(), Some(&b), None, None, None, None, grey);
+        let (out, bal) = oem_strip(env, rgb.view(), small.view(), &centres, fw, o, sba_dpi.as_deref(), scene_dmin, grey);
+        rpd_balance = Some(bal);
         if grey {
             Picture16Owned::Grey(colour::to_grey(out.view()))
         } else {

@@ -44,7 +44,7 @@ export const app = reactive({
 export const order = reactive({ custom: '' });
 
 // The page's folder browser (a plain browser; the app window has the system's).
-export const browse = reactive({ open: false, raws: false });
+export const browse = reactive({ open: false, raws: false, planar: false });
 
 export function showSpace(name: Space) { app.space = name; }
 export function setBusy(name: Space, on: boolean) { app.busy[name] = on; }

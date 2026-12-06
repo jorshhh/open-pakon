@@ -1,7 +1,8 @@
 //! A C API over `pakon-roll`'s folder mode, for the Flutter app.
 //!
 //! One roll is open at a time (process-wide), in the app's steps:
-//! - Open: [`pf_open`] decodes a folder of raws (DNG, NEF, ARW, ...) and finds each scan's picture;
+//! - Open: [`pf_open`] decodes a folder of raws (DNG, NEF, ARW, ..., 16-bit TIFFs, a Pakon's planar raws) and
+//!   finds each scan's picture;
 //!   [`pf_scan_preview`] shows a scan whole, quickly inverted, for placing its box.
 //! - Frames: [`pf_frame`] cuts every scan to its box into a ribbon and prepares the previews (the roll's
 //!   scene balance runs once).
@@ -172,14 +173,15 @@ fn engines_json(env: &Env) -> Value {
 /// of each in the work folder `work`).
 /// `repo` holds `oem/` and `profiles/`. Gives `scans`: each `name`, `w`, `h` (pixels) and `box`, the picture
 /// found as `[x0, y0, x1, y1, angle]` (0..1 across the scan before the turn; degrees clockwise about its
-/// centre, following the film's own lean), `base` (its film base, raw counts) and `camera`.
+/// centre, following the film's own lean), `base` (its film base, raw counts), `camera` and `pakon` (a Pakon's
+/// planar raw).
 #[no_mangle]
 pub extern "C" fn pf_open(repo: *const c_char, work: *const c_char, folder: *const c_char, cb: Option<ProgressCb>) -> *mut c_char {
     guarded(|| {
         let (repo, work, folder) = (PathBuf::from(cstr(repo)?), PathBuf::from(cstr(work)?), PathBuf::from(cstr(folder)?));
         let files = pakon_folder::raw_files(&folder);
         if files.is_empty() {
-            return Err(format!("no raw files (DNG, NEF, ARW, CR2, ...) in {}", folder.display()));
+            return Err(format!("no raw files (DNG, NEF, ARW, CR2, ..., TIFF, Pakon RAW) in {}", folder.display()));
         }
         let env = folder_env(&repo, &work);
         std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
@@ -195,6 +197,7 @@ pub extern "C" fn pf_open(repo: *const c_char, work: *const c_char, folder: *con
             "box": [s.found.x0 as f64 / s.w as f64, s.found.y0 as f64 / s.h as f64, s.found.x1 as f64 / s.w as f64, s.found.y1 as f64 / s.h as f64, s.found.angle],
             "base": s.base,
             "camera": s.camera,
+            "pakon": s.pakon,
         })).collect::<Vec<_>>()});
         *roll() = Some(Roll { env, scans, framed: None, colour_lock: false });
         Ok(v)
@@ -255,7 +258,7 @@ pub extern "C" fn pf_frame(boxes_json: *const c_char, engine: *const c_char, cb:
             .collect();
         let progress = progress_fn(cb);
         let framing = |s: &str, p: f64| progress(s, p * 0.8);
-        let (meta, built) = pakon_folder::prescan(&env, &scans, &crops, FilmKind::C41, Format::Full, Some(&framing))?;
+        let (meta, built) = pakon_folder::prescan(&env, &scans, &crops, FilmKind::C41, Format::Full, pakon_folder::Layout::default(), Some(&framing))?;
         let widths = built.widths();
         let balancing = |s: &str, p: f64| progress(s, 0.8 + p * 0.2);
         let all: Vec<usize> = (0..scans.len()).collect();

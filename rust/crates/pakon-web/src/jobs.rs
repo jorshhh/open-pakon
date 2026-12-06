@@ -187,14 +187,30 @@ where
     resp
 }
 
-/// Make a .raw on the host the file Process decodes (in place, no copy).
+/// A roll of a Pakon's planar raws (the Pakon software's saves of single frames): its folder, which stands
+/// for the roll where a scan's .raw does (`<folder>.crops.json` and the like beside it).
+pub(crate) fn is_planar_roll(raw: &Path) -> bool {
+    raw.is_dir()
+}
+
+/// Make a .raw on the host the file Process decodes (in place, no copy), or a folder of a Pakon's planar
+/// raws the roll (every planar raw in it, one frame each; nothing else in it).
 pub async fn api_open(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let f = fields(&body);
     let Some(path) = f.get("path").and_then(Value::as_str) else { return missing("path") };
     let raw = expand_user(path);
-    let is_raw = raw.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw"));
-    if !is_raw || !raw.is_file() {
-        return error(StatusCode::BAD_REQUEST, format!("not a .raw file: {}", raw.display()));
+    if raw.is_dir() {
+        if pakon_folder::planar_files(&raw).is_empty() {
+            return error(StatusCode::BAD_REQUEST, format!("no planar RAWs in {}", raw.display()));
+        }
+    } else {
+        let is_raw = raw.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw"));
+        if !is_raw || !raw.is_file() {
+            return error(StatusCode::BAD_REQUEST, format!("not a .raw file: {}", raw.display()));
+        }
+        if pakon_folder::is_planar(&raw) {
+            return error(StatusCode::BAD_REQUEST, "That is a planar RAW: open its folder with Open planar RAWs".to_string());
+        }
     }
     let raw = resolve(&raw);
     let mut roll = app.roll();
@@ -205,6 +221,8 @@ pub async fn api_open(State(app): State<Arc<App>>, body: Bytes) -> Response {
         "path": raw.to_string_lossy(),
         "film": raw_film(&raw),
         "format": raw_format(&raw),
+        // a folder of planar raws: the page asks for the film before processing
+        "planar": is_planar_roll(&raw),
         "dx": film_json(pakon_roll::dx_for_raw(&app.paths.root, &raw)),
     }))
     .into_response()
@@ -236,8 +254,29 @@ pub async fn api_process(State(app): State<Arc<App>>, body: Bytes) -> Response {
             f.to_string()
         }
     };
-    let fmt = raw_format(&raw);
     let env = app.env();
+    if is_planar_roll(&raw) {
+        let (job_raw, job_film) = (raw.clone(), film.clone());
+        return run_job(
+            app,
+            "process",
+            "process",
+            true,
+            move |progress| pakon_folder::planar_roll(&env, &job_raw, film_kind(&job_film), Some(progress)),
+            move |app, (meta, widths)| {
+                let all = serde_json::to_value(&meta).unwrap_or_default();
+                // each raw is a frame: its box, unless boxes were saved at an earlier export
+                let saved = saved_crops(&raw, meta.rows, None).unwrap_or_else(|| json!({"centres": meta.centres, "widths": widths}));
+                let mut event = json!({"type": "done", "saved": saved, "planar": true});
+                for key in ["rows", "cols", "pitch", "frame_w", "box_w", "preview_w", "preview_h", "scale", "film", "format", "ice", "strips", "dx_order", "adjustable", "engines", "first_frame"] {
+                    event[key] = all[key].clone();
+                }
+                app.roll().prescan = Some(meta);
+                (event, json!({"film": film, "planar": true}))
+            },
+        );
+    }
+    let fmt = raw_format(&raw);
     let (job_raw, job_film) = (raw.clone(), film.clone());
     run_job(
         app,
@@ -274,6 +313,10 @@ pub async fn api_autoframe(State(app): State<Arc<App>>, body: Bytes) -> Response
         }
         if roll.processing {
             return error(StatusCode::CONFLICT, "Already processing");
+        }
+        // a planar roll's frames are its files, already in place: nothing to find between them
+        if roll.scan_path.as_deref().is_some_and(is_planar_roll) {
+            return Json(json!({"centres": meta.centres, "frame_w": meta.frame_w, "pitch": meta.pitch, "format": meta.format})).into_response();
         }
         (PathBuf::from(&meta.ribbon), meta.film, roll.scan_path.clone(), meta.strips.clone())
     };
@@ -392,6 +435,7 @@ fn export_request(
         base: f32s(meta.base),
         centres,
         widths,
+        // a planar roll's frames are laid as a scan's (pakon_folder::planar_roll)
         rotate: 90,
         frame_w: meta.frame_w,
         rpd_balance: meta.rpd_balance.map(|b| b.map(f32s)),
@@ -561,6 +605,7 @@ fn save_format_of(fmt: &str) -> Option<(&'static str, &'static str, &'static str
         "jpeg" => Some(("jpeg", "jpg", "JPEGs")),        // rendered positive
         "tiff" => Some(("tiff", "tif", "TIFFs")),        // 16-bit positive
         "raw" => Some(("raw", "tif", "raw negatives")),  // 16-bit, uninverted
+        "planar" => Some(("planar", "raw", "Pakon raws")), // the raw negatives as the Pakon software saves them
         _ => None,
     }
 }
@@ -589,12 +634,18 @@ fn save_frames(env: &pakon_roll::Env, out: &Path, frames: &[FrameFiles], fmt: &s
     let n = frames.len();
     for (i, f) in frames.iter().enumerate() {
         progress(&format!("Saving frame {}/{n}", i + 1), i as f64 / n as f64);
+        let to = folder.join(format!("frame_{:02}.{ext}", f.index));
+        if fmt == "planar" {
+            let negative = pakon_image::output::read_tiff16_rgb(&f.raw_tiff)?;
+            pakon_image::output::write_planar_raw(&to, negative.view())?;
+            continue;
+        }
         let from = match fmt {
             "jpeg" => &f.jpg,
             "tiff" => &f.tiff,
             _ => &f.raw_tiff,
         };
-        std::fs::copy(from, folder.join(format!("frame_{:02}.{ext}", f.index))).map_err(io)?;
+        std::fs::copy(from, to).map_err(io)?;
     }
     progress("Saved", 1.0);
     Ok(json!({"folder": folder.to_string_lossy(), "count": n, "what": what}))
