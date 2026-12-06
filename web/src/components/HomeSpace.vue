@@ -29,5 +29,10 @@ const name = 'font-display text-title font-bold uppercase';
         <span class="mt-1 font-mono text-small font-semibold uppercase">A folder of frames</span>
       </button>
     </div>
+    <!-- negatives from a camera or another scanner: the sister app, opened in the browser -->
+    <p class="mt-6 font-mono text-small font-semibold uppercase">
+      Not Pakon scans?
+      <a class="underline" href="https://github.com/jorshhh/open-pakon-invert" target="_blank" rel="noopener">Invert them with Pakon Invert →</a>
+    </p>
   </Card>
 </template>
