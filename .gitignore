@@ -53,3 +53,7 @@ app.*.map.json
 
 # Copied from ../pakon-macos by tool/sync_resources.sh
 /assets/pakon/
+
+# Release builds and their private settings
+/dist/
+release.env

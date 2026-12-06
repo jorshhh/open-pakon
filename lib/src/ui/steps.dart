@@ -10,6 +10,7 @@ import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
 import '../edit.dart';
+import '../native.dart' as native;
 import '../roll.dart';
 import 'adjust_panel.dart';
 import 'box_editor.dart';
@@ -109,7 +110,7 @@ class OpenStep extends StatelessWidget {
         ),
         const SizedBox(height: 20),
         Row(mainAxisSize: MainAxisSize.min, children: [
-          Text(roll.isOpen ? roll.folder!.split('/').last : 'Open a roll', style: tt.h4),
+          Text(roll.isOpen ? native.baseName(roll.folder!) : 'Open a roll', style: tt.h4),
           if (!roll.isOpen) ...[
             const SizedBox(width: 8),
             const InfoTip('A folder of colour negatives: camera photos of film (NEF, ARW, CR2, CR3, RAF, ORF, RW2, DNG…) '

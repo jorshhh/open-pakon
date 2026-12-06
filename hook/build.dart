@@ -11,36 +11,20 @@ void main(List<String> args) async {
   await build(args, (input, output) async {
     if (!input.config.buildCodeAssets) return;
     final code = input.config.code;
-    if (code.targetOS != OS.macOS) {
-      throw UnsupportedError('pakon_film builds for macOS only (asked for ${code.targetOS})');
-    }
-    final target = switch (code.targetArchitecture) {
-      Architecture.arm64 => 'aarch64-apple-darwin',
-      Architecture.x64 => 'x86_64-apple-darwin',
-      final a => throw UnsupportedError('no Rust target for $a'),
-    };
     final native = input.packageRoot.resolve('native/');
     final targetDir = input.outputDirectoryShared.resolve('cargo/');
-    final home = Platform.environment['HOME'] ?? '';
-    // Xcode starts builds with a short PATH: cargo and cmake (Unicorn is built from source) live here
-    final path = ['$home/.cargo/bin', '/opt/homebrew/bin', '/usr/local/bin', Platform.environment['PATH'] ?? ''].join(':');
-    // the hook's environment is stripped: bindgen (Unicorn's bindings) needs the SDK to find the C headers
-    final sdk = await Process.run('xcrun', ['--sdk', 'macosx', '--show-sdk-path']);
-    final result = await Process.run(
-      'cargo',
-      ['build', '--release', '--lib', '--target', target, '--target-dir', targetDir.toFilePath()],
-      workingDirectory: native.toFilePath(),
-      environment: {
-        'PATH': path,
-        'MACOSX_DEPLOYMENT_TARGET': code.macOS.deploymentVersion.major.toString(),
-        if (sdk.exitCode == 0) 'SDKROOT': (sdk.stdout as String).trim(),
-      },
-      runInShell: true,
-    );
-    if (result.exitCode != 0) {
-      throw Exception('cargo build failed (${result.exitCode}):\n${result.stdout}\n${result.stderr}');
+    final Uri lib;
+    if (code.targetOS == OS.linux) {
+      // no Linux app: only tool/windows/build.sh asks, for the assets bundle (Linux's are Windows's), and it builds
+      // the DLL itself
+      return;
+    } else if (code.targetOS == OS.macOS) {
+      lib = await _cargoMac(code, native, targetDir);
+    } else if (code.targetOS == OS.windows) {
+      lib = await _cargoWindows(code, native, targetDir);
+    } else {
+      throw UnsupportedError('pakon_film builds for macOS and Windows only (asked for ${code.targetOS})');
     }
-    final lib = targetDir.resolve('$target/release/libpakon_film.dylib');
     output.assets.code.add(CodeAsset(
       package: input.packageName,
       name: 'pakon_film.dart',
@@ -67,4 +51,47 @@ void main(List<String> args) async {
             if (f is File && f.path.endsWith('.rs')) f.uri,
     ]);
   });
+}
+
+Future<void> _run(Uri native, List<String> args, Map<String, String> env) async {
+  final result = await Process.run('cargo', args, workingDirectory: native.toFilePath(), environment: env, runInShell: true);
+  if (result.exitCode != 0) {
+    throw Exception('cargo build failed (${result.exitCode}):\n${result.stdout}\n${result.stderr}');
+  }
+}
+
+Future<Uri> _cargoMac(CodeConfig code, Uri native, Uri targetDir) async {
+  final target = switch (code.targetArchitecture) {
+    Architecture.arm64 => 'aarch64-apple-darwin',
+    Architecture.x64 => 'x86_64-apple-darwin',
+    final a => throw UnsupportedError('no Rust target for $a'),
+  };
+  final home = Platform.environment['HOME'] ?? '';
+  // Xcode starts builds with a short PATH: cargo and cmake (Unicorn is built from source) live here
+  final path = ['$home/.cargo/bin', '/opt/homebrew/bin', '/usr/local/bin', Platform.environment['PATH'] ?? ''].join(':');
+  // the hook's environment is stripped: bindgen (Unicorn's bindings) needs the SDK to find the C headers
+  final sdk = await Process.run('xcrun', ['--sdk', 'macosx', '--show-sdk-path']);
+  await _run(native, ['build', '--release', '--lib', '--target', target, '--target-dir', targetDir.toFilePath()], {
+    'PATH': path,
+    'MACOSX_DEPLOYMENT_TARGET': code.macOS.deploymentVersion.major.toString(),
+    if (sdk.exitCode == 0) 'SDKROOT': (sdk.stdout as String).trim(),
+  });
+  return targetDir.resolve('$target/release/libpakon_film.dylib');
+}
+
+/// On Windows, with Visual Studio's C++ tools, CMake and LLVM (bindgen) installed: the MSVC target.
+Future<Uri> _cargoWindows(CodeConfig code, Uri native, Uri targetDir) async {
+  final target = switch (code.targetArchitecture) {
+    Architecture.x64 => 'x86_64-pc-windows-msvc',
+    Architecture.arm64 => 'aarch64-pc-windows-msvc',
+    final a => throw UnsupportedError('no Rust target for $a'),
+  };
+  final profile = Platform.environment['USERPROFILE'] ?? '';
+  final path = ['$profile\\.cargo\\bin', Platform.environment['PATH'] ?? ''].join(';');
+  await _run(native, ['build', '--release', '--lib', '--target', target, '--target-dir', targetDir.toFilePath()], {
+    'PATH': path,
+    // the C runtime linked in: pakon_film.dll needs no VC++ redistributable of its own
+    'RUSTFLAGS': '-C target-feature=+crt-static',
+  });
+  return targetDir.resolve('$target/release/pakon_film.dll');
 }

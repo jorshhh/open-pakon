@@ -143,7 +143,7 @@ class Roll extends ChangeNotifier {
 
   Future<void> open(String path) async {
     error = note = null;
-    _busy('Opening ${path.split('/').last}', 'Reading the raws', 0);
+    _busy('Opening ${native.baseName(path)}', 'Reading the raws', 0);
     try {
       final r = await native.openFolder(path, _progress);
       folder = path;

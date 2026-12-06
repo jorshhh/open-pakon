@@ -5,6 +5,7 @@ import 'dart:ui' show AppExitResponse;
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
 
+import 'src/native.dart' as native;
 import 'src/roll.dart';
 import 'src/ui/common.dart';
 import 'src/ui/steps.dart';
@@ -173,7 +174,7 @@ class _TopBar extends StatelessWidget {
                         child: Tip(
                           roll.folder,
                           child: Text(
-                            '${roll.folder!.split('/').last}  ·  ${roll.scans.length} frames',
+                            '${native.baseName(roll.folder!)}  ·  ${roll.scans.length} frames',
                             overflow: TextOverflow.ellipsis,
                             style: theme.textTheme.muted.copyWith(fontSize: 13),
                           ),

@@ -89,10 +89,19 @@ Future<Map<String, dynamic>> _withProgress(Progress? progress, String Function(i
   }
 }
 
-/// Where the colour engine's resources (oem/, profiles/) are: in the app bundle's Flutter assets.
+/// The last part of [path], a folder or file, with / or \\ (Windows) between parts.
+String baseName(String path) => path.split(RegExp(r'[/\\]+')).lastWhere((p) => p.isNotEmpty, orElse: () => path);
+
+/// The user's home folder.
+String? homeDir() => Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'];
+
+/// Where the colour engine's resources (oem/, profiles/) are: in the app's Flutter assets (the bundle's on
+/// macOS, data\ beside the .exe on Windows).
 String resourcesDir() {
-  final contents = File(Platform.resolvedExecutable).parent.parent.path;
-  final bundled = '$contents/Frameworks/App.framework/Resources/flutter_assets/assets/pakon';
+  final exe = File(Platform.resolvedExecutable).parent;
+  final bundled = Platform.isWindows
+      ? '${exe.path}\\data\\flutter_assets\\assets\\pakon'
+      : '${exe.parent.path}/Frameworks/App.framework/Resources/flutter_assets/assets/pakon';
   if (Directory('$bundled/oem').existsSync()) return bundled;
   throw PakonError('The colour engine resources are missing from the app ($bundled). Run tool/sync_resources.sh and build again.');
 }
@@ -101,7 +110,11 @@ String resourcesDir() {
 /// `--dart-define=WORK=/path`.
 String workDir() {
   const override = String.fromEnvironment('WORK');
-  final dir = Directory(override.isNotEmpty ? override : '${Platform.environment['HOME']}/Library/Caches/pakon-film/work');
+  final dir = Directory(override.isNotEmpty
+      ? override
+      : Platform.isWindows
+          ? '${Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path}\\pakon-film\\work'
+          : '${Platform.environment['HOME']}/Library/Caches/pakon-film/work');
   dir.createSync(recursive: true);
   return dir.path;
 }
