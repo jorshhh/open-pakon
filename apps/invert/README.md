@@ -11,10 +11,11 @@ steps (tabs at the bottom):
    sliders (pick several with Shift or ⌘); turn and mirror; one frame or the whole roll. The frames are cut
    from the boxes on the way in.
 4. **Export**: click frames in the grid to include or skip them; TIFF and/or JPEG into `TIFF/` and `JPEG/` in
-   the export folder (default `positives/` beside the raws, or any folder you choose).
+   a folder named as the raws' folder inside the one you pick (`Picked/Metropolis/TIFF/`), or beside the raws
+   when you pick none.
 
-An `inversion/` folder beside the raws keeps the session (`roll.json`: boxes, edits, settings, the export folder),
-so opening the folder again picks up where you left off. Exports never go into it.
+`pakon-invert.json` beside the raws keeps the session (boxes, edits, settings, the export folder), so opening the
+folder again picks up where you left off. Sessions saved by earlier builds in `inversion/roll.json` still open.
 
 UI: [shadcn_ui](https://pub.dev/packages/shadcn_ui) (zinc, dark). The folder handling (decoding raws, finding and turning
 the boxes, the ribbon) is `rust/crates/pakon-folder`; the colour engine, previews and export are `pakon-roll`, in the same

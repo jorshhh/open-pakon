@@ -1,4 +1,4 @@
-//! Export a folder as the app would from its saved session (inversion/roll.json: boxes, turns, mirrors, colour
+//! Export a folder as the app would from its saved session (pakon-invert.json, or an earlier build's inversion/roll.json: boxes, turns, mirrors, colour
 //! edits, colour lock, sharpening, formats), with the colour engine given:
 //! `cargo run --release --example export_session -- REPO FOLDER OUT ENGINE` (psi3, psi3premium, psi24).
 //! Files go into OUT/TIFF and OUT/JPEG; the work folder is OUT/work, removed at the end.
@@ -30,7 +30,7 @@ fn main() {
     assert_eq!(v["ok"], true, "{r}");
     let scans = v["scans"].as_array().unwrap();
 
-    let session: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join("inversion/roll.json")).expect("no session")).unwrap();
+    let session: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(folder.join("pakon-invert.json")).or_else(|_| std::fs::read_to_string(folder.join("inversion/roll.json"))).expect("no session")).unwrap();
     let saved = |name: &serde_json::Value| session["frames"].as_array().and_then(|f| f.iter().find(|f| f["raw"] == *name).cloned());
     let boxes: Vec<serde_json::Value> = scans.iter().map(|s| saved(&s["name"]).map_or(s["box"].clone(), |f| f["box"].clone())).collect();
     let r = take(pakon_invert::pf_frame(c(&serde_json::to_string(&boxes).unwrap()).as_ptr(), c(engine).as_ptr(), Some(progress)));

@@ -21,7 +21,7 @@ void main() {
 
   testWidgets('a click with a wobble picks grey', (tester) async {
     if (raws.isEmpty) return markTestSkipped('needs --dart-define=RAWS=...');
-    final old = File('$work/session/roll.json');
+    final old = File('$work/session/pakon-invert.json');
     if (old.existsSync()) old.deleteSync();
     final roll = Roll(sessionDir: '$work/session');
     await tester.runAsync(() => roll.open(raws));
