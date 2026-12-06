@@ -68,6 +68,8 @@ pub enum Pick {
     Folder,
     /// A `.raw` to open.
     Raw,
+    /// A folder of a Pakon's planar raws to open.
+    Planar,
 }
 
 /// Shows the dialog, starting in the folder given; the chosen path, or

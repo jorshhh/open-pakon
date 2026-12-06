@@ -201,7 +201,7 @@ const grid3 = cells + ' min-[761px]:grid-cols-3';
         <span :class="label">Saved to</span>
         <div :class="body">
           <span class="min-w-0 flex-1 truncate font-semibold" :title="savedTo">{{ savedTo }}</span>
-          <Btn variant="ghost" icon title="Change the work folder" aria-label="Change the work folder" :disabled="scanning" @click="pick(false)">
+          <Btn variant="ghost" icon title="Change the work folder" aria-label="Change the work folder" :disabled="scanning" @click="pick('folder')">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" aria-hidden="true" v-html="folder"></svg>
           </Btn>
         </div>

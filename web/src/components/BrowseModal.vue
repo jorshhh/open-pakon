@@ -1,6 +1,6 @@
 <script setup lang="ts">
 // The page's folder browser (/api/browse), for a plain browser: picks the
-// work folder, or a .raw to open. The app window uses the system's dialog.
+// work folder, a .raw to open, or a folder of planar RAWs. The app window uses the system's dialog.
 import { ref, watch } from 'vue';
 import { getJSON, post } from '../api';
 import { ask } from '../ask';
@@ -31,7 +31,7 @@ const close = () => { browse.open = false; };
 
 async function useThis() {
   if (!list.value) return;
-  const err = await useWorkDir(list.value.path);
+  const err = browse.planar ? await openRaw(list.value.path) : await useWorkDir(list.value.path);
   if (err) error.value = err; else close();
 }
 
@@ -53,7 +53,7 @@ const item = 'flex cursor-pointer items-center gap-2.5 border-b border-ink px-5 
 </script>
 
 <template>
-  <Modal v-if="browse.open" :title="browse.raws ? 'Open a .raw' : 'Choose work folder'" @close="close">
+  <Modal v-if="browse.open" :title="browse.raws ? 'Open a .raw' : browse.planar ? 'Open a folder of planar RAWs' : 'Choose work folder'" @close="close">
     <!-- right-to-left so a long path is cut at its start; the LRM marks keep
          the leading "/" in place -->
     <div class="truncate border-b-2 border-ink bg-surface-2 px-5 py-2.5 text-left font-mono text-small font-semibold [direction:rtl]"
@@ -73,11 +73,11 @@ const item = 'flex cursor-pointer items-center gap-2.5 border-b border-ink px-5 
     </div>
     <template #foot>
       <!-- Windows' list of drives is not a folder to pick or make one in -->
-      <Btn v-if="!browse.raws" variant="ghost" :disabled="!!list?.virtual" @click="newFolder">New folder…</Btn>
+      <Btn v-if="!browse.raws && !browse.planar" variant="ghost" :disabled="!!list?.virtual" @click="newFolder">New folder…</Btn>
       <span class="flex-1"></span>
       <span class="font-mono text-body font-semibold text-danger">{{ error }}</span>
       <Btn variant="ghost" @click="close">Cancel</Btn>
-      <Btn v-if="!browse.raws" :disabled="!!list?.virtual" @click="useThis">Use this folder</Btn>
+      <Btn v-if="!browse.raws" :disabled="!!list?.virtual" @click="useThis">{{ browse.planar ? 'Open this folder' : 'Use this folder' }}</Btn>
     </template>
   </Modal>
 </template>

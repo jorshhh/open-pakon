@@ -113,12 +113,12 @@ class OpenStep extends StatelessWidget {
           Text(roll.isOpen ? native.baseName(roll.folder!) : 'Open a roll', style: tt.h4),
           if (!roll.isOpen) ...[
             const SizedBox(width: 8),
-            const InfoTip('A folder of colour negatives: camera photos of film (NEF, ARW, CR2, CR3, RAF, ORF, RW2, DNG…) '
-                'or another scanner\'s raw DNGs. Each frame is found, inverted with the Pakon colour engine and balanced against the roll.'),
+            const InfoTip('A folder of colour negatives: camera photos of film (NEF, ARW, CR2, CR3, RAF, ORF, RW2, DNG…), '
+                'another scanner\'s raw DNGs or 16-bit TIFFs, or a Pakon\'s planar RAWs. Each frame is found, inverted with the Pakon colour engine and balanced against the roll.'),
           ],
         ]),
         const SizedBox(height: 6),
-        Text(roll.isOpen ? '${roll.scans.length} frames' : 'A folder of camera raws or scanner DNGs', style: tt.muted),
+        Text(roll.isOpen ? '${roll.scans.length} frames' : 'A folder of camera raws or scans', style: tt.muted),
         const SizedBox(height: 24),
         if (roll.isOpen)
           ShadButton.outline(leading: const Icon(LucideIcons.folderOpen, size: 16), onPressed: () => pickFolder(roll), child: const Text('Open another'))

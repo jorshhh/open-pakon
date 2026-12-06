@@ -15,6 +15,7 @@ const formats = [
   { fmt: 'jpeg', name: 'JPEGs' },
   { fmt: 'tiff', name: 'TIFFs' },
   { fmt: 'raw', name: 'Raw negatives' },
+  { fmt: 'planar', name: 'Pakon RAWs' },
   { fmt: 'contact', name: 'Contact sheet' },
 ];
 

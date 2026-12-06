@@ -1,7 +1,7 @@
 # Pakon Invert
 
-A macOS and Windows app that opens a folder of colour negatives — camera raws (NEF, ARW, CR2, RAF, DNG…) or another
-scanner's raw DNGs — inverts them with the Pakon colour engine and exports 16-bit TIFFs / JPEGs, in four
+A macOS and Windows app that opens a folder of colour negatives — camera raws (NEF, ARW, CR2, RAF, DNG…), another
+scanner's raw DNGs or 16-bit TIFFs, or a Pakon's planar RAWs (saved without colour correction) — inverts them with the Pakon colour engine and exports 16-bit TIFFs / JPEGs, in four
 steps (tabs at the bottom):
 
 1. **Open** a folder: every scan is decoded and its picture found.

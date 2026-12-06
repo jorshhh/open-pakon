@@ -54,6 +54,10 @@ export const roll = reactive({
   film: 'c41' as Film,
   colorEngine: 'psi3' as ColorEngine,  // set from the roll's engines when it opens
   processing: false,
+  // opened, not processed yet: a folder of planar RAWs waits for its film to be chosen
+  pending: false,
+  // the open roll is a folder of planar RAWs (else a scan's .raw)
+  planar: false,
   pct: 0,
   step: '',
   procMsg: msg(),
@@ -66,8 +70,9 @@ export const roll = reactive({
   previewStamp: 0,
 });
 
-export function showRaw(path: string, dx?: Dx | null, film?: Film | null) {
+export function showRaw(path: string, dx?: Dx | null, film?: Film | null, planar = false) {
   roll.path = path;
+  roll.planar = planar;
   roll.dx = dx ?? null;
   if (film) roll.film = film;
 }
@@ -77,6 +82,7 @@ export function showRaw(path: string, dx?: Dx | null, film?: Film | null) {
 let again = false;
 
 export async function processRaw() {
+  roll.pending = false;
   if (roll.processing) { again = true; return; }
   again = false;
   roll.processing = true;
@@ -132,24 +138,30 @@ function openRoll(m: RollMeta) {
 export async function openRaw(path: string): Promise<string | null> {
   const { data: d, error } = await post('/api/open', { path }, 'could not open');
   if (error) return error;
-  showRaw(d.path, d.dx, d.film);
+  showRaw(d.path, d.dx, d.film, !!d.planar);
   browse.open = false;
   showSpace('process');      // the progress is there; Frames opens when done
-  processRaw();
+  // an opened roll waits for its film to be confirmed (the one saved with it, if any, is chosen); a scan's
+  // roll goes on at once, its film chosen before scanning
+  roll.pending = true;
+  roll.meta = null;
+  roll.crops = [];
+  roll.wait = { title: 'Not processed yet', msg: 'Choose the film in Process, then Process.', pct: null };
+  roll.procMsg = msg('Choose the film, then press Process.');
   return null;
 }
 
-// The ways in: the work folder (Scan), a raw (Process, Home). The system's
+// The ways in: the work folder (Scan), a raw or a folder of planar RAWs (Process, Home). The system's
 // dialog in the app window (/api/pick), else the page's folder browser.
-export async function pick(raws: boolean) {
+export async function pick(kind: 'folder' | 'raw' | 'planar') {
   if (!app.status?.native_picker) {
-    Object.assign(browse, { open: true, raws });
+    Object.assign(browse, { open: true, raws: kind === 'raw', planar: kind === 'planar' });
     return;
   }
-  const d = await postJSON('/api/pick', { kind: raws ? 'raw' : 'folder', start: app.status.work_dir })
+  const d = await postJSON('/api/pick', { kind, start: app.status.work_dir })
     .then(r => r.json()).catch(() => ({}));
   if (!d.path) return;       // cancelled
-  if (raws) {
+  if (kind !== 'folder') {
     const err = await openRaw(d.path);
     if (err) { showSpace('process'); roll.procMsg = msg(err, 'err'); }
   } else {

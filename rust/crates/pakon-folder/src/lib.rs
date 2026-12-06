@@ -1,4 +1,5 @@
-//! A folder of camera raws (DNG, NEF, ARW, ...) or another scanner's DNGs opened as a pakon-roll roll.
+//! A folder of camera raws (DNG, NEF, ARW, ...), another scanner's DNGs or 16-bit TIFFs, or a Pakon's own planar
+//! raws, opened as a pakon-roll roll.
 //!
 //! Each file is decoded without white balance or camera matrix, framed (camera photos: the clear film and
 //! the black holder around the picture are cut off), its film base scaled to the Pakon's, and the frames are
@@ -10,6 +11,9 @@
 //! full size but the ribbon: a roll of three films (108 frames of 24 MP) would otherwise keep 16 GB of decoded
 //! scans beside its 12 GB ribbon.
 //! Portrait frames are stored turned to landscape and turned back by their saved edit.
+//!
+//! A Pakon's planar raw (its save of a frame without colour correction) is already in the Pakon's own counts: it
+//! goes into the ribbon as it is, at the scanner's own calibration ([`decode_planar`]).
 //!
 //! Camera photos come out flat: their density is raised around the neutral by [`GAIN`] (contrast) and
 //! [`SPREAD`] (colour) before the scaling, eased off in the highlights ([`boost`]).
@@ -24,7 +28,7 @@ use ndarray_npy::WriteNpyExt;
 use pakon_image::colour;
 use pakon_image::framing::Format;
 use pakon_image::output::{self, Picture16};
-use pakon_image::{balance, fallback};
+use pakon_image::fallback;
 use pakon_oem::sba;
 use pakon_roll::{Env, FilmKind, Meta, Npy, Progress};
 
@@ -90,9 +94,9 @@ pub fn boost(d: [f32; 3], mid: f32, span: f32) -> [f32; 3] {
     d.map(|c| n + chroma * (c - dn))
 }
 
-const EXTS: &[&str] = &["dng", "nef", "nrw", "arw", "srf", "sr2", "cr2", "cr3", "crw", "raf", "orf", "rw2", "pef", "srw", "3fr", "iiq", "erf", "kdc", "mef", "mos"];
+const EXTS: &[&str] = &["raw", "tif", "tiff", "dng", "nef", "nrw", "arw", "srf", "sr2", "cr2", "cr3", "crw", "raf", "orf", "rw2", "pef", "srw", "3fr", "iiq", "erf", "kdc", "mef", "mos"];
 
-/// The raw files in `dir`, by name.
+/// The raw files in `dir`, by name. A scanner's infrared plane beside its scan (`<name>_IR.tif`) is not one.
 pub fn raw_files(dir: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir)
         .map(|rd| {
@@ -100,6 +104,7 @@ pub fn raw_files(dir: &Path) -> Vec<PathBuf> {
                 .map(|e| e.path())
                 .filter(|p| p.is_file() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
                 .filter(|p| p.extension().is_some_and(|e| EXTS.iter().any(|x| e.eq_ignore_ascii_case(x))))
+                .filter(|p| !p.file_stem().is_some_and(|n| n.to_string_lossy().to_ascii_uppercase().ends_with("_IR")))
                 .collect()
         })
         .unwrap_or_default();
@@ -107,11 +112,128 @@ pub fn raw_files(dir: &Path) -> Vec<PathBuf> {
     v
 }
 
-/// A decoded file: full-resolution linear RGB (0..65535), and whether it is a camera's (mosaic) raw.
-fn decode(path: &Path) -> Result<(Array3<u16>, bool), String> {
+/// Where a file's samples come from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// A camera's (mosaic) raw: a photo of the film, framed and given the density gain.
+    Camera,
+    /// Another scanner's file (DNG, TIFF): used whole, its film base scaled to the Pakon's.
+    Scanner,
+    /// A Pakon's planar raw: already in the Pakon's counts, used whole and as it is.
+    Pakon,
+}
+
+/// A decoded file: full-resolution linear RGB (0..65535; a Pakon's planar raw in the ribbon's counts), and
+/// where it comes from.
+fn decode(path: &Path) -> Result<(Array3<u16>, Source), String> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    match ext.as_str() {
+        // other cameras (Panasonic, Leica) write .raw too: a Pakon's is told by its header
+        "raw" => match decode_planar(path)? {
+            Some(rgb) => Ok((rgb, Source::Pakon)),
+            None => decode_raw(path),
+        },
+        "tif" | "tiff" => Ok((decode_tiff(path)?, Source::Scanner)),
+        _ => decode_raw(path),
+    }
+}
+
+/// `path` is a Pakon's planar raw (its header and size, [`decode_planar`]); its samples are not read.
+pub fn is_planar(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = std::fs::File::open(path) else { return false };
+    let len = f.metadata().map_or(0, |m| m.len());
+    let mut head = [0u8; 16];
+    if len < 16 || f.read_exact(&mut head).is_err() {
+        return false;
+    }
+    let word = |k: usize| u32::from_le_bytes([head[4 * k], head[4 * k + 1], head[4 * k + 2], head[4 * k + 3]]) as u64;
+    let (hs, w, h, bpp) = (word(0), word(1), word(2), word(3));
+    hs == 16 && bpp == 48 && w > 0 && h > 0 && w <= 20000 && h <= 20000 && len == 16 + w * h * 6
+}
+
+/// A Pakon's planar raw: a 16-byte header (u32 LE: header size 16, width, height, 48 bits per pixel), then the
+/// R, G and B planes of u16 LE, each `height` rows of `width`. The samples are the Pakon's flat-fielded 14-bit
+/// counts (its open gate at 16000, the dark level taken out); pakon-roll's ribbon keeps the A/D black, so
+/// each becomes `RAW_BLACK + 4 v`. `None` when the header is not a planar raw's. A save with "Use Color
+/// Correction" holds 12-bit RPD instead (nothing over 4095): that is refused, as it is no longer the scan.
+pub fn decode_planar(path: &Path) -> Result<Option<Array3<u16>>, String> {
+    use std::io::Read;
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    let mut f = std::fs::File::open(path).map_err(err)?;
+    let len = f.metadata().map_err(err)?.len();
+    let mut head = [0u8; 16];
+    if len < 16 || f.read_exact(&mut head).is_err() {
+        return Ok(None);
+    }
+    let word = |k: usize| u32::from_le_bytes([head[4 * k], head[4 * k + 1], head[4 * k + 2], head[4 * k + 3]]) as u64;
+    let (hs, w, h, bpp) = (word(0), word(1), word(2), word(3));
+    if hs != 16 || bpp != 48 || w == 0 || h == 0 || w > 20000 || h > 20000 || len != 16 + w * h * 6 {
+        return Ok(None);
+    }
+    let (w, h) = (w as usize, h as usize);
+    let mut bytes = vec![0u8; w * h * 6];
+    f.read_exact(&mut bytes).map_err(err)?;
+    let plane = w * h;
+    let at = |c: usize, i: usize| u16::from_le_bytes([bytes[2 * (c * plane + i)], bytes[2 * (c * plane + i) + 1]]);
+    let top = (0..plane).into_par_iter().step_by(7).map(|i| at(0, i).max(at(1, i)).max(at(2, i))).max().unwrap_or(0);
+    if top <= 4095 {
+        return Err(format!(
+            "{}: this Pakon raw was saved with colour correction (12-bit RPD). Save the frames again with \"Use Color Correction\" off.",
+            path.display()
+        ));
+    }
+    let black = pakon_image::RAW_BLACK;
+    let mut out = Array3::<u16>::zeros((h, w, 3));
+    out.axis_iter_mut(Axis(0)).into_par_iter().enumerate().for_each(|(y, mut row)| {
+        for x in 0..w {
+            for c in 0..3 {
+                row[(x, c)] = (black + 4.0 * at(c, y * w + x).min(16383) as f32).min(65535.0) as u16;
+            }
+        }
+    });
+    Ok(Some(out))
+}
+
+/// A 16-bit TIFF of the negative (RGB, RGBA or grey), its samples taken as linear. 8-bit and float TIFFs are
+/// refused: an 8-bit TIFF is a finished picture, not a scan of the film.
+fn decode_tiff(path: &Path) -> Result<Array3<u16>, String> {
+    use tiff::decoder::{Decoder, DecodingResult};
+    use tiff::ColorType;
+    let err = |e: tiff::TiffError| format!("{}: {e}", path.display());
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut d = Decoder::new(std::io::BufReader::new(f)).map_err(err)?.with_limits(tiff::decoder::Limits::unlimited());
+    let (w, h) = d.dimensions().map_err(err)?;
+    let (w, h) = (w as usize, h as usize);
+    let n = match d.colortype().map_err(err)? {
+        ColorType::RGB(16) => 3,
+        ColorType::RGBA(16) => 4,
+        ColorType::Gray(16) => 1,
+        t => return Err(format!("{}: a {t:?} TIFF; only 16-bit TIFFs of the negative (RGB or grey) can be inverted", path.display())),
+    };
+    let DecodingResult::U16(v) = d.read_image().map_err(err)? else {
+        return Err(format!("{}: not 16-bit samples", path.display()));
+    };
+    if v.len() < w * h * n {
+        return Err(format!("{}: {} samples for {w} x {h}", path.display(), v.len()));
+    }
+    let mut out = Array3::<u16>::zeros((h, w, 3));
+    out.axis_iter_mut(Axis(0)).into_par_iter().enumerate().for_each(|(y, mut row)| {
+        for x in 0..w {
+            let p = (y * w + x) * n;
+            for c in 0..3 {
+                row[(x, c)] = v[p + if n == 1 { 0 } else { c }];
+            }
+        }
+    });
+    Ok(out)
+}
+
+/// A file rawler decodes: a camera's raw or a DNG.
+fn decode_raw(path: &Path) -> Result<(Array3<u16>, Source), String> {
     use rawler::imgop::develop::{Intermediate, ProcessingStep, RawDevelop};
     let raw = rawler::decode_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let camera = raw.cpp == 1;
+    let source = if raw.cpp == 1 { Source::Camera } else { Source::Scanner };
     let dev = RawDevelop::new_with(&[ProcessingStep::Rescale, ProcessingStep::Demosaic, ProcessingStep::CropActiveArea]);
     let Intermediate::ThreeColor(rgb) = dev.develop_intermediate(&raw).map_err(|e| format!("{}: {e}", path.display()))? else {
         return Err(format!("{}: not an RGB raw", path.display()));
@@ -126,7 +248,7 @@ fn decode(path: &Path) -> Result<(Array3<u16>, bool), String> {
             }
         }
     });
-    Ok((out, camera))
+    Ok((out, source))
 }
 
 /// The `q` quantile (0..1) of `v` (sorted in place).
@@ -326,6 +448,8 @@ pub struct Scan {
     pub w: usize,
     /// A camera's (mosaic) raw: framed and given the density gain; else a scanner's file, used whole.
     pub camera: bool,
+    /// A Pakon's planar raw: in the Pakon's own counts, into the ribbon as it is.
+    pub pakon: bool,
     /// Its film base (camera: the clear film beside the picture; scanner: its 99.9th percentile).
     pub base: [f32; 3],
     /// The picture found: rows `y0..y1`, columns `x0..x1` (the whole scan for a scanner's file).
@@ -410,6 +534,27 @@ fn camera_median(scans: &[Scan], boxes: &[Crop]) -> Result<([f32; 3], f32, f32),
     Ok(([0, 1, 2].map(|c| if v[c].is_empty() { 0.0 } else { quantile(&mut v[c], 0.5) }), mid, hi))
 }
 
+/// How [`assemble`] lays the frames on the ribbon.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Layout {
+    /// Rows of clear film (the roll's film base) between frames, as on a scan of the roll.
+    pub gap: usize,
+    /// Each frame with its long side along the ribbon, as a scan's frames lie, turned a quarter
+    /// counter-clockwise (pakon-roll's export turns them back with its usual 90). Else across it, landscape.
+    pub along: bool,
+}
+
+/// The film base as the ribbon holds it: a Pakon's planar raws keep their own counts, so theirs (the median
+/// of their 99.9th percentiles: their thinnest picture, these files hold no clear film); every other file is
+/// scaled to [`TARGET`].
+pub fn ribbon_base(scans: &[Scan]) -> [f32; 3] {
+    let pakon: Vec<&Scan> = scans.iter().filter(|s| s.pakon).collect();
+    if pakon.is_empty() {
+        return TARGET;
+    }
+    [0, 1, 2].map(|k| quantile(&mut pakon.iter().map(|s| s.base[k]).collect::<Vec<_>>(), 0.5))
+}
+
 /// What [`assemble`] made: the ribbon's size, and per frame its rows on the ribbon and its turn (degrees
 /// clockwise that put it upright again).
 pub struct Built {
@@ -458,7 +603,8 @@ pub fn stage(files: &[PathBuf], work: &Path, progress: Option<Progress>) -> Resu
             .par_iter()
             .enumerate()
             .map(|(i, f)| {
-                let (rgb, camera) = decode(f)?;
+                let (rgb, source) = decode(f)?;
+                let (camera, pakon) = (source == Source::Camera, source == Source::Pakon);
                 let (h, w, _) = rgb.dim();
                 let (found, base) = if camera {
                     let (found, base) = find_frame_turned(rgb.view());
@@ -475,7 +621,7 @@ pub fn stage(files: &[PathBuf], work: &Path, progress: Option<Progress>) -> Resu
                 output::write_jpeg(&preview, quick.view(), 90, None)?;
                 let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                 emit(progress, &format!("Read {d}/{n}"), d as f64 / n as f64);
-                Ok(Scan { source: f.clone(), small, preview, h, w, camera, base, found })
+                Ok(Scan { source: f.clone(), small, preview, h, w, camera, pakon, base, found })
             })
             .collect()
     });
@@ -520,28 +666,43 @@ fn rows_at_width(h0: usize, w0: usize, w: usize) -> usize {
 /// portrait boxes turned to landscape, every frame scaled to the widest one's width (boxes of different sizes
 /// keep all of their picture; a frame as wide as the widest is not resampled), its film base scaled to the
 /// Pakon's. [`DECODERS`] raws at a time; each frame goes to the file as it is done.
-pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, progress: Option<Progress>) -> Result<Built, String> {
+pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, layout: Layout, progress: Option<Progress>) -> Result<Built, String> {
     if boxes.len() != scans.len() {
         return Err(format!("{} boxes for {} scans", boxes.len(), scans.len()));
     }
     let n = scans.len();
     let boxes: Vec<Crop> = scans.iter().zip(boxes).map(|(s, b)| b.clamp(s.h, s.w)).collect();
-    // clearly portrait only: a square 6x6 frame stays as it is
-    let turned: Vec<bool> = boxes.iter().map(|b| (b.y1 - b.y0) * 10 > (b.x1 - b.x0) * 11).collect();
-    // each box's (rows, cols) once landscape
+    // clearly portrait only (along the ribbon: clearly landscape): a square 6x6 frame stays as it is
+    let turned: Vec<bool> = boxes
+        .iter()
+        .map(|b| {
+            let (h, w) = (b.y1 - b.y0, b.x1 - b.x0);
+            if layout.along {
+                w * 10 > h * 11
+            } else {
+                h * 10 > w * 11
+            }
+        })
+        .collect();
+    // each box's (rows, cols) once laid on the ribbon
     let upright = |b: &Crop, t: bool| if t { (b.x1 - b.x0, b.y1 - b.y0) } else { (b.y1 - b.y0, b.x1 - b.x0) };
     let cols = boxes.iter().zip(&turned).map(|(b, &t)| upright(b, t).1).max().unwrap_or(0);
     // every frame's rows known first, so the header goes before the frames
     let heights: Vec<usize> = boxes.iter().zip(&turned).map(|(b, &t)| upright(b, t)).map(|(h0, w0)| rows_at_width(h0, w0, cols)).collect();
     let mut frames = vec![];
     let mut rows = 0usize;
-    for &h in &heights {
+    for (i, &h) in heights.iter().enumerate() {
+        if i > 0 {
+            rows += layout.gap;
+        }
         frames.push((rows, rows + h));
         rows += h;
     }
+    // the clear film between frames: the film base, as the ribbon holds it
+    let fill = ribbon_base(scans).map(|v| v.round().clamp(0.0, 65535.0) as u16);
 
-    // scanner files share the roll's film base (the median of their own)
-    let scan: Vec<&Scan> = scans.iter().filter(|s| !s.camera).collect();
+    // scanner files share the roll's film base (the median of their own); a Pakon's raws keep their counts
+    let scan: Vec<&Scan> = scans.iter().filter(|s| !s.camera && !s.pakon).collect();
     let roll_base = (!scan.is_empty()).then(|| [0, 1, 2].map(|k| quantile(&mut scan.iter().map(|s| s.base[k]).collect::<Vec<_>>(), 0.5)));
 
     // camera photos: the roll's median density per channel, about which [`CHANNEL`] scales
@@ -562,9 +723,14 @@ pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, progress: Option<
             None => full.slice(s![b.y0..b.y1, b.x0..b.x1, ..]),
         };
         if turned[i] {
-            // clockwise to landscape; the saved edit turns it back counter-clockwise (270)
             v.swap_axes(0, 1);
-            v.invert_axis(Axis(1));
+            if layout.along {
+                // counter-clockwise, its long side along the ribbon: the export's usual 90 turns it back
+                v.invert_axis(Axis(0));
+            } else {
+                // clockwise to landscape; the saved edit turns it back counter-clockwise (270)
+                v.invert_axis(Axis(1));
+            }
         }
         let resized = (v.dim().1 != cols).then(|| resize_to_width(v, cols));
         let a = resized.as_ref().map_or(v, |r| r.view());
@@ -573,6 +739,16 @@ pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, progress: Option<
         let base = if st.camera { st.base } else { roll_base.unwrap_or(st.base) };
         let m = if st.camera { CHANNEL } else { [1.0; 3] };
         let mut buf = vec![0u16; cols * 3 * h];
+        if st.pakon {
+            buf.par_chunks_mut(cols * 3).enumerate().for_each(|(y, row)| {
+                for x in 0..cols {
+                    for c in 0..3 {
+                        row[x * 3 + c] = a[(y, x, c)];
+                    }
+                }
+            });
+            return Ok(buf);
+        }
         buf.par_chunks_mut(cols * 3).enumerate().for_each(|(y, row)| {
             for x in 0..cols {
                 let d = [0, 1, 2].map(|c| pivot[c] + m[c] * ((base[c].max(1.0) / (a[(y, x, c)] as f32).max(1.0)).log10() - pivot[c]));
@@ -595,7 +771,14 @@ pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, progress: Option<
         let end = (start + DECODERS).min(n);
         emit(progress, &format!("Framing {end}/{n}"), start as f64 / n as f64);
         let done: Vec<Result<Vec<u16>, String>> = pool.install(|| (start..end).into_par_iter().map(frame).collect());
-        for buf in done {
+        for (k, buf) in done.into_iter().enumerate() {
+            if start + k > 0 && layout.gap > 0 {
+                bytes.clear();
+                for _ in 0..layout.gap * cols {
+                    bytes.extend(fill.iter().flat_map(|v| v.to_le_bytes()));
+                }
+                out.write_all(&bytes).map_err(io)?;
+            }
             for chunk in buf?.chunks(1 << 20) {
                 bytes.clear();
                 bytes.extend(chunk.iter().flat_map(|v| v.to_le_bytes()));
@@ -604,7 +787,16 @@ pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, progress: Option<
         }
     }
     out.flush().map_err(io)?;
-    Ok(Built { rows, cols, frames, turns: turned.iter().map(|&t| if t { 270 } else { 0 }).collect() })
+    // the turn that puts each frame upright: across the ribbon, back from portrait; along it, the export's 90
+    // does that for a frame laid there, and one already along it (portrait, square) needs a turn back
+    let turns = turned
+        .iter()
+        .map(|&t| match (layout.along, t) {
+            (false, true) | (true, false) => 270,
+            _ => 0,
+        })
+        .collect();
+    Ok(Built { rows, cols, frames, turns })
 }
 
 impl Built {
@@ -617,33 +809,61 @@ impl Built {
 /// pakon-roll's prescan for staged scans: cut each to its box in `boxes` (the boxes found, or moved by
 /// hand), write the ribbon to the work folder, and give the roll's [`Meta`] (the frames placed, the roll
 /// balance, a preview strip) and the frames' layout on the ribbon.
-pub fn prescan(env: &Env, scans: &[Scan], boxes: &[Crop], film: FilmKind, fmt: Format, progress: Option<Progress>) -> Result<(Meta, Built), String> {
+pub fn prescan(env: &Env, scans: &[Scan], boxes: &[Crop], film: FilmKind, fmt: Format, layout: Layout, progress: Option<Progress>) -> Result<(Meta, Built), String> {
     std::fs::create_dir_all(&env.work_dir).map_err(|e| format!("{}: {e}", env.work_dir.display()))?;
     env.clear_work(false);
     let _ = std::fs::remove_file(env.ir_ribbon_path());
     let _ = std::fs::remove_file(env.ir_noise_path());
     let framing = |s: &str, p: f64| emit(progress, s, 0.9 * p);
-    let built = assemble(scans, boxes, &env.ribbon_path(), Some(&framing))?;
-    let meta = meta(env, &built, film, fmt, progress)?;
+    let built = assemble(scans, boxes, &env.ribbon_path(), layout, Some(&framing))?;
+    let meta = meta(env, &built, ribbon_base(scans), film, fmt, progress)?;
     Ok((meta, built))
+}
+
+/// The Pakon's planar raws in `dir`, by name (its other files left out).
+pub fn planar_files(dir: &Path) -> Vec<PathBuf> {
+    raw_files(dir).into_iter().filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw")) && is_planar(p)).collect()
+}
+
+/// A folder of a Pakon's planar raws (its saves of frames without colour correction) as a roll, nothing else
+/// in it: each raw one frame, whole, in the Pakon's own counts. Gives the roll's [`Meta`] (its frames in
+/// order on the ribbon, `centres`) and each frame's rows.
+pub fn planar_roll(env: &Env, dir: &Path, film: FilmKind, progress: Option<Progress>) -> Result<(Meta, Vec<usize>), String> {
+    let files = planar_files(dir);
+    if files.is_empty() {
+        return Err(format!("no Pakon planar raws in {}", dir.display()));
+    }
+    std::fs::create_dir_all(&env.work_dir).map_err(|e| format!("{}: {e}", env.work_dir.display()))?;
+    let reading = |s: &str, p: f64| emit(progress, s, 0.3 * p);
+    let scans = stage(&files, &env.work_dir, Some(&reading))?;
+    let boxes: Vec<Crop> = scans.iter().map(|s| s.found).collect();
+    // laid as a scan's frames: long side along the ribbon, 2 mm of clear film between 36 mm frames
+    let long = scans.iter().map(|s| s.h.max(s.w)).max().unwrap_or(0);
+    let layout = Layout { gap: long / 18, along: true };
+    let framing = |s: &str, p: f64| emit(progress, s, 0.3 + 0.7 * p);
+    let (meta, built) = prescan(env, &scans, &boxes, film, Format::Full, layout, Some(&framing))?;
+    Ok((meta, built.widths()))
 }
 
 /// The preview strip's height (pakon-roll's).
 const PREVIEW_H: f64 = 500.0;
 
 /// The roll's [`Meta`] from its ribbon: the boxes placed, the roll balance, a preview strip.
-fn meta(env: &Env, built: &Built, film: FilmKind, fmt: Format, progress: Option<Progress>) -> Result<Meta, String> {
+fn meta(env: &Env, built: &Built, base: [f32; 3], film: FilmKind, fmt: Format, progress: Option<Progress>) -> Result<Meta, String> {
     let npy = Npy::open(&env.ribbon_path())?;
     let rgb = npy.view3()?;
     let (rows, cols) = (built.rows, built.cols);
     let centres: Vec<i64> = built.frames.iter().map(|&(a, b)| ((a + b) / 2) as i64).collect();
     let frame_w = built.widths().into_iter().max().unwrap_or(rows);
+    // from one frame to the next (gaps between them included)
+    let mut steps: Vec<f32> = centres.windows(2).map(|c| (c[1] - c[0]) as f32).collect();
+    let pitch = if steps.is_empty() { frame_w } else { quantile(&mut steps, 0.5).round() as usize };
 
     emit(progress, "Rendering preview", 0.92);
     let ds = ((rows as f64 / 20000.0).ceil() as usize).max((cols as f64 / PREVIEW_H).round() as usize).max(1);
     let small = rgb.slice(s![..;ds, ..;ds, ..]).to_owned();
     let oem = env.oem_path();
-    let base = TARGET.map(|v| v as f64);
+    let base = base.map(|v| v as f64);
     let mut rpd_balance = None;
     let (sba_dpi, scene_dmin) = match &oem {
         Some(o) => (
@@ -654,11 +874,12 @@ fn meta(env: &Env, built: &Built, film: FilmKind, fmt: Format, progress: Option<
     };
     let pos = match &oem {
         Some(o) => {
-            let bal = balance::roll_balance(small.view(), &o.negmat, &o.lut, balance::OEM_BALANCE);
+            // as a scan's strip: the roll's mean scene balance over its frames
+            let (out, bal) = pakon_roll::oem_strip(env, rgb, small.view(), &centres, frame_w as i64, o, sba_dpi.as_deref(), scene_dmin, film.grey());
             rpd_balance = Some(bal);
-            colour::render_oem_scp(small.view(), &o.negmat, &o.lut, &o.table, None, Some(&bal), None, None, None, None, film.grey())
+            out
         }
-        None => fallback::invert_c41(small.view(), TARGET, &colour::c41_lut()),
+        None => fallback::invert_c41(small.view(), base.map(|v| v as f32), &colour::c41_lut()),
     };
     let strip = output::preview_strip(output::to_u8(&Picture16::Rgb(pos.view())).view());
     output::write_jpeg(&env.preview_path(), strip.view(), 85, None)?;
@@ -670,7 +891,7 @@ fn meta(env: &Env, built: &Built, film: FilmKind, fmt: Format, progress: Option<
         rpd_balance: rpd_balance.map(|b| [b.gain.map(|v| v as f64), b.offset.map(|v| v as f64)]),
         rows,
         cols,
-        pitch: frame_w,
+        pitch,
         frame_w,
         box_w: Format::ALL.iter().map(|f| (f.name().to_string(), frame_w)).collect(),
         format: fmt,
@@ -695,6 +916,19 @@ fn meta(env: &Env, built: &Built, film: FilmKind, fmt: Format, progress: Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planar_raw_from_open_pakon_reads_back() {
+        // open-pakon's "Pakon RAWs" export, opened here: the counts come back as they were (to the 4 a step)
+        let dir = std::env::temp_dir().join(format!("planar-folder-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = Array3::from_shape_fn((4, 6, 3), |(y, x, c)| (300 + 4 * (2000 + 2300 * y + 900 * x + 1000 * c)) as u16);
+        let raw = dir.join("frame_01.raw");
+        output::write_planar_raw(&raw, a.view()).unwrap();
+        let back = decode_planar(&raw).unwrap().expect("read as a planar raw");
+        assert_eq!(back, a);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     fn ramp(h: usize, w: usize) -> Array3<u16> {
         Array3::from_shape_fn((h, w, 3), |(y, x, c)| (y * 1000 + x * 10 + c) as u16)

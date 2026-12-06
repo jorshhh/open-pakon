@@ -15,15 +15,17 @@ const name = computed(() => (roll.path ? splitPath(roll.path).name : 'No raw ope
 const dir = computed(() => (roll.path ? splitPath(roll.path).dir : ''));
 const dx = computed(() => roll.dx ? `DX: ${roll.dx.name ? roll.dx.name + ' · ' : ''}ISO ${roll.dx.iso}` : '');
 
-// Picking another film type processes the open raw again.
-function filmChanged() { if (roll.path) processRaw(); }
+const pencil = '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/>';
+// another roll of the same kind: a scan's .raw, or a folder of planar RAWs
+const change = () => pick(roll.planar ? 'planar' : 'raw');
+const changeTip = computed(() => (roll.planar ? 'Open another folder of planar RAWs' : 'Open another raw'));
 </script>
 
 <template>
   <Card title="Process">
     <template #info>
       <InfoTip label="About opening a raw"
-               tip="A .raw is read where it is, never copied. Its frames open in Frames, with any boxes you saved before." />
+               tip="A .raw is read where it is, never copied. Its frames open in Frames, with any boxes you saved before. Planar RAWs (frames the Pakon software saved) open as a folder, one frame per file." />
     </template>
     <div :class="['flex flex-wrap items-center gap-3.5 border-2 border-ink px-3.5 py-3', roll.path ? 'bg-surface-2' : 'border-dashed']" :title="roll.path">
       <div class="min-w-0 flex-[1_1_220px] font-mono">
@@ -31,12 +33,15 @@ function filmChanged() { if (roll.path) processRaw(); }
         <div v-if="dir" class="mt-0.5 truncate text-small text-muted">{{ dir }}</div>
         <div v-if="dx" class="mt-0.5 truncate text-small text-muted">{{ dx }}</div>
       </div>
+      <Btn variant="ghost" icon :title="changeTip" :aria-label="changeTip" :disabled="roll.processing" @click="change">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" aria-hidden="true" v-html="pencil"></svg>
+      </Btn>
       <label class="flex items-center gap-2 font-mono text-body font-semibold">Film
-        <select v-model="roll.film" aria-label="Film type of the raw" :disabled="roll.processing" @change="filmChanged">
+        <select v-model="roll.film" aria-label="Film type of the raw" :disabled="roll.processing">
           <option v-for="f in FILMS" :key="f.id" :value="f.id">{{ f.name }}</option>
         </select>
       </label>
-      <Btn :disabled="roll.processing" @click="pick(true)">Open…</Btn>
+      <Btn :disabled="roll.processing || !roll.path" @click="processRaw">Process</Btn>
     </div>
     <ProgressBar :show="roll.processing" :value="roll.pct" :label="roll.step" />
     <MsgLine v-if="roll.procMsg.text" :msg="roll.procMsg" tag="div" class="mt-2" />

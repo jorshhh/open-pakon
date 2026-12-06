@@ -14,3 +14,4 @@ ndarray = { version = "0.16", features = ["rayon"] }
 ndarray-npy = "0.9"
 rayon = "1"
 rawler = "0.8"
+tiff = "0.11"

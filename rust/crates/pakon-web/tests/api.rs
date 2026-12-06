@@ -124,7 +124,7 @@ async fn routes_without_a_scanner() {
     std::fs::write(&raw, b"").unwrap();
     std::fs::write(work.join("roll.raw.film"), "slide\n").unwrap();
     let (s, v) = call(&r, "POST", "/api/open", Some(json!({"path": raw}))).await;
-    assert_eq!((s, v), (StatusCode::OK, json!({"path": raw, "film": "slide", "format": "full", "dx": null})));
+    assert_eq!((s, v), (StatusCode::OK, json!({"path": raw, "film": "slide", "format": "full", "dx": null, "planar": false})));
     let (s, v) = call(&r, "POST", "/api/open", Some(json!({"path": work.join("y.txt")}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(v["error"].as_str().unwrap().starts_with("not a .raw file: "));

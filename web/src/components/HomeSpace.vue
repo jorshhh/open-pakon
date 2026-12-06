@@ -18,9 +18,15 @@ const name = 'font-display text-title font-bold uppercase';
         <span :class="name">Start a scan</span>
         <span class="mt-1 flex items-center gap-1.5 font-mono text-small font-semibold uppercase"><Dot :state="homeState" />{{ homeText }}</span>
       </button>
-      <button :class="[choice, 'bg-surface-2']" @click="pick(true)">
+      <button :class="[choice, 'bg-surface-2']" @click="pick('raw')">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3z"/><path d="M12 11v5M9.5 13.5L12 16l2.5-2.5"/></svg>
         <span :class="name">Open a raw</span>
+        <span class="mt-1 font-mono text-small font-semibold uppercase">A roll this app scanned</span>
+      </button>
+      <button :class="[choice, 'bg-surface-2']" @click="pick('planar')">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" aria-hidden="true"><rect x="3" y="4" width="8" height="7"/><rect x="13" y="4" width="8" height="7"/><rect x="3" y="13" width="8" height="7"/><rect x="13" y="13" width="8" height="7"/></svg>
+        <span :class="name">Open planar RAWs</span>
+        <span class="mt-1 font-mono text-small font-semibold uppercase">A folder of frames</span>
       </button>
     </div>
   </Card>
