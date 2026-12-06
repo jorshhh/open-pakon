@@ -113,7 +113,7 @@ String workDir() {
   final dir = Directory(override.isNotEmpty
       ? override
       : Platform.isWindows
-          ? '${Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path}\\pakon-film\\work'
+          ? '${Platform.environment['LOCALAPPDATA'] ?? Directory.systemTemp.path}\\pakon-invert\\work'
           : '${Platform.environment['HOME']}/Library/Caches/pakon-invert/work');
   dir.createSync(recursive: true);
   return dir.path;

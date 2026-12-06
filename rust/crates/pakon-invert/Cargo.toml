@@ -1,0 +1,18 @@
+[package]
+name = "pakon_invert"
+version = "0.1.0"
+description = "C API for Pakon Invert (apps/invert, Flutter) over pakon-folder and pakon-roll: open a folder of raws, preview, export."
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pakon-folder = { path = "../pakon-folder" }
+pakon-roll = { path = "../pakon-roll" }
+pakon-image = { path = "../pakon-image" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }

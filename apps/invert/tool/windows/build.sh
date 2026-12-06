@@ -1,11 +1,11 @@
 #!/bin/bash
-# Build Pakon Film for 64-bit Windows 10 or 11 on a Mac (or Linux): no Windows machine needed.
+# Build Pakon Invert for 64-bit Windows 10 or 11 on a Mac (or Linux): no Windows machine needed.
 #
 #   tool/windows/build.sh
 #
 # Output, in dist/windows/:
-#   Pakon-Film-Setup.exe        a per-user installer (installer.nsi): no administrator rights
-#   Pakon-Film-windows-x64.zip  the same app as a folder, to run without installing
+#   Pakon-Invert-Setup.exe        a per-user installer (installer.nsi): no administrator rights
+#   Pakon-Invert-windows-x64.zip  the same app as a folder, to run without installing
 #
 # `flutter build windows` runs only on Windows, so this does its steps itself, as open-pakon's
 # packaging/windows/build.sh does for the Rust app:
@@ -14,29 +14,32 @@
 #                        Dart kernel (Flutter's frontend server, for Windows, with pakon_invert.dll as the
 #                        library behind native.dart's @Native functions)
 #   in Docker (Dockerfile here: MinGW, Wine, Rust's x86_64-pc-windows-gnu, NSIS):
-#     pakon_invert.dll     native/ and ../pakon-macos's crates, cross-compiled with MinGW, linked statically
+#     pakon_invert.dll   rust/crates/pakon-invert and the workspace's crates, cross-compiled with MinGW, linked statically
 #     data/app.so        the kernel compiled ahead of time by Flutter's own gen_snapshot.exe, under Wine
-#     Pakon Film.exe     windows/runner, Flutter's C++ wrapper and the file_selector_windows plugin, built
+#     Pakon Invert.exe   windows/runner, Flutter's C++ wrapper and the file_selector_windows plugin, built
 #                        with MinGW against Flutter's prebuilt flutter_windows.dll
 #
 # The Windows engine files (flutter_windows.dll, gen_snapshot.exe, icudtl.dat) are downloaded once for the
 # installed Flutter's engine, into build/windows-cross/engine/. Needs: Flutter, Docker, the colour engine's
-# resources in assets/pakon (tool/sync_resources.sh) and ../pakon-macos.
+# resources in assets/pakon (tool/sync_resources.sh).
+#
+# INVERT_VERSION (e.g. 0.2.0) overrides pubspec.yaml's version: the release workflow sets it from the tag.
 #
 # The installer is not signed, so SmartScreen warns the first time ("More info", then "Run anyway").
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
+# REPO: the app (apps/invert); ROOT: the repository, with the Rust workspace in rust/
 REPO="$(cd "$HERE/../.." && pwd)"
-LIB="$(cd "$REPO/../pakon-macos" && pwd)"
+ROOT="$(cd "$REPO/../.." && pwd)"
 OUT="$REPO/build/windows-cross"
 DIST="$REPO/dist/windows"
-NAME="Pakon Film"
-IMAGE=pakon-film-win-build
+NAME="Pakon Invert"
+IMAGE=pakon-invert-win-build
 TRIPLE=x86_64-pc-windows-gnu
 
 # pubspec's version: 0.1.0+1 is version 0.1.0, build 1
-FULL="$(sed -n 's/^version: *//p' "$REPO/pubspec.yaml")"
+FULL="${INVERT_VERSION:-$(sed -n 's/^version: *//p' "$REPO/pubspec.yaml")}"
 VERSION="${FULL%%+*}"
 BUILD="${FULL#*+}"; [ "$BUILD" != "$FULL" ] || BUILD=0
 IFS=. read -r MAJOR MINOR PATCH <<<"$VERSION"
@@ -122,7 +125,7 @@ if [ "${1:-}" != --inside ]; then
     mkdir -p "$OUT/cargo-registry" "$DIST"
     exec docker run --rm --platform linux/amd64 -u "$(id -u):$(id -g)" -e HOME=/tmp -e ENGINE="$ENGINE" \
         -v "$OUT/cargo-registry:/usr/local/cargo/registry" \
-        -v "$REPO:$REPO" -v "$LIB:$LIB" -w "$REPO" "$IMAGE" "$HERE/build.sh" --inside
+        -e INVERT_VERSION="${INVERT_VERSION:-}" -v "$ROOT:$ROOT" -w "$REPO" "$IMAGE" "$HERE/build.sh" --inside
 fi
 
 # ---- in Docker ----
@@ -141,7 +144,7 @@ cp "$("$CC" -print-file-name=libwinpthread.a)" "$STATIC/libpthread.dll.a"
 cp "$STATIC/libpthread.dll.a" "$STATIC/libpthread.a"
 CARGO_TARGET_DIR="$OUT/target" CC_x86_64_pc_windows_gnu="$CC" CXX_x86_64_pc_windows_gnu="$CXX" \
     BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="-I$("$CC" -print-file-name=include) --sysroot=/usr/x86_64-w64-mingw32" \
-    cargo rustc --release --locked -p pakon_invert --lib --crate-type cdylib --target "$TRIPLE" \
+    cargo rustc --manifest-path "$ROOT/rust/Cargo.toml" --release --locked -p pakon_invert --lib --crate-type cdylib --target "$TRIPLE" \
     -- -L "native=$STATIC" -C target-feature=+crt-static
 x86_64-w64-mingw32-strip -o "$STAGE/pakon_invert.dll" "$OUT/target/$TRIPLE/release/pakon_invert.dll"
 
@@ -196,8 +199,8 @@ for f in "$STAGE/$NAME.exe" "$STAGE/pakon_invert.dll"; do
 done
 
 step "zip and installer"
-rm -f "$DIST/Pakon-Film-windows-x64.zip" "$DIST/Pakon-Film-Setup.exe"
-(cd "$DIST/stage" && python3 -m zipfile -c "$DIST/Pakon-Film-windows-x64.zip" "$NAME")
-makensis -V2 -DVERSION="$VERSION" -DSTAGE="$DIST/stage" -DOUTFILE="$DIST/Pakon-Film-Setup.exe" "$HERE/installer.nsi"
+rm -f "$DIST/Pakon-Invert-windows-x64.zip" "$DIST/Pakon-Invert-Setup.exe"
+(cd "$DIST/stage" && python3 -m zipfile -c "$DIST/Pakon-Invert-windows-x64.zip" "$NAME")
+makensis -V2 -DVERSION="$VERSION" -DSTAGE="$DIST/stage" -DOUTFILE="$DIST/Pakon-Invert-Setup.exe" "$HERE/installer.nsi"
 rm -rf "$DIST/stage"
-du -sh "$DIST"/Pakon-Film-*
+du -sh "$DIST"/Pakon-Invert-*

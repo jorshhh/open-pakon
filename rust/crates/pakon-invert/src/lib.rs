@@ -12,6 +12,8 @@
 //! `{"ok": true, ...}` or `{"ok": false, "error": "..."}`; free it with [`pf_free_string`]. JPEG bytes are
 //! freed with [`pf_free_bytes`]. Calls block: the app makes them off its UI thread.
 
+// macOS only: its flags are macOS's, and only macOS's allocator keeps what is freed (alloc.rs)
+#[cfg(target_os = "macos")]
 mod alloc;
 
 use std::ffi::{c_char, CStr, CString};
@@ -24,6 +26,7 @@ use pakon_folder::{Crop, Scan};
 use pakon_roll::{ColorEngine, Env, ExportRequest, FilmKind, Meta, Orient, Previewer};
 use serde_json::{json, Value};
 
+#[cfg(target_os = "macos")]
 #[global_allocator]
 static ALLOCATOR: alloc::Allocator = alloc::Allocator;
 

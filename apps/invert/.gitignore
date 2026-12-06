@@ -47,11 +47,7 @@ app.*.map.json
 # Widget Preview related
 .widget_preview/
 
-# Rust
-/target/
-/native/target/
-
-# Copied from ../pakon-macos by tool/sync_resources.sh
+# Copied from the repository's oem/ and profiles/ by tool/sync_resources.sh
 /assets/pakon/
 
 # notarized DMGs (tool/notarize.sh)

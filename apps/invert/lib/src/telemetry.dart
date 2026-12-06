@@ -8,7 +8,7 @@
 // Opt-in: nothing is sent until the user says yes in the first-launch prompt, and each kind has its own switch
 // (the top bar's reports menu). Only release builds send, unless PAKON_TELEMETRY=1; PAKON_TELEMETRY=0 turns it
 // off everywhere. The choice is kept in ~/Library/Application Support/dev.pakon.pakonInvert/settings.json on macOS,
-// %LOCALAPPDATA%\pakon-film\settings.json on Windows (beside the work folder; the uninstaller removes both).
+// %LOCALAPPDATA%\pakon-invert\settings.json on Windows (beside the work folder; the uninstaller removes both).
 //
 // Events go straight to Rybbit's /api/track, dropped on any failure. Never sent: images, file or folder names
 // (the open roll's folder and raw names, and the home folder, are taken out of error messages). The user is a
@@ -46,7 +46,7 @@ class Telemetry extends ChangeNotifier {
 
   static String get _home => Platform.environment[Platform.isWindows ? 'USERPROFILE' : 'HOME'] ?? '';
   static File get _file => Platform.isWindows
-      ? File('${Platform.environment['LOCALAPPDATA'] ?? _home}\\pakon-film\\settings.json')
+      ? File('${Platform.environment['LOCALAPPDATA'] ?? _home}\\pakon-invert\\settings.json')
       : File('$_home/Library/Application Support/dev.pakon.pakonInvert/settings.json');
 
   void _load() {

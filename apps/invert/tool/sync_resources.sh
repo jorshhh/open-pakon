@@ -1,9 +1,9 @@
 #!/bin/sh
-# Copy the colour engine's resources (oem/, profiles/) from ../pakon-macos into assets/pakon/, which the app
-# bundles. Run it once after cloning and again when they change there.
+# Copy the colour engine's resources (oem/, profiles/ at the repository's root) into assets/pakon/, which the app
+# bundles. Run it once after cloning and again when they change.
 set -e
 here=$(cd "$(dirname "$0")/.." && pwd)
-lib="$here/../pakon-macos"
+lib="$here/../.."
 rm -rf "$here/assets/pakon"
 mkdir -p "$here/assets/pakon"
 cp -R "$lib/oem" "$lib/profiles" "$here/assets/pakon/"

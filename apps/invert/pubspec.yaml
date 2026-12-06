@@ -25,7 +25,7 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
-  # The colour engine's resources (oem/, profiles/ of ../pakon-macos), copied by tool/sync_resources.sh.
+  # The colour engine's resources (oem/, profiles/ at the repository's root), copied by tool/sync_resources.sh.
   assets:
     - assets/pakon/oem/
     - assets/pakon/oem/ansel/

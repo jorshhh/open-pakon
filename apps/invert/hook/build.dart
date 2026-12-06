@@ -1,17 +1,19 @@
-// Builds the Rust library (native/, over crates/pakon-folder and ../pakon-macos's pakon-roll) with cargo and bundles it as the
-// app's code asset `package:pakon_invert/pakon_invert.dart`.
+// Builds the Rust library (rust/crates/pakon-invert, over pakon-folder and pakon-roll in the same workspace) with cargo and
+// bundles it as the app's code asset `package:pakon_invert/pakon_invert.dart`.
 import 'dart:io';
 
 import 'package:code_assets/code_assets.dart';
 import 'package:hooks/hooks.dart';
 
-const _crates = ['pakon-roll', 'pakon-image', 'pakon-oem', 'pakon-proto'];
+const _crates = ['pakon-folder', 'pakon-roll', 'pakon-image', 'pakon-oem', 'pakon-proto'];
 
 void main(List<String> args) async {
   await build(args, (input, output) async {
     if (!input.config.buildCodeAssets) return;
     final code = input.config.code;
-    final native = input.packageRoot.resolve('native/');
+    // the repository's Rust workspace: apps/invert is two folders down
+    final rust = input.packageRoot.resolve('../../rust/');
+    final native = rust.resolve('crates/pakon-invert/');
     final targetDir = input.outputDirectoryShared.resolve('cargo/');
     final Uri lib;
     if (code.targetOS == OS.linux) {
@@ -33,17 +35,15 @@ void main(List<String> args) async {
     ));
 
     // run again when any Rust source it builds from changes (cargo itself is incremental)
-    final lib_ = Directory.fromUri(input.packageRoot.resolve('../pakon-macos/rust/crates/'));
-    final folder = input.packageRoot.resolve('crates/pakon-folder/');
+    final lib_ = Directory.fromUri(rust.resolve('crates/'));
     final roots = [
       Directory.fromUri(native.resolve('src/')),
-      Directory.fromUri(folder.resolve('src/')),
       for (final c in _crates) Directory('${lib_.path}$c/src'),
     ];
     output.dependencies.addAll([
-      input.packageRoot.resolve('Cargo.toml'),
+      rust.resolve('Cargo.toml'),
+      rust.resolve('Cargo.lock'),
       native.resolve('Cargo.toml'),
-      folder.resolve('Cargo.toml'),
       for (final c in _crates) Uri.file('${lib_.path}$c/Cargo.toml'),
       for (final d in roots)
         if (d.existsSync())
