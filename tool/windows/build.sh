@@ -65,6 +65,17 @@ if [ "${1:-}" != --inside ]; then
     printf '%s' "$NATIVE" > "$OUT/native_assets.json"
 
     step "Dart kernel (Windows, release)"
+    # reports as tool/release.sh sets them for macOS: from release.env, or none (the app never sends or asks)
+    DEFINES=(-DPAKON_VERSION="$VERSION")
+    if [ -f "$REPO/release.env" ]; then
+        set -a; . "$REPO/release.env"; set +a
+        if [ -n "${PAKON_RYBBIT_URL:-}" ] && [ -n "${PAKON_RYBBIT_SITE_ID:-}" ] && [ -n "${PAKON_RYBBIT_DOMAIN:-}" ]; then
+            echo "reports: on (opt-in) to $PAKON_RYBBIT_URL, site $PAKON_RYBBIT_DOMAIN"
+            DEFINES+=(-DPAKON_RYBBIT_URL="$PAKON_RYBBIT_URL" -DPAKON_RYBBIT_SITE_ID="$PAKON_RYBBIT_SITE_ID"
+                      -DPAKON_RYBBIT_DOMAIN="$PAKON_RYBBIT_DOMAIN")
+        fi
+    fi
+    [ ${#DEFINES[@]} -gt 1 ] || echo "reports: off (no release.env with PAKON_RYBBIT_URL / _SITE_ID / _DOMAIN)"
     REGISTRANT="$REPO/.dart_tool/flutter_build/dart_plugin_registrant.dart"
     [ -f "$REGISTRANT" ] || { echo "no $REGISTRANT (flutter build bundle makes it)" >&2; exit 1; }
     "$SDK/bin/dartaotruntime" "$SDK/bin/snapshots/frontend_server_aot.dart.snapshot" \
@@ -76,7 +87,7 @@ if [ "${1:-}" != --inside ]; then
         --packages "$REPO/.dart_tool/package_config.json" --output-dill "$OUT/app.dill" \
         --source "file://$REGISTRANT" --source package:flutter/src/dart_plugin_registrant.dart \
         "-Dflutter.dart_plugin_registrant=file://$REGISTRANT" \
-        --native-assets "$OUT/native_assets.json" --verbosity=error \
+        --native-assets "$OUT/native_assets.json" --verbosity=error "${DEFINES[@]}" \
         package:pakon_invert/main.dart >/dev/null
     [ -s "$OUT/app.dill" ] || { echo "the kernel was not written" >&2; exit 1; }
 
