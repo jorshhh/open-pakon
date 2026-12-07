@@ -285,6 +285,15 @@ This implementation (`cmd::wait_lamp`): event service every 200 ms, LOW
 `0x83` and `0x88` once a second; stable on a LOW event status or flags with
 bit `0x02`; a flags fault (`0x40`) or 300 s ends the run.
 
+Lamp check ignored (`--ignore-lamp`, the app's Scan anyway after a lamp
+failure): for a lamp module that never reaches its setpoint. Reported on an
+F-135: the lamp stays near 30 °C and the first `0x83` read is
+`0x70`. A fault no longer ends the wait while the lamp is below 42 °C (the
+setpoint plus the fault band); the wait ends once ten one-second readings
+agree within 0.25 °C, or at 300 s, and calibration runs at that
+temperature. Nothing extra is sent. The OEM has no such option: it clamps
+`LampTempWorking` to 37–48 °C [C].
+
 ## Light calibration
 
 Light calibration (LED currents and duties, A/D gains and offsets, per-column

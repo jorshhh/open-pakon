@@ -454,12 +454,15 @@ pub struct ScanOptions {
     /// Strip mode: cut strips fed one after another into one raw; off, the
     /// scan ends with the film (a full roll or one strip).
     pub strips: bool,
+    /// Go on when the lamp reports a fault while cold (a lamp module that
+    /// never reaches its setpoint); the operator's choice after a failure.
+    pub ignore_lamp: bool,
     pub timeout: Duration,
 }
 
 impl Default for ScanOptions {
     fn default() -> Self {
-        ScanOptions { base: 16, ir: true, film: Film::C41, recalibrate: false, max_bytes: 4096 << 20, strips: false, timeout: Duration::from_millis(1000) }
+        ScanOptions { base: 16, ir: true, film: Film::C41, recalibrate: false, max_bytes: 4096 << 20, strips: false, ignore_lamp: false, timeout: Duration::from_millis(1000) }
     }
 }
 
@@ -492,7 +495,7 @@ fn scan_body(link: &mut dyn Link, s: &crate::session::Session, eeprom_dir: &Path
             _ => "colour negative",
         }
     ));
-    calib::lamp_wait(link, &s.st, t, "scan-code", out)?;
+    calib::lamp_wait(link, &s.st, t, opt.ignore_lamp, "scan-code", out)?;
     let res = calib::scan_calibrate(link, s, t, eeprom_dir, opt.film, opt.recalibrate, out).inspect_err(|_| out("scan-code: calibration failed"))?;
     let density = opt.film.density();
     let scan_duty: [u16; 4] = std::array::from_fn(|c| lc::scan_duty(res.duty[c], density[c], period));

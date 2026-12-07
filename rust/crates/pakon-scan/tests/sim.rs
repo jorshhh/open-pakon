@@ -321,3 +321,44 @@ fn strip_mode_warns_on_a_long_strip_and_keeps_a_cut_one() {
     assert_eq!(s.strips.len(), 1, "Stop mid-strip keeps it");
     assert_eq!((s.strips[0].film, s.strips[0].end), (0, 200));
 }
+
+/// One lamp check per second: the `0x83` flags, then the `0x88` temperatures.
+fn queue_lamp(sim: &mut Sim, flags: u8, lamp_c: f64) {
+    let t = ((lamp_c * 16.0) as i16).to_le_bytes();
+    let q = sim.replies.entry((1, 0x20)).or_default();
+    q.push_back(vec![1, 3, 0x20, 0, flags]);
+    q.push_back(vec![1, 6, 0x20, 0, t[0], t[1], 0x80, 0x01]);
+}
+
+#[test]
+fn lamp_fault_ends_the_wait() {
+    let mut sim = Sim::default();
+    queue_lamp(&mut sim, 0x70, 30.0);
+    let r = cmd::wait_lamp(&mut sim, 0x20, 0x24, T, Duration::from_secs(300), false, &mut |_, _| {});
+    assert_eq!(r, Err(ScanError::Lamp(Some(0x70))));
+}
+
+#[test]
+fn ignored_lamp_fault_still_stops_a_hot_lamp() {
+    let mut sim = Sim::default();
+    queue_lamp(&mut sim, 0x70, 45.0);
+    let r = cmd::wait_lamp(&mut sim, 0x20, 0x24, T, Duration::from_secs(300), true, &mut |_, _| {});
+    assert_eq!(r, Err(ScanError::Lamp(Some(0x70))));
+}
+
+#[test]
+fn ignored_lamp_fault_waits_for_a_steady_cold_lamp() {
+    let mut sim = Sim::default();
+    // still warming for three reads, then steady at 30 degC
+    for c in [28.0, 29.0, 29.5] {
+        queue_lamp(&mut sim, 0x70, c);
+    }
+    for _ in 0..cmd::LAMP_STEADY_READS {
+        queue_lamp(&mut sim, 0x70, 30.0);
+    }
+    let mut seen = Vec::new();
+    let r = cmd::wait_lamp(&mut sim, 0x20, 0x24, T, Duration::from_secs(300), true, &mut |c, _| seen.push(c));
+    assert_eq!(r, Ok(()));
+    assert_eq!(seen.len(), 3 + cmd::LAMP_STEADY_READS, "goes on only after the steady reads");
+    assert!(sim.replies[&(1, 0x20)].is_empty());
+}

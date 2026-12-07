@@ -24,6 +24,7 @@ struct Args {
     light_cal: bool,
     scan_code: bool,
     recalibrate: bool,
+    ignore_lamp: bool,
     strips: bool,
     eject: bool,
     eject_s: u64,
@@ -48,8 +49,8 @@ fn usage() {
         "usage: pakon_replay --open\n\
          \x20      pakon_replay --scan FILE [--image OUT] [--drain] [--autostop] [--advance]\n\
          \x20      pakon_replay --setup --eeprom-dir DIR [--base N] [--teardown]\n\
-         \x20      pakon_replay --light-cal --eeprom-dir DIR [--base N] [--ir on|off] [--flat-out FILE]\n\
-         \x20      pakon_replay --scan-code --eeprom-dir DIR [--base N] [--ir on|off] [--image OUT] [--film c41|bw|bwc41|slide] [--recalibrate] [--max-mb N] [--strips]\n\
+         \x20      pakon_replay --light-cal --eeprom-dir DIR [--base N] [--ir on|off] [--flat-out FILE] [--ignore-lamp]\n\
+         \x20      pakon_replay --scan-code --eeprom-dir DIR [--base N] [--ir on|off] [--image OUT] [--film c41|bw|bwc41|slide] [--recalibrate] [--max-mb N] [--strips] [--ignore-lamp]\n\
          \x20      pakon_replay --eject [--eject-seconds N] --eeprom-dir DIR\n\
          \x20      pakon_replay --advance-code SECONDS --eeprom-dir DIR\n\
          \x20      pakon_replay --advance [--advance-seconds N]          (F-135+)\n\
@@ -82,6 +83,7 @@ fn parse() -> Result<Args, i32> {
             "--light-cal" => a.light_cal = true,
             "--scan-code" => a.scan_code = true,
             "--recalibrate" => a.recalibrate = true,
+            "--ignore-lamp" => a.ignore_lamp = true,
             "--eject" => a.eject = true,
             "--advance" => a.advance = true,
             "--drain" => a.drain = true,
@@ -234,7 +236,7 @@ fn do_light_cal(a: &Args, dev: &mut Device, e: Eeprom, dir: &Path, ir: bool) -> 
     };
     let td = scan::Teardown::new(dev, s.st, t);
     let mut rc = 1;
-    if calib::lamp_wait(&mut *td.link, &s.st, t, "light-cal", &mut out).is_ok() {
+    if calib::lamp_wait(&mut *td.link, &s.st, t, a.ignore_lamp, "light-cal", &mut out).is_ok() {
         if let Ok(res) = calib::light_cal_run(&mut *td.link, &s, t, Film::C41, true, None, &mut out) {
             let period = s.led_period();
             say(&format!("\n=== light calibration (serial {}, Base {}{}) ===", s.eeprom.serial, a.base, if s.mode.ir { " + IR" } else { ", IR off" }));
@@ -281,7 +283,7 @@ fn run() -> i32 {
     if a.scan_code {
         let Ok((e, dir)) = archive(&a) else { return 1 };
         let Ok(mut dev) = open_device() else { return 1 };
-        let opt = scan::ScanOptions { base: a.base, ir, film: a.film, recalibrate: a.recalibrate, max_bytes: a.max_mb << 20, strips: a.strips, timeout };
+        let opt = scan::ScanOptions { base: a.base, ir, film: a.film, recalibrate: a.recalibrate, max_bytes: a.max_mb << 20, strips: a.strips, ignore_lamp: a.ignore_lamp, timeout };
         return match scan::scan_code(&mut dev, e, &dir, &a.image, &opt, &stop, &mut out) {
             Ok(_) => 0,
             Err(_) => 1,

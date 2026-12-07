@@ -65,6 +65,9 @@ function onStrip(n: number, state: string) {
   if (state === 'scanning') nextStrip.value = 0;
   if (state === 'long' || list[n - 1] !== 'long') list[n - 1] = state as StripState;
 }
+// The lamp did not reach its working temperature: offer to scan anyway.
+const lampFailed = ref(false);
+const lampTip = 'The lamp should reach 40 °C before calibrating. Scan anyway waits until its temperature stops changing, then calibrates there. Colours may vary a little. If this happens every time, the lamp module may need repair.';
 const prog = ref({ show: false, value: 0, max: 2200, label: '' });
 const log = (s: string) => lines.value.push(s);
 
@@ -85,8 +88,9 @@ async function editOrder() {
   order.custom = v === next.value ? '' : v;
 }
 
-async function scan() {
+async function scan(ignoreLamp = false) {
   scanning.value = true;
+  lampFailed.value = false;
   stopping.value = false;
   setBusy('scan', true);
   app.scanMsg = msg('Starting…');
@@ -102,7 +106,7 @@ async function scan() {
     max: Math.round(2200 * { 16: 1, 8: 0.5625, 4: 0.25 }[b] * (film.value === 'bw' ? 0.75 : 1)) };
   const wanted = order.custom;
   const scanFilm = film.value;
-  await postSSE('/api/scan', { film: scanFilm, base: b, strips: stripMode.value, order: wanted }, ev => {
+  await postSSE('/api/scan', { film: scanFilm, base: b, strips: stripMode.value, ignore_lamp: ignoreLamp, order: wanted }, ev => {
     if (ev.type === 'order') {
       log(`Order ${ev.order}: ${ev.path}`);
       order.custom = '';
@@ -128,7 +132,9 @@ async function scan() {
         processRaw();
       }
     } else if (ev.type === 'error') {
-      app.scanMsg = msg(ev.message, 'err');
+      // a lamp failure is said once, in its banner
+      if (ev.lamp) { lampFailed.value = true; app.scanMsg = msg(); }
+      else app.scanMsg = msg(ev.message, 'err');
     }
   });
   feed.value = '';
@@ -239,7 +245,7 @@ const grid3 = cells + ' min-[761px]:grid-cols-3';
     </div>
     <div v-else class="mt-3.5 border-2 border-ink bg-surface-2 px-3 py-2 font-mono text-body font-semibold text-muted">{{ summary }}</div>
     <div class="mt-4 flex flex-wrap items-center gap-2.5">
-      <Btn class="px-7! py-2.5!" :disabled="scanning || ejecting" @click="scan">Scan</Btn>
+      <Btn class="px-7! py-2.5!" :disabled="scanning || ejecting" @click="scan()">Scan</Btn>
       <!-- while the scan runs, Stop takes Advance film's place -->
       <Btn v-if="!scanning" variant="ghost" :disabled="ejecting" @click="advance">Advance film</Btn>
       <Btn v-else variant="stop" :title="runStrips ? 'End the roll after the last strip' : 'Stop and keep what was scanned'" :disabled="stopping" @click="stop">
@@ -255,6 +261,13 @@ const grid3 = cells + ' min-[761px]:grid-cols-3';
       <span class="flex-1">Started by other software. Switch the scanner off and on before scanning.</span>
       <InfoTip label="Why" place="left"
                tip="Pakon didn't load this scanner's firmware, so it may still hold another program's settings (TLX, PakonScan), which can make calibration fail. Switching it off clears them." />
+    </div>
+    <!-- the lamp did not warm up -->
+    <div v-if="lampFailed && !scanning"
+         class="mt-3.5 flex items-center gap-2.5 border-2 border-warn bg-[#fdf0e6] px-3 py-2.5 font-mono text-body font-bold text-[#9a3b07]">
+      <span class="flex-1">The lamp didn't warm up.</span>
+      <InfoTip label="About the lamp" place="left" :tip="lampTip" />
+      <Btn variant="ghost" :disabled="ejecting" @click="scan(true)">Scan anyway</Btn>
     </div>
     <div v-if="feed" class="mt-3.5 border-2 border-ok p-3 font-mono font-bold text-ok">{{ feed }}</div>
     <!-- strip mode: what to do next, and each strip so far -->
