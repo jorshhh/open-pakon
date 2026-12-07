@@ -28,12 +28,13 @@ fn main() {
     let req = ExportRequest {
         ribbon: PathBuf::from(&meta.ribbon), base: f(meta.base), centres: meta.centres.clone(), widths: None,
         rotate: 90, frame_w: meta.frame_w, rpd_balance: meta.rpd_balance.map(|b| b.map(f)),
-        roll_centres: Some(meta.centres.clone()), film, flare: meta.flare.map(f), dx_film: None, ice,
+        roll_centres: Some(meta.centres.clone()), leader: None, film, flare: meta.flare.map(f), dx_film: None, ice,
         sba_dpi: meta.sba_dpi.clone(), scene_dmin: meta.scene_dmin, adjustments: None, orient: None,
         color_engine,
         black_point: false,
         measure_inset: 0.0,
         colour_lock: None,
+        engine: None,
     };
     for fr in export_frames(&env, &req, None).unwrap() { println!("{}", fr.jpg.display()); }
 }

@@ -2678,6 +2678,7 @@ dependencies = [
  "dunce",
  "http-body-util",
  "libc",
+ "ndarray",
  "pakon-folder",
  "pakon-image",
  "pakon-proto",
