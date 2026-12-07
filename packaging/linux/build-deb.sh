@@ -37,8 +37,8 @@ fi
 
 step() { printf '\n==> %s\n' "$*"; }
 
-[[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] \
-    || { echo "version must look like 1.2 or 1.2.3, got '$VERSION'" >&2; exit 1; }
+[[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}(-beta\.[0-9]+)?$ ]] \
+    || { echo "version must look like 1.2, 1.2.3 or 1.2.3-beta.1, got '$VERSION'" >&2; exit 1; }
 
 native() {
     [ "$(uname -s)" = Linux ] && command -v cargo >/dev/null && command -v dpkg-deb >/dev/null \
@@ -122,9 +122,11 @@ rm -rf "$SHL"
 echo "Depends: $DEPENDS"
 mkdir -p "$STAGE/DEBIAN"
 SIZE="$(du -sk "$STAGE" | cut -f1)"
+# dpkg sorts 1.2.3~beta.1 before 1.2.3
+DEB_VERSION="$(printf %s "$VERSION" | tr - '~')"
 cat > "$STAGE/DEBIAN/control" <<CONTROL
 Package: pakon
-Version: $VERSION
+Version: $DEB_VERSION
 Architecture: $ARCH
 Maintainer: Pakon <https://github.com/jorshhh/open-pakon>
 Installed-Size: $SIZE

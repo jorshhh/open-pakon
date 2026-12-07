@@ -3,6 +3,10 @@
 # publish it by hand: the in-app updater reads releases/latest, and
 # publishing makes the Mac app's update feed (appcast.yml).
 #
+# A beta tag (v1.4.0-beta.1) is published at once as a prerelease: a page to
+# send testers. Prereleases are never releases/latest and get no update
+# feed, so no one else is offered it; a beta install is offered the release.
+#
 # A pull request that touches packaging builds them unsigned, as a check.
 #
 # Repository variables: PAKON_RYBBIT_URL, PAKON_RYBBIT_SITE_ID,
@@ -44,7 +48,7 @@ jobs:
       - id: v
         run: |
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then V="${GITHUB_REF#refs/tags/v}"; else V=0.0.0; fi
-          [[ "$V" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || { echo "bad tag: $GITHUB_REF" >&2; exit 1; }
+          [[ "$V" =~ ^[0-9]+(\.[0-9]+){1,2}(-beta\.[0-9]+)?$ ]] || { echo "bad tag: $GITHUB_REF" >&2; exit 1; }
           echo "version=$V" >> "$GITHUB_OUTPUT"
 
   macos:
@@ -235,16 +239,21 @@ jobs:
           path: assets
           merge-multiple: true
 
-      - name: Draft release
+      - name: Draft release, or a beta prerelease
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           cd assets
+          BETA=; [[ "$VERSION" == *-beta.* ]] && BETA=1
           {
-            echo "### What's new"
-            echo "- "
+            if [ -n "$BETA" ]; then
+              echo "A beta for testing. It is not offered as an update; once the release is out, the app offers it."
+            else
+              echo "### What's new"
+              echo "- "
+            fi
             echo
             echo "Unofficial, independent software. Not affiliated with or endorsed by Kodak or Pakon."
             echo
@@ -255,6 +264,10 @@ jobs:
           } > ../notes.md
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber \
+              Pakon.dmg Pakon-Universal.dmg Pakon-Setup.exe pakon_amd64.deb
+          elif [ -n "$BETA" ]; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --prerelease --verify-tag \
+              --title "Pakon $VERSION" --notes-file ../notes.md \
               Pakon.dmg Pakon-Universal.dmg Pakon-Setup.exe pakon_amd64.deb
           else
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --draft --verify-tag \

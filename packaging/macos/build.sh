@@ -51,8 +51,8 @@ triple() { [ "$1" = arm64 ] && echo aarch64-apple-darwin || echo x86_64-apple-da
 step() { printf '\n==> %s\n' "$*"; }
 
 [ "$(uname -m)" = arm64 ] || { echo "build on Apple silicon" >&2; exit 1; }
-[[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] \
-    || { echo "version must look like 1.2 or 1.2.3, got '$VERSION'" >&2; exit 1; }
+[[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}(-beta\.[0-9]+)?$ ]] \
+    || { echo "version must look like 1.2, 1.2.3 or 1.2.3-beta.1, got '$VERSION'" >&2; exit 1; }
 if [ "${PAKON_RYBBIT:-1}" != 0 ] && [ -n "${PAKON_RYBBIT_URL:-}" ] \
         && [ -n "${PAKON_RYBBIT_SITE_ID:-}" ] && [ -n "${PAKON_RYBBIT_DOMAIN:-}" ]; then
     echo "reports: on (opt-in) to $PAKON_RYBBIT_URL, site $PAKON_RYBBIT_DOMAIN"
