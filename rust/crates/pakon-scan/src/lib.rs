@@ -27,6 +27,8 @@ pub enum ScanError {
     Param(String),
     NoDevice,
     Usb(String),
+    /// The lamp did not warm up: its fault flags, or None when the wait ran out.
+    Lamp(Option<u8>),
 }
 
 impl std::fmt::Display for ScanError {
@@ -38,6 +40,8 @@ impl std::fmt::Display for ScanError {
             ScanError::Param(s) => write!(f, "refused: {s}"),
             ScanError::NoDevice => write!(f, "no scanner"),
             ScanError::Usb(s) => write!(f, "USB: {s}"),
+            ScanError::Lamp(Some(s)) => write!(f, "lamp fault (flags {s:#04x})"),
+            ScanError::Lamp(None) => write!(f, "the lamp did not warm up"),
         }
     }
 }

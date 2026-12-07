@@ -4,7 +4,7 @@
 //! lines.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -15,7 +15,7 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use pakon_proto::lightcal::Film;
 use pakon_proto::setup::Model;
-use pakon_scan::{replay, scan, session, transport};
+use pakon_scan::{replay, scan, session, transport, ScanError};
 use pakon_usb::device::{self, DevClass, Device, UsbError};
 use regex::Regex;
 use serde_json::{json, Value};
@@ -345,7 +345,7 @@ fn done_event(app: &App, out: &Path, film: &str) -> Value {
     })
 }
 
-async fn scan_stream(app: Arc<App>, mut em: Emitter, film: String, base: u32, strips: bool, order: Option<String>) {
+async fn scan_stream(app: Arc<App>, mut em: Emitter, film: String, base: u32, strips: bool, ignore_lamp: bool, order: Option<String>) {
     let Some(_busy) = Busy::take(&app, &mut em) else { return };
     eeprom_sync_events(&app, &mut em).await;
     // In the log, and so in a failed scan's report: whether a foreign start
@@ -362,7 +362,7 @@ async fn scan_stream(app: Arc<App>, mut em: Emitter, film: String, base: u32, st
         model = detect_model().await;
     }
     if let (Some(m), Some(dir)) = (model, &eeprom_dir) {
-        return scan_code_stream(&app, &mut em, m, dir.clone(), film, base, strips, order.as_deref()).await;
+        return scan_code_stream(&app, &mut em, m, dir.clone(), film, base, strips, ignore_lamp, order.as_deref()).await;
     }
     if strips {
         return em.error("Strips need the scan built in code (an EEPROM archive for this scanner)");
@@ -430,7 +430,7 @@ async fn scan_stream(app: Arc<App>, mut em: Emitter, film: String, base: u32, st
 /// keep the film out; reused for an hour like the OEM software), motor
 /// start, then the operator feeds the film.
 #[allow(clippy::too_many_arguments)]
-async fn scan_code_stream(app: &Arc<App>, em: &mut Emitter, model: Model, eeprom_dir: PathBuf, film: String, base: u32, strips: bool, order: Option<&str>) {
+async fn scan_code_stream(app: &Arc<App>, em: &mut Emitter, model: Model, eeprom_dir: PathBuf, film: String, base: u32, strips: bool, ignore_lamp: bool, order: Option<&str>) {
     let out = match prepare_out(app, order) {
         Ok(o) => o,
         Err(e) => return em.error(e),
@@ -440,6 +440,12 @@ async fn scan_code_stream(app: &Arc<App>, em: &mut Emitter, model: Model, eeprom
 
     let (image, stop) = (out.clone(), app.stop.clone());
     let kind: Film = film.parse().unwrap_or_default();
+    if ignore_lamp {
+        em.log("Lamp check ignored: the scan waits for a steady lamp temperature, not 40 C");
+    }
+    // A lamp that did not warm up: the page offers to scan anyway.
+    let lamp_failed = Arc::new(AtomicBool::new(false));
+    let lamp_flag = lamp_failed.clone();
     let ok = run_streaming(app, em, Some(&out), Some(SCAN_LOG_KEYS), true, move |print| {
         let Some(eeprom) = session::load_eeprom_archive(&eeprom_dir) else {
             print(&format!("scan-code: the EEPROM archive {} does not decode", eeprom_dir.display()));
@@ -453,10 +459,13 @@ async fn scan_code_stream(app: &Arc<App>, em: &mut Emitter, model: Model, eeprom
             }
         };
         // B&W silver film scans without the IR channel, as pakon_replay does
-        let opt = scan::ScanOptions { base, ir: kind != Film::Bw, film: kind, recalibrate: false, max_bytes: 4096 << 20, strips, timeout: TIMEOUT };
+        let opt = scan::ScanOptions { base, ir: kind != Film::Bw, film: kind, recalibrate: false, max_bytes: 4096 << 20, strips, ignore_lamp, timeout: TIMEOUT };
         match scan::scan_code(&mut dev, eeprom, &eeprom_dir, &image, &opt, &stop, print) {
             Ok(_) => true,
             Err(e) => {
+                if matches!(e, ScanError::Lamp(_)) {
+                    lamp_flag.store(true, Ordering::SeqCst);
+                }
                 print(&format!("scan-code: {e}"));
                 false
             }
@@ -468,6 +477,8 @@ async fn scan_code_stream(app: &Arc<App>, em: &mut Emitter, model: Model, eeprom
         em.emit(done_event(app, &out, &film));
     } else if app.scan_stop.load(Ordering::SeqCst) {
         em.error("scan stopped before any film went through");
+    } else if lamp_failed.load(Ordering::SeqCst) {
+        em.emit(json!({"type": "error", "message": "The lamp did not warm up", "lamp": true}));
     } else {
         em.error("scan failed — see the log");
     }
@@ -486,14 +497,17 @@ pub async fn api_scan(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let Some(strips) = f.get("strips").map_or(Some(false), Value::as_bool) else {
         return error(StatusCode::BAD_REQUEST, "strips must be true or false");
     };
+    let Some(ignore_lamp) = f.get("ignore_lamp").map_or(Some(false), Value::as_bool) else {
+        return error(StatusCode::BAD_REQUEST, "ignore_lamp must be true or false");
+    };
     // The order number stays out of the telemetry report.
     let order = match crate::orders::custom_order(f.get("order").and_then(Value::as_str).unwrap_or("")) {
         Ok(o) => o,
         Err(e) => return error(StatusCode::BAD_REQUEST, e),
     };
     let (tx, resp) = sse::channel();
-    let em = Emitter::reported(tx, app.telemetry.clone(), "scan", "scan", json!({"film": film, "base": base, "strips": strips}));
-    tokio::spawn(scan_stream(app, em, film, base as u32, strips, order));
+    let em = Emitter::reported(tx, app.telemetry.clone(), "scan", "scan", json!({"film": film, "base": base, "strips": strips, "ignore_lamp": ignore_lamp}));
+    tokio::spawn(scan_stream(app, em, film, base as u32, strips, ignore_lamp, order));
     resp
 }
 

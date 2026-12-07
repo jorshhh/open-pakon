@@ -251,9 +251,18 @@ pub fn lamp_temps(link: &mut dyn Link, low: u8, timeout: Duration) -> Result<(f6
 /// (FN_bLampTemperatureStable): service events every 200 ms and read the
 /// lamp flags once a second; stable when a LOW event status or the flags
 /// carry 0x02. `progress` gets (lamp degC, ms waited) about once a second.
-pub fn wait_lamp(link: &mut dyn Link, low: u8, scn: u8, timeout: Duration, limit: Duration, progress: &mut dyn FnMut(f64, u64)) -> Result<(), ScanError> {
+///
+/// `ignore_fault`: for a lamp module that never reaches its setpoint (the
+/// operator's choice, never a default). A fault flag or the time limit no
+/// longer ends the wait while the lamp is below [`LAMP_IGNORE_MAX`]; the
+/// wait ends once the lamp has held within [`LAMP_STEADY_SPAN`] for
+/// [`LAMP_STEADY_READS`] seconds (or at the limit), so calibration and scan
+/// see the same temperature. Nothing extra is sent to the scanner.
+pub fn wait_lamp(link: &mut dyn Link, low: u8, scn: u8, timeout: Duration, limit: Duration, ignore_fault: bool, progress: &mut dyn FnMut(f64, u64)) -> Result<(), ScanError> {
     let t0 = Instant::now();
     let mut next_flags = 0u64;
+    let mut recent: std::collections::VecDeque<f64> = std::collections::VecDeque::new();
+    let mut fault_logged = false;
     loop {
         let ev = service_events(link, low, scn, timeout, None)?;
         if ev.low_status & LAMP_STABLE != 0 {
@@ -265,22 +274,67 @@ pub fn wait_lamp(link: &mut dyn Link, low: u8, scn: u8, timeout: Duration, limit
             next_flags = ms + 1000;
             let r = cmd_reply(link, &setup::lamp_flags_frame(low), timeout)?;
             let flags = setup::lamp_flags_parse(&r, low).ok_or_else(|| ScanError::Proto(format!("lamp flags: reply {r:?}")))?;
-            if flags & LAMP_FAULT != 0 {
-                log(0, &format!("lamp: fault (flags {flags:#04x})"));
-                return Err(ScanError::Status(flags));
-            }
-            if flags & LAMP_STABLE != 0 {
-                log(1, &format!("lamp: stable (flags {flags:#04x})"));
-                return Ok(());
-            }
-            if let Ok((lamp, board)) = lamp_temps(link, low, timeout) {
+            let temps = lamp_temps(link, low, timeout).ok();
+            if let Some((lamp, board)) = temps {
                 log(1, &format!("lamp: {lamp:.2} degC, board {board:.2} degC, flags {flags:#04x}"));
                 progress(lamp, ms);
             }
+            if flags & LAMP_FAULT != 0 {
+                // Only a cold lamp is let through: a hot one is a real fault.
+                let cold = temps.is_some_and(|(lamp, _)| lamp < LAMP_IGNORE_MAX);
+                if !(ignore_fault && cold) {
+                    log(0, &format!("lamp: fault (flags {flags:#04x})"));
+                    return Err(ScanError::Lamp(Some(flags)));
+                }
+                if !fault_logged {
+                    fault_logged = true;
+                    log(0, &format!("lamp: fault (flags {flags:#04x}) ignored; waiting for a steady temperature"));
+                }
+            } else if flags & LAMP_STABLE != 0 {
+                log(1, &format!("lamp: stable (flags {flags:#04x})"));
+                return Ok(());
+            }
+            if ignore_fault {
+                if let Some((lamp, _)) = temps {
+                    if lamp >= LAMP_IGNORE_MAX {
+                        log(0, &format!("lamp: {lamp:.1} degC is too hot to go on"));
+                        return Err(ScanError::Lamp(Some(flags)));
+                    }
+                    recent.push_back(lamp);
+                    if recent.len() > LAMP_STEADY_READS {
+                        recent.pop_front();
+                    }
+                    if steady(&recent) {
+                        log(0, &format!("lamp: steady at {lamp:.1} degC; going on without the lamp check"));
+                        return Ok(());
+                    }
+                }
+            }
         }
         if ms >= limit.as_millis() as u64 {
-            return Err(ScanError::Timeout);
+            if ignore_fault {
+                log(0, "lamp: time limit; going on without the lamp check");
+                return Ok(());
+            }
+            return Err(ScanError::Lamp(None));
         }
         std::thread::sleep(Duration::from_millis(200)); // the OEM's idle poll
     }
+}
+
+/// With the lamp check ignored: the warmest lamp let through (the OEM
+/// setpoint, 40 degC, plus its 2 degC fault band).
+pub const LAMP_IGNORE_MAX: f64 = 42.0;
+/// One-second lamp readings that must agree before a scan with the lamp
+/// check ignored goes on.
+pub const LAMP_STEADY_READS: usize = 10;
+/// Their largest spread, degC (the sensor's step is 0.0625).
+pub const LAMP_STEADY_SPAN: f64 = 0.25;
+
+fn steady(recent: &std::collections::VecDeque<f64>) -> bool {
+    if recent.len() < LAMP_STEADY_READS {
+        return false;
+    }
+    let (lo, hi) = recent.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+    hi - lo <= LAMP_STEADY_SPAN
 }

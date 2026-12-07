@@ -207,9 +207,10 @@ fn capture_columns(link: &mut dyn Link, st: &SetupState, ir: bool, t: Duration, 
     Ok((mean, lines))
 }
 
-/// Calibrate only on a stable lamp, as the OEM does.
-pub fn lamp_wait(link: &mut dyn Link, st: &SetupState, t: Duration, who: &str, out: Out) -> Result<(), ScanError> {
-    let r = cmd::wait_lamp(link, st.low, st.scn, t, LAMP_WAIT, &mut |lamp, ms| {
+/// Calibrate only on a stable lamp, as the OEM does; with `ignore_fault`,
+/// on a cold lamp that has stopped warming (see [`cmd::wait_lamp`]).
+pub fn lamp_wait(link: &mut dyn Link, st: &SetupState, t: Duration, ignore_fault: bool, who: &str, out: Out) -> Result<(), ScanError> {
+    let r = cmd::wait_lamp(link, st.low, st.scn, t, LAMP_WAIT, ignore_fault, &mut |lamp, ms| {
         if ms < 1000 || (ms / 1000) % 5 == 0 {
             out(&format!("lamp: warming up, {lamp:.1} C ({} s)", ms / 1000));
         }
@@ -222,13 +223,13 @@ pub fn lamp_wait(link: &mut dyn Link, st: &SetupState, t: Duration, who: &str, o
             }
             Ok(())
         }
-        Err(ScanError::Timeout) => {
+        Err(ScanError::Lamp(None)) => {
             out(&format!("{who}: the lamp did not settle in {} s; switch the scanner off and on and try again", LAMP_WAIT.as_secs()));
-            Err(ScanError::Timeout)
+            Err(ScanError::Lamp(None))
         }
-        Err(ScanError::Status(s)) => {
+        Err(ScanError::Lamp(s)) => {
             out(&format!("{who}: the scanner reports a lamp fault"));
-            Err(ScanError::Status(s))
+            Err(ScanError::Lamp(s))
         }
         Err(e) => {
             out(&format!("{who}: lamp check failed ({e})"));
