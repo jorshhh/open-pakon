@@ -132,8 +132,9 @@ async function scan(ignoreLamp = false) {
         processRaw();
       }
     } else if (ev.type === 'error') {
-      app.scanMsg = msg(ev.message, 'err');
-      if (ev.lamp) lampFailed.value = true;
+      // a lamp failure is said once, in its banner
+      if (ev.lamp) { lampFailed.value = true; app.scanMsg = msg(); }
+      else app.scanMsg = msg(ev.message, 'err');
     }
   });
   feed.value = '';
