@@ -3,7 +3,7 @@
 ; whole folder), with Start menu and desktop shortcuts and an
 ; entry in Settings > Apps. The scanner's USB driver is set up once by
 ; driver\pakon_driver.exe, which asks for administrator rights. Built by build.sh:
-;   makensis -DVERSION=0.7.0 -DSTAGE=<staged app> -DOUTFILE=<setup.exe> installer.nsi
+;   makensis -DVERSION=0.7.0 -DNUMVERSION=0.7.0 -DSTAGE=<staged app> -DOUTFILE=<setup.exe> installer.nsi
 ;
 ; In-place updates (WinSparkle, pakon-app winsparkle.rs) run it as
 ;   Pakon-Setup.exe /S /UPDATE
@@ -21,10 +21,10 @@ OutFile "${OUTFILE}"
 InstallDir "$LOCALAPPDATA\Programs\Pakon"
 InstallDirRegKey HKCU "Software\Pakon" "InstallDir"
 RequestExecutionLevel user
-VIProductVersion "${VERSION}.0"
+VIProductVersion "${NUMVERSION}.0"
 VIAddVersionKey "ProductName" "Pakon"
 VIAddVersionKey "ProductVersion" "${VERSION}"
-VIAddVersionKey "FileVersion" "${VERSION}"
+VIAddVersionKey "FileVersion" "${NUMVERSION}"
 VIAddVersionKey "FileDescription" "Pakon installer"
 VIAddVersionKey "LegalCopyright" "See LICENSE and NOTICE"
 

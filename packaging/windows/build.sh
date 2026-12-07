@@ -42,8 +42,8 @@ CC=x86_64-w64-mingw32-gcc
 
 step() { printf '\n==> %s\n' "$*"; }
 
-[[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] \
-    || { echo "version must look like 1.2 or 1.2.3, got '$VERSION'" >&2; exit 1; }
+[[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}(-beta\.[0-9]+)?$ ]] \
+    || { echo "version must look like 1.2, 1.2.3 or 1.2.3-beta.1, got '$VERSION'" >&2; exit 1; }
 
 if ! command -v "$CC" >/dev/null || ! command -v makensis >/dev/null \
         || ! rustup target list --installed 2>/dev/null | grep -qx "$TRIPLE"; then
@@ -159,7 +159,8 @@ printf '1 24 "%s"\n' "$HERE/pakon_driver.manifest" > "$OUT/driver.rc"
 x86_64-w64-mingw32-strip "$APP/driver/pakon_driver.exe"
 
 step "installer"
-makensis -V2 -DVERSION="$VERSION" -DSTAGE="$APP" -DOUTFILE="$OUT/Pakon-Setup.exe" \
+# the version resource takes numbers only: a beta has its release's
+makensis -V2 -DVERSION="$VERSION" -DNUMVERSION="${VERSION%%-*}" -DSTAGE="$APP" -DOUTFILE="$OUT/Pakon-Setup.exe" \
     "$HERE/installer.nsi"
 chmod +x "$OUT/Pakon-Setup.exe"      # Samba runs it from a share only then
 du -sh "$OUT/Pakon-Setup.exe"
