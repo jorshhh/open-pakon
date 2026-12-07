@@ -188,6 +188,13 @@ impl Table {
     }
 }
 
+/// How many controls of its own a registered colour engine can have ([`Adjust::extra`]).
+pub const EXTRA: usize = 8;
+
+fn no_extra(x: &[i32; EXTRA]) -> bool {
+    x.iter().all(|&v| v == 0)
+}
+
 /// Per-picture adjustments in TLX units (`clean_adjust`): one slider click
 /// is 25 for the colour offsets, brightness and contrast, ~67 for sharpness;
 /// saturation −5..5; tone a B&W effect profile.
@@ -202,6 +209,10 @@ pub struct Adjust {
     pub sharpness: i32,
     pub saturation: i32,
     pub tone: Tone,
+    /// The values of a registered colour engine's own controls (`pakon_roll::engine::Control`), in the
+    /// order it declares them, 0 its default; the built-in engines ignore them.
+    #[serde(skip_serializing_if = "no_extra")]
+    pub extra: [i32; EXTRA],
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Deserialize, serde::Serialize)]
@@ -240,8 +251,14 @@ impl Adjust {
             sharpness: c(self.sharpness),
             saturation: self.saturation.clamp(-5, 5),
             tone: self.tone,
+            extra: self.extra.map(c),
         };
         (a != Adjust::default()).then_some(a)
+    }
+
+    /// [`Adjust::clean`] without the fields only registered colour engines read.
+    pub fn built_in(self) -> Option<Adjust> {
+        Adjust { extra: [0; EXTRA], ..self }.clean()
     }
 
     /// Contrast slope, the C's `1000 + contrast / 2`, 0 for none.

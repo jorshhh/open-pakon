@@ -16,6 +16,14 @@ export const msg = (text = '', kind?: Msg['kind'], title?: string): Msg => ({ te
 
 export interface Telemetry { available: boolean; asked: boolean; usage: boolean; crashes: boolean }
 export interface Update { latest: string; current: string; install?: boolean; url?: string; os?: 'macos' | 'windows' | 'linux' }
+// A colour engine a program registered (pakon_roll::engine), with its own controls: per-frame sliders
+// (clicks of -max..max, each `unit` of the value) and per-roll choices (value, label; the first the default).
+export type EngineControl = { id: string; name: string; about: string } & (
+  | { slider: { max: number; unit: number; less: string; more: string } }
+  | { choice: { options: [number, string][] } }
+);
+export interface ExtEngine { id: string; name: string; about?: string; controls?: EngineControl[] }
+
 export interface Status {
   state: 'warm' | 'cold' | 'disconnected' | 'unknown' | string;
   state_error?: string;
@@ -24,6 +32,7 @@ export interface Status {
   work_dir?: string;
   next_order?: string;
   native_picker?: boolean;
+  engines?: ExtEngine[];  // colour engines a program registered, besides the built-in path
   update?: Update | null;
   telemetry?: Telemetry;
   logs?: boolean;

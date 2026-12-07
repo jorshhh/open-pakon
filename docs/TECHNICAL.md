@@ -55,6 +55,20 @@ Rules the layering enforces:
   client that disconnects does not stop a job: a scan always runs to its
   teardown.
 
+### Colour engines from outside the workspace
+
+Besides the built-in engines (PSI 3 and PSI 2.4, `pakon-roll/src/engine/`),
+a program can offer its own. It implements
+`pakon_roll::engine::EngineFactory` (an id, the name the page shows and a
+line about it, whether its data is there, its own controls, and `open` for a roll) and `RollEngine`
+(render one frame), and calls `pakon_roll::engine::register` before it starts
+the service. The page then lists it under **Colour** and shows its controls
+beside the built-in sliders: control `k`'s value is `Adjust::extra[k]`, saved
+with the roll's edits for that engine, 0 its default. `open` gets the whole
+roll, so an engine can analyse the roll once and render every frame the same
+way. `rust/crates/pakon-web/examples/engine_demo.rs` is a small working
+example.
+
 ## The page
 
 `web/` is the page: Vue 3 and TypeScript, styled with Tailwind 4, built by
@@ -293,6 +307,7 @@ counts as unset.
 | `PAKON_LOGS=DIR` | The log folder (set by the app and the Linux launcher) |
 | `PAKON_EEPROM_DIR=DIR` | Use this EEPROM archive and skip the automatic read |
 | `PAKON_PAKSCAN=FILE` | Scan with this capture script instead of detecting the model |
+| `PAKON_ENGINE=ID` | Render with this registered colour engine, for scripts. Leave it unset for the app: when the page picks a built-in engine it sends no id, so the server would fall back to this one for every choice |
 | `PAKON_FLAT=0` | No flat field |
 | `PAKON_LINEWIDTH=N` (+ `PAKON_IR_LANE=0/1`) | Force the row layout (samples per row, IR lane) instead of detecting it per raw |
 | `PAKON_OEM_SBA=0` | Skip the OEM scene balance |

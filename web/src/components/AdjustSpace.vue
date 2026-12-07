@@ -7,9 +7,9 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { postSSE, store } from '../api';
 import { app, rememberedRef, setBusy, showSpace } from '../state/app';
-import { edited, editJSON, noEdit, type Edit, type Slider } from '../state/edits';
+import { colourOf, edited, editJSON, noEdit, withColour, type Edit, type EditJSON, type Slider } from '../state/edits';
 import { loadFrames, resetExport } from '../state/exported';
-import { roll, type ColorEngine } from '../state/roll';
+import { engineKeyOf, roll, type ColorEngine } from '../state/roll';
 import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
 import EmptyCard from '../ui/EmptyCard.vue';
@@ -34,22 +34,64 @@ const engines = computed(() => meta.value?.engines ?? []);
 // PSI 3 Premium is its own engine on the server, shown here as a box under PSI 3.
 const PREMIUM = 'psi3premium';
 const pickable = computed(() => engines.value.filter((e) => e.id !== PREMIUM));
-const engineTip = computed(() => pickable.value.map((e) => `${e.name}: ${e.about}`).join('\n'));
+const engineTip = computed(() => [...pickable.value, ...extEngines.value.filter((e) => e.about)]
+  .map((e) => `${e.name}: ${e.about}`).join('\n'));
 const hasPremium = computed(() => engines.value.some((e) => e.id === PREMIUM));
-const engineChoice = computed<ColorEngine>({
-  get: () => (roll.colorEngine === PREMIUM ? 'psi3' : roll.colorEngine),
-  set: (v) => { roll.colorEngine = v; engineChanged(); },
+// Colour engines the program registered (status.engines) render colour negatives instead of the built-in
+// ones, sliders and sharpening included, with controls of their own besides; listed as `ext:<id>`. One
+// saved with the boxes that this program lacks falls back to the built-in choice.
+const EXT = 'ext:';
+const extEngines = computed(() => (meta.value?.film === 'c41' ? app.status?.engines ?? [] : []));
+const extEngine = computed(() => (extEngines.value.some((e) => e.id === roll.engine) ? roll.engine : ''));
+// the engine's own controls (slot k is the service's extra[k]): sliders per frame, choices for the roll
+const extControls = computed(() => (extEngines.value.find((e) => e.id === extEngine.value)?.controls ?? []).map((c, k) => ({ ...c, k })));
+const extChoices = computed(() => extControls.value.flatMap((c) => ('choice' in c ? [{ ...c, options: c.choice.options }] : [])));
+function choiceOf(k: number) { return roll.engineRoll[extEngine.value]?.[k] ?? 0; }
+function setChoice(k: number, v: number) {
+  const l = [...(roll.engineRoll[extEngine.value] ?? [])];
+  while (l.length <= k) l.push(0);
+  l[k] = v;
+  roll.engineRoll = { ...roll.engineRoll, [extEngine.value]: l };
+}
+const engineChoice = computed<string>({
+  get: () => (extEngine.value ? EXT + extEngine.value : roll.colorEngine === PREMIUM ? 'psi3' : roll.colorEngine),
+  set: (v) => {
+    if (v.startsWith(EXT)) roll.engine = v.slice(EXT.length);
+    else { roll.engine = ''; roll.colorEngine = v as ColorEngine; engineChanged(); }
+  },
 });
 const premium = computed<boolean>({
   get: () => roll.colorEngine === PREMIUM,
   set: (on) => { roll.colorEngine = on ? PREMIUM : 'psi3'; engineChanged(); },
 });
 const premiumTip = computed(() => engines.value.find((e) => e.id === PREMIUM)?.about ?? '');
-const adjustable = computed(() => !!(isSlide.value
+const adjustable = computed(() => !!extEngine.value || !!(isSlide.value
   ? meta.value?.adjustable
   : engines.value.find((e) => e.id === colorEngine.value)?.adjustable ?? meta.value?.adjustable));
 const isSlide = computed(() => meta.value?.film === 'slide');
 const colorEngine = computed<ColorEngine>(() => (isSlide.value ? 'psi3' : roll.colorEngine));
+// Colour edits are the engine's they were made with: switching engine puts the boxes' colour edits by under
+// the old engine and takes the new one's (turns and flips stay). A roll just opened takes its engine's.
+const engineKey = computed(() => engineKeyOf(colorEngine.value, extEngine.value));
+function syncEdits(key: string) {
+  if (!meta.value || roll.editsKey === key) return;
+  for (const c of roll.crops) {
+    const by = { ...(c.by ?? {}) };
+    if (roll.editsKey) { const own = colourOf(c.e); if (own) by[roll.editsKey] = own; else delete by[roll.editsKey]; }
+    c.e = withColour(c.e, by[key]);
+    delete by[key];
+    c.by = by;
+  }
+  roll.editsKey = key;
+}
+watch([engineKey, () => roll.crops, meta], () => syncEdits(engineKey.value), { immediate: true });
+// the other engines' colour edits, per box, for the saved boxes
+function editsByEngine() {
+  const keys = new Set(roll.crops.flatMap(c => Object.keys(c.by ?? {})));
+  const out: Record<string, EditJSON[]> = {};
+  for (const k of keys) if (k !== engineKey.value) out[k] = roll.crops.map(c => editJSON(c.by?.[k]));
+  return out;
+}
 const shown = computed(() => app.space === 'adjust' && !!meta.value && n.value > 0);
 
 // ── View: the whole roll, 4 or 2 at a time, or one ──────────────────────
@@ -128,6 +170,7 @@ const boxKey = () => JSON.stringify(roll.crops.map(c => [Math.round(c.c), Math.r
 const prepKey = () => JSON.stringify({
   b: roll.crops.map(c => [Math.round(c.c), Math.round(c.w)]),
   e: colorEngine.value,
+  x: extEngine.value,
 });
 const opened = ref('');           // the boxes + colour engine the service's previews are of
 const stamp = ref(0);
@@ -153,6 +196,7 @@ async function openPreviews() {
     centres: roll.crops.map(c => Math.round(c.c)),
     widths: roll.crops.map(c => Math.round(c.w)),
     color_engine: colorEngine.value,
+    engine: extEngine.value,
   }, ev => {
     if (ev.type === 'progress') status.value = { busy: true, value: ev.pct, label: ev.step, error: false };
     else if (ev.type === 'done') {
@@ -172,8 +216,18 @@ async function openPreviews() {
 watch(meta, () => { opened.value = ''; stamps.clear(); });   // a new roll
 watch(() => (shown.value ? prepKey() : null), k => { if (k) openPreviews(); }, { immediate: true });
 
+// A frame's edit as the service takes it: with a registered engine, its sliders from the frame and its
+// choices from the roll, together as `extra`.
+function frameJSON(i: number, colour = true): EditJSON {
+  const j = editJSON(roll.crops[i]?.e, colour, false);
+  if (!extEngine.value) return j;
+  const x = roll.crops[i]?.e?.x ?? [];
+  const extra = extControls.value.map((c) => ('choice' in c ? choiceOf(c.k) : colour ? Math.round(x[c.k] ?? 0) : 0));
+  if (extra.some((v) => v)) j.extra = extra;
+  return j;
+}
 function src(i: number, size: number, colour = true) {
-  const q = new URLSearchParams(Object.entries(editJSON(roll.crops[i]?.e, colour)).map(([k, v]) => [k, String(v)]));
+  const q = new URLSearchParams(Object.entries(frameJSON(i, colour)).map(([k, v]) => [k, String(v)]));
   q.set('px', String(size));
   q.set('t', String(stamp.value));
   return `/api/adjust/${i + 1}?${q}`;
@@ -214,14 +268,24 @@ const ROWS: { k: Slider; name: string; lo?: string; hi?: string; less: string; m
   { k: 'ct', name: 'Contrast', less: 'Less contrast', more: 'More contrast', max: 20 },
   { k: 'sat', name: 'Saturation', less: 'Less saturation', more: 'More saturation', max: 5 },
 ];
+// A slider row: its value in clicks on an edit, and setting it; `unit` the value shown per click.
+interface Row { key: string; name: string; lo?: string; hi?: string; less: string; more: string; max: number; unit: number; get: (e?: Edit) => number; set: (e: Edit, v: number) => void }
+const builtInRows: Row[] = ROWS.map(r => ({ ...r, key: r.k, unit: 1, get: e => e?.[r.k] ?? 0, set: (e, v) => { e[r.k] = v; } }));
+// a registered engine's sliders keep their values in its units (Edit.x)
+const extRows = computed<Row[]>(() => extControls.value.flatMap(c => ('slider' in c ? [{
+  key: 'x' + c.k, name: c.name, less: c.slider.less, more: c.slider.more, max: c.slider.max, unit: c.slider.unit,
+  get: (e?: Edit) => Math.round((e?.x?.[c.k] ?? 0) / c.slider.unit),
+  set: (e: Edit, v: number) => { const x = [...(e.x ?? [])]; while (x.length <= c.k) x.push(0); x[c.k] = v * c.slider.unit; e.x = x; },
+}] : [])));
 // the selection's value, or null when the frames differ
-function value(k: Slider): number | null {
-  const vs = sel.value.map(i => roll.crops[i]?.e?.[k] ?? 0);
+function value(r: Row): number | null {
+  const vs = sel.value.map(i => r.get(roll.crops[i]?.e));
   return vs.every(v => v === vs[0]) ? vs[0] ?? 0 : null;
 }
-const rows = computed(() => ROWS.map(r => {
-  const v = value(r.k);
-  return { ...r, v, text: v == null ? '—' : v > 0 ? `+${v}` : String(v), pos: v == null ? 50 : 50 + (50 * v) / r.max };
+const rows = computed(() => [...builtInRows, ...extRows.value].map(r => {
+  const v = value(r);
+  const u = v == null ? null : v * r.unit;
+  return { ...r, v, text: u == null ? '—' : u > 0 ? `+${u}` : String(u), pos: v == null ? 50 : 50 + (50 * v) / r.max };
 }));
 
 function edit(fn: (e: Edit) => void) {
@@ -233,31 +297,30 @@ function edit(fn: (e: Edit) => void) {
     c.e = edited(e) ? e : undefined;
   }
 }
-function step(r: (typeof ROWS)[number], d: number) {
-  edit(e => { e[r.k] = Math.max(-r.max, Math.min(r.max, e[r.k] + d)); });
+function step(r: Row, d: number) {
+  edit(e => { r.set(e, Math.max(-r.max, Math.min(r.max, r.get(e) + d))); });
 }
 const turn = (deg: number) => edit(e => { e.rot = (((e.rot + deg) % 360) + 360) % 360; });
 const flipH = () => edit(e => { e.fh = !e.fh; });
 const flipV = () => edit(e => { e.fv = !e.fv; });
 // The sliders: a click or drag sets the value under the pointer.
-type Row = (typeof ROWS)[number];
-let sliding: Slider | null = null;
+let sliding: string | null = null;
 function valueAt(r: Row, e: PointerEvent) {
   const b = (e.currentTarget as HTMLElement).getBoundingClientRect();
   const f = (e.clientX - b.left) / Math.max(1, b.width);
   return Math.max(-r.max, Math.min(r.max, Math.round((f * 2 - 1) * r.max)));
 }
-function setTo(r: Row, v: number) { edit(e => { e[r.k] = v; }); }
+function setTo(r: Row, v: number) { edit(e => { r.set(e, v); }); }
 function slideStart(r: Row, e: PointerEvent) {
   if (e.button !== 0) return;
   (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-  sliding = r.k;
+  sliding = r.key;
   setTo(r, valueAt(r, e));
 }
 function slideMove(r: Row, e: PointerEvent) {
-  if (sliding !== r.k) return;
+  if (sliding !== r.key) return;
   const v = valueAt(r, e);
-  if (v !== value(r.k)) setTo(r, v);
+  if (v !== value(r)) setTo(r, v);
 }
 function slideEnd() { sliding = null; }
 function slideKey(r: Row, e: KeyboardEvent) {
@@ -315,10 +378,13 @@ async function exportFrames() {
   await postSSE('/api/export_frames', {
     centres: roll.crops.map(c => Math.round(c.c)),
     widths: roll.crops.map(c => Math.round(c.w)),
-    edits: roll.crops.map(c => editJSON(c.e)),
+    edits: roll.crops.map((_, i) => frameJSON(i)),
+    edits_by_engine: editsByEngine(),
     ice: ice.value && iceOk.value,
     sharpen: sharpen.value,
     color_engine: colorEngine.value,
+    engine: extEngine.value,
+    engine_roll: roll.engineRoll,
   }, ev => {
     if (ev.type === 'progress') status.value = { busy: true, value: ev.pct, label: ev.step, error: false };
     else if (ev.type === 'done') {
@@ -366,7 +432,7 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
                     :class="['relative cursor-pointer overflow-hidden bg-black p-0', sel.includes(i) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
               <LatestImg v-if="showImgs" :src="src(i, px, !(view === '1' && original))" :alt="`Frame ${i + 1}`" class="size-full object-contain" />
               <span :class="['absolute top-1 left-1 border border-black px-1.5 font-mono text-tiny font-bold', sel.includes(i) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ i + 1 }}</span>
-              <span v-if="edited(roll.crops[i]?.e)" class="absolute top-1 right-1 size-2.5 border border-black bg-accent" title="Adjusted"></span>
+              <span v-if="edited(roll.crops[i]?.e, !!extEngine)" class="absolute top-1 right-1 size-2.5 border border-black bg-accent" title="Adjusted"></span>
             </button>
           </div>
           <button v-if="view === '1'" type="button" aria-label="Next frame" :class="btnCls + ' border-surface! bg-ink! text-surface hover:bg-ink!'" @click="go(1)">
@@ -392,16 +458,26 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
       </div>
 
       <!-- the right column: the roll's settings, then the frame's controls;
-           together as tall as the frames, so neither ever scrolls -->
-      <div class="flex w-80 shrink-0 flex-col gap-3" :style="{ height: box.h + 'px' }">
+           together as tall as the frames, so the bottom bar is never covered -->
+      <div class="flex w-80 shrink-0 flex-col gap-2" :style="{ height: box.h + 'px' }">
         <!-- for the whole roll -->
-        <div class="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-2 border-ink bg-paper px-3 py-2 text-body">
+        <div class="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-2 border-ink bg-paper px-3 py-1.5 text-body">
           <label v-if="!isSlide && engines.length" class="flex w-full items-center justify-between gap-2 font-mono font-semibold">
             <span class="flex items-center gap-1.5">Colour
               <InfoTip :tip="engineTip" label="About colour engine" place="left" />
             </span>
             <select class="h-8" v-model="engineChoice" aria-label="Colour engine" :disabled="exporting">
               <option v-for="e in pickable" :key="e.id" :value="e.id">{{ e.name }}</option>
+              <option v-for="e in extEngines" :key="EXT + e.id" :value="EXT + e.id">{{ e.name }}</option>
+            </select>
+          </label>
+          <label v-for="c in extChoices" :key="c.id" class="flex w-full items-center justify-between gap-2 font-mono font-semibold">
+            <span class="flex items-center gap-1.5">{{ c.name }}
+              <InfoTip v-if="c.about" :tip="c.about" :label="`About ${c.name}`" place="left" />
+            </span>
+            <select :value="choiceOf(c.k)" :aria-label="c.name" :disabled="exporting"
+                    @change="setChoice(c.k, Number(($event.target as HTMLSelectElement).value))">
+              <option v-for="[v, label] in c.options" :key="v" :value="v">{{ label }}</option>
             </select>
           </label>
           <span v-if="!isSlide && hasPremium && engineChoice === 'psi3'" class="flex w-full items-center gap-1.5">
@@ -422,8 +498,8 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
             </select>
           </label>
         </div>
-      <aside aria-label="Adjustments" class="grid min-h-0 flex-1 content-start border-2 border-ink bg-paper p-3"
-             :style="{ gridTemplateRows: 'auto repeat(6, minmax(1.25rem, 2.25rem)) auto', rowGap: 'clamp(3px, 1.2vh, 12px)' }">
+      <aside aria-label="Adjustments" class="grid min-h-0 flex-1 content-start overflow-y-auto border-2 border-ink bg-paper p-2.5 [scrollbar-color:var(--color-muted)_transparent] [scrollbar-width:thin]"
+             :style="{ gridTemplateRows: `auto repeat(${rows.length}, minmax(1.1rem, 2.25rem)) auto`, rowGap: 'clamp(2px, 0.9vh, 10px)' }">
         <div class="flex items-center justify-between">
           <span class="flex items-center gap-2">
             <h3 class="font-display text-heading font-bold uppercase">{{ panelTitle }}</h3>
@@ -432,7 +508,7 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
           </span>
           <Btn variant="ghost" class="px-2.5! py-1! text-small!" @click="reset">Reset</Btn>
         </div>
-        <div v-for="r in rows" :key="r.k" :aria-disabled="!adjustable"
+        <div v-for="r in rows" :key="r.key" :aria-disabled="!adjustable"
              :class="['grid min-h-0 grid-cols-[5.5rem_2.5rem_minmax(0,1fr)_2.5rem_2.25rem] items-stretch gap-1.5 font-mono text-small', !adjustable && 'pointer-events-none opacity-40']">
           <span class="self-center font-bold">{{ r.name }}</span>
           <button type="button" :aria-label="r.less" :title="r.less" class="grid cursor-pointer place-items-center border-2 border-ink bg-surface hover:bg-paper active:translate-y-px" :disabled="!adjustable" @click="step(r, -1)">
@@ -454,7 +530,7 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
           </button>
           <span class="self-center text-right font-bold">{{ r.text }}</span>
         </div>
-        <div class="flex gap-2 border-t-2 border-ink pt-2.5">
+        <div class="flex gap-2 border-t-2 border-ink pt-2">
           <button type="button" aria-label="Rotate left" title="Rotate left" :class="toolCls" @click="turn(-90)">
             <svg class="size-[clamp(0.875rem,2.6vh,1.25rem)]" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/></svg>
           </button>

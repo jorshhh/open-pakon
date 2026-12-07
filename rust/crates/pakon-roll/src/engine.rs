@@ -143,3 +143,128 @@ impl Renderer {
         }
     }
 }
+
+// ---- Colour engines from outside this workspace ----
+
+// Colour engines from outside this workspace: a program registers one at
+// start-up ([`register`]) and an export or Adjust session picks it by id
+// (`PAKON_ENGINE`, [`crate::Env::engine`]). Built once per roll from the
+// frames turned upright, then asked for each frame. Colour negatives only;
+// slides and B&W keep their own paths.
+
+use std::path::PathBuf;
+use std::sync::{Arc, RwLock};
+
+pub use pakon_image::colour::EXTRA;
+use serde::Serialize;
+
+use crate::Progress;
+
+/// One of an engine's own controls, shown on the Adjust page beside the built-in sliders. Its value is
+/// `Adjust::extra[k]` for the engine's `k`-th control, 0 the engine's default.
+#[derive(Debug, Clone, Serialize)]
+pub struct Control {
+    /// A stable name for the control (saved edits are kept by engine, so they follow its order).
+    pub id: &'static str,
+    /// The label the page shows.
+    pub name: &'static str,
+    /// What it does (the page's tip); empty for none.
+    pub about: &'static str,
+    #[serde(flatten)]
+    pub kind: ControlKind,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ControlKind {
+    /// A per-frame slider of `-max..=max` clicks, each click `unit` of the value; `less` / `more` name the ends.
+    Slider { max: i32, unit: i32, less: &'static str, more: &'static str },
+    /// A per-roll choice of (value, label), the first one the default (value 0).
+    Choice { options: &'static [(i32, &'static str)] },
+}
+
+/// What a roll's engine is built with.
+pub struct EngineCtx<'a> {
+    /// The scanner's EEPROM archive (per-unit data), if any.
+    pub eeprom_dir: Option<PathBuf>,
+    /// The clear leader's film base in ribbon samples (`Meta::leader`), if the prescan found one.
+    pub leader: Option<[f64; 3]>,
+    pub progress: Option<Progress<'a>>,
+}
+
+/// One roll, ready to render its frames.
+pub trait RollEngine: Send + Sync {
+    /// Frame `i`'s negative `part` (16-bit ribbon samples, upright, then the
+    /// frame's own turn and flip), shrunk `shrink` times from the full crop
+    /// -> the 16-bit positive and its 8-bit rendering, both (h, w, 3).
+    /// `adj` as the operator set it (not scaled for the shrink).
+    fn render(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>, shrink: usize) -> Result<(Array3<u16>, Array3<u8>), String>;
+
+    /// 8-bit preview-only render (avoids allocating/converting the 16-bit positive when only a JPEG preview is needed).
+    fn render_preview_u8(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>, shrink: usize) -> Result<Array3<u8>, String> {
+        Ok(self.render(i, part, adj, shrink)?.1)
+    }
+}
+
+/// A colour engine a program can offer.
+pub trait EngineFactory: Send + Sync {
+    /// The id `PAKON_ENGINE` names.
+    fn id(&self) -> &'static str;
+    /// The name the page shows.
+    fn name(&self) -> &'static str;
+    /// One line about it for the page's Colour tip; empty: none.
+    fn about(&self) -> &'static str {
+        ""
+    }
+    /// Whether it can run here (its data present).
+    fn available(&self) -> bool;
+    /// Whether the page offers it (false: by id only, for checks).
+    fn listed(&self) -> bool {
+        true
+    }
+    /// The engine's own controls, at most [`EXTRA`]: control `k` reads `Adjust::extra[k]`.
+    fn controls(&self) -> Vec<Control> {
+        Vec::new()
+    }
+    /// The roll of `frames` (full crops, upright).
+    fn open(&self, ctx: &EngineCtx, frames: &[ArrayView3<u16>]) -> Result<Box<dyn RollEngine>, String>;
+}
+
+static ENGINES: RwLock<Vec<Arc<dyn EngineFactory>>> = RwLock::new(Vec::new());
+
+/// Offer `f` (replacing one with the same id).
+pub fn register(f: Arc<dyn EngineFactory>) {
+    let mut v = ENGINES.write().unwrap_or_else(|e| e.into_inner());
+    v.retain(|e| e.id() != f.id());
+    v.push(f);
+}
+
+/// The registered engine `id`.
+pub fn get(id: &str) -> Option<Arc<dyn EngineFactory>> {
+    ENGINES.read().unwrap_or_else(|e| e.into_inner()).iter().find(|e| e.id() == id).cloned()
+}
+
+/// (id, name, available) of each registered engine.
+pub fn list() -> Vec<(&'static str, &'static str, bool)> {
+    ENGINES.read().unwrap_or_else(|e| e.into_inner()).iter().map(|e| (e.id(), e.name(), e.available())).collect()
+}
+
+/// An engine the page offers.
+#[derive(Debug, Clone, Serialize)]
+pub struct Offered {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub about: &'static str,
+    pub controls: Vec<Control>,
+}
+
+/// The engines the page offers: listed and able to run, each with its controls (at most [`EXTRA`]).
+pub fn offered() -> Vec<Offered> {
+    ENGINES
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|e| e.listed() && e.available())
+        .map(|e| Offered { id: e.id(), name: e.name(), about: e.about(), controls: e.controls().into_iter().take(EXTRA).collect() })
+        .collect()
+}

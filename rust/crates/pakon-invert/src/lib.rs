@@ -135,6 +135,7 @@ fn request(meta: &Meta, widths: &[usize], engine: ColorEngine, frames: &[usize],
         frame_w: meta.frame_w,
         rpd_balance: meta.rpd_balance.map(|b| b.map(f32s)),
         roll_centres: Some(meta.centres.clone()),
+        leader: meta.leader.map(f32s),
         film: meta.film,
         flare: meta.flare.map(f32s),
         dx_film: None,
@@ -147,6 +148,7 @@ fn request(meta: &Meta, widths: &[usize], engine: ColorEngine, frames: &[usize],
         black_point: true,
         measure_inset,
         colour_lock: None,
+        engine: None,
     }
 }
 
