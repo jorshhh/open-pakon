@@ -57,16 +57,25 @@ pub fn enabled() -> bool {
     current().is_some() && std::env::var("PAKON_UPDATE_CHECK").as_deref() != Ok("0")
 }
 
-/// `v0.3.0` / `0.3` -> (0, 3, 0); None when it is not a plain version.
-fn parse(v: &str) -> Option<(u64, u64, u64)> {
+/// A beta's place after its numbers: a release ranks above all its betas.
+const STABLE: u64 = u64::MAX;
+
+/// `v0.3.0` / `0.3` -> (0, 3, 0, STABLE), `1.4.0-beta.2` -> (1, 4, 0, 2);
+/// None when it is neither.
+fn parse(v: &str) -> Option<(u64, u64, u64, u64)> {
     let v = v.trim();
     let v = v.strip_prefix('v').unwrap_or(v);
+    let (v, beta) = match v.split_once("-beta.") {
+        Some((v, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (v, n.parse().ok()?),
+        Some(_) => return None,
+        None => (v, STABLE),
+    };
     let parts: Vec<&str> = v.split('.').collect();
     if parts.is_empty() || parts.len() > 3 || parts.iter().any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
         return None;
     }
     let n = |i: usize| parts.get(i).map_or(Some(0), |p| p.parse().ok());
-    Some((n(0)?, n(1)?, n(2)?))
+    Some((n(0)?, n(1)?, n(2)?, beta))
 }
 
 pub fn newer(latest: &str, installed: &str) -> bool {
@@ -74,12 +83,12 @@ pub fn newer(latest: &str, installed: &str) -> bool {
 }
 
 /// What a release from the API means: (version, page, has an appcast), or
-/// None for a draft, a prerelease or a tag that is not a plain version. Only
+/// None for a draft, a prerelease (a beta) or a tag that is not a plain version. Only
 /// this repo's release pages are ever opened.
 fn release(rel: &Value) -> Option<(String, String, bool)> {
     let tag = rel["tag_name"].as_str().unwrap_or("");
     let url = rel["html_url"].as_str().unwrap_or("");
-    if rel["draft"].as_bool().unwrap_or(false) || rel["prerelease"].as_bool().unwrap_or(false) || parse(tag).is_none() {
+    if rel["draft"].as_bool().unwrap_or(false) || rel["prerelease"].as_bool().unwrap_or(false) || parse(tag).is_none_or(|p| p.3 != STABLE) {
         return None;
     }
     let url = if url.starts_with(&format!("{RELEASES}/")) { url.to_string() } else { format!("{RELEASES}/latest") };
@@ -147,15 +156,22 @@ mod tests {
 
     #[test]
     fn versions() {
-        assert_eq!(parse("v0.3.0"), Some((0, 3, 0)));
-        assert_eq!(parse("0.3"), Some((0, 3, 0)));
-        assert_eq!(parse(" 2 "), Some((2, 0, 0)));
+        assert_eq!(parse("v0.3.0"), Some((0, 3, 0, STABLE)));
+        assert_eq!(parse("0.3"), Some((0, 3, 0, STABLE)));
+        assert_eq!(parse(" 2 "), Some((2, 0, 0, STABLE)));
         assert_eq!(parse("0.3.0-rc1"), None);
         assert_eq!(parse("1.2.3.4"), None);
         assert_eq!(parse("v"), None);
         assert!(newer("0.10.0", "0.9.5"));
         assert!(!newer("0.3.0", "0.3"));
         assert!(!newer("nightly", "0.3"));
+        // a beta ranks below its release and above the one before
+        assert_eq!(parse("v1.4.0-beta.2"), Some((1, 4, 0, 2)));
+        assert_eq!(parse("1.4.0-beta."), None);
+        assert_eq!(parse("1.4.0-rc.1"), None);
+        assert!(newer("1.4.0", "1.4.0-beta.2"));
+        assert!(newer("1.4.0-beta.2", "1.3.0"));
+        assert!(!newer("1.3.0", "1.4.0-beta.1"));
     }
 
     #[test]
@@ -171,5 +187,6 @@ mod tests {
         assert_eq!(release(&elsewhere).unwrap().1, format!("{RELEASES}/latest"));
         assert_eq!(release(&json!({"tag_name": "v0.4.1", "prerelease": true})), None);
         assert_eq!(release(&json!({"tag_name": "latest"})), None);
+        assert_eq!(release(&json!({"tag_name": "v0.5.0-beta.1"})), None);
     }
 }

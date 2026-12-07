@@ -65,6 +65,15 @@ to a GitHub release under those exact names: the website's and the README's
 Download links point at `releases/latest/download/Pakon.dmg` and
 `.../Pakon-Universal.dmg`.
 
+### Betas
+
+A tag such as `v1.4.0-beta.1` builds the same signed installers and
+publishes them at once as a GitHub prerelease (`release.yml`). Send testers
+its page. A prerelease is never `releases/latest` and gets no update feed,
+so the download links and the in-app updater stay on the last release, and
+the beta install is offered `1.4.0` once that is out. The Linux package is
+versioned `1.4.0~beta.1`, so it upgrades to `1.4.0` the same way.
+
 ### Crash reports and usage statistics (Rybbit)
 
 The app can send opt-in crash reports and usage statistics to a
