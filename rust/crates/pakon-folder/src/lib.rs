@@ -302,7 +302,9 @@ const STEP: usize = 8;
 /// [`find_frame`] on the scan shrunk [`STEP`] times: the picture in its rows and columns, and the film base.
 fn find_in_small(small: ArrayView3<u16>) -> ((usize, usize, usize, usize), Option<[f32; 3]>) {
     let (h, w, _) = small.dim();
-    let grey = |y: usize, x: usize| (small[(y, x, 0)] as f32 + small[(y, x, 1)] as f32 + small[(y, x, 2)] as f32) / 3.0;
+    let bare = bare_light(small);
+    // bare light reads as the black holder: not the picture, and not the brightest film either
+    let grey = |y: usize, x: usize| if bare[(y, x)] { 0.0 } else { (small[(y, x, 0)] as f32 + small[(y, x, 1)] as f32 + small[(y, x, 2)] as f32) / 3.0 };
     let mut all: Vec<f32> = (0..h).flat_map(|y| (0..w).map(move |x| (y, x))).map(|(y, x)| grey(y, x)).collect();
     let top = quantile(&mut all, 0.995).max(1.0);
     let classify = |mut line: Vec<f32>| -> (bool, bool) {
@@ -318,13 +320,13 @@ fn find_in_small(small: ArrayView3<u16>) -> ((usize, usize, usize, usize), Optio
     let mut clear: Vec<[f32; 3]> = vec![];
     for (x, &(c, _)) in cols.iter().enumerate() {
         if c {
-            clear.extend((0..h).map(|y| [0, 1, 2].map(|k| small[(y, x, k)] as f32)));
+            clear.extend((0..h).filter(|&y| !bare[(y, x)]).map(|y| [0, 1, 2].map(|k| small[(y, x, k)] as f32)));
         }
     }
     if clear.is_empty() {
         for (y, &(c, _)) in rows.iter().enumerate() {
             if c {
-                clear.extend((x0..x1).map(|x| [0, 1, 2].map(|k| small[(y, x, k)] as f32)));
+                clear.extend((x0..x1).filter(|&x| !bare[(y, x)]).map(|x| [0, 1, 2].map(|k| small[(y, x, k)] as f32)));
             }
         }
     }
@@ -338,6 +340,27 @@ fn find_in_small(small: ArrayView3<u16>) -> ((usize, usize, usize, usize), Optio
     let (x0, x1) = inset(x0, x1);
     ((y0, y1, x0, x1), base)
 }
+
+/// A sample this high or higher is clipped.
+const CLIPPED: u16 = 64000;
+
+/// The light that reaches the camera past the film (through the sprocket holes, past its edges, between
+/// strips): any channel clipped, and [`BARE_MARGIN`] pixels around it (their soft edges). It has no orange mask,
+/// so taken for clear film it put the film base ~6× too bright in blue and ~2× in red: every frame came out
+/// blue (DSC02863, a frame shot tight to the rebate). Clear film exposed to clip would be lost too, but its
+/// counts then say nothing of the base.
+fn bare_light(small: ArrayView3<u16>) -> Array2<bool> {
+    let (h, w, _) = small.dim();
+    let clipped = Array2::from_shape_fn((h, w), |(y, x)| (0..3).any(|c| small[(y, x, c)] >= CLIPPED));
+    Array2::from_shape_fn((h, w), |(y, x)| {
+        let (ya, yb) = (y.saturating_sub(BARE_MARGIN), (y + BARE_MARGIN + 1).min(h));
+        let (xa, xb) = (x.saturating_sub(BARE_MARGIN), (x + BARE_MARGIN + 1).min(w));
+        clipped.slice(s![ya..yb, xa..xb]).iter().any(|&c| c)
+    })
+}
+
+/// Pixels of the shrunk scan around clipped light that count as bare light too.
+const BARE_MARGIN: usize = 2;
 
 /// How far the film lies turned on a camera photo, degrees clockwise (0 when it cannot tell): the turn
 /// within ±4° that makes the clear film's edges (the gaps between frames, the film's own edges) sharpest
@@ -991,6 +1014,29 @@ mod tests {
         assert!(((b.x1 - b.x0) as f32 - 806.0).abs() < 40.0 && ((b.y1 - b.y0) as f32 - 538.0).abs() < 40.0, "{b:?}");
         let base = base.unwrap();
         assert!((base[0] - 9000.0).abs() < 200.0 && (base[2] - 2000.0).abs() < 100.0, "{base:?}");
+    }
+
+    #[test]
+    fn bare_light_is_not_the_film_base() {
+        // a frame shot tight: the picture, a band of clear film above and below, sprocket holes in the lower
+        // band and a strip past the film's right edge letting the light through (green clipped, no mask)
+        let (h, w) = (800usize, 1200usize);
+        let light = [34000u16, 65535, 51000];
+        let film = [16000u16, 23700, 8100];
+        let a = Array3::from_shape_fn((h, w, 3), |(y, x, c)| {
+            if x >= 1170 || (y >= 720 && (x % 150) < 60) {
+                light[c]
+            } else if y < 120 || y >= 680 {
+                film[c]
+            } else {
+                film[c] / 3 + ((x * 7 + y * 3) % 900) as u16 // the picture
+            }
+        });
+        let (b, base) = find_frame_turned(a.view());
+        assert_eq!(b.angle, 0.0, "{b:?}");
+        let base = base.unwrap();
+        assert!((0..3).all(|c| (base[c] - film[c] as f32).abs() < 0.03 * film[c] as f32), "{base:?}");
+        assert!(b.x1 <= 1170 && b.y0 >= 120 && b.y1 <= 680, "{b:?}");
     }
 
     #[test]
