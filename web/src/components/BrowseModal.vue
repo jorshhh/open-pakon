@@ -60,12 +60,12 @@ const item = 'flex cursor-pointer items-center gap-2.5 border-b border-ink px-5 
          :title="list?.path">{{ list ? '‎' + list.path + '‎' : '' }}</div>
     <div class="h-[min(360px,50vh)] overflow-y-auto bg-paper">
       <template v-if="list">
-        <div v-if="list.parent" :class="item" @click="go(list.parent)"><span class="shrink-0 font-bold text-danger">↑</span>..</div>
+        <div v-if="list.parent" :class="item" @click="go(list.parent)"><span class="shrink-0 font-bold">↑</span>..</div>
         <div v-for="(name, i) in list.dirs" :key="'d' + name" :class="item" @click="go(list.dir_paths[i])">
-          <span class="shrink-0 font-bold text-danger">▸</span>{{ name }}
+          <span class="shrink-0 font-bold">▸</span>{{ name }}
         </div>
         <div v-for="(name, i) in list.files ?? []" :key="'f' + name" :class="item" @click="openFile(list.file_paths![i])">
-          <span class="shrink-0 font-bold text-danger">◆</span>{{ name }}
+          <span class="shrink-0 font-bold">◆</span>{{ name }}
         </div>
         <div v-if="!list.parent && !list.dirs.length && !(list.files ?? []).length"
              class="px-5 py-4 font-mono text-body text-muted">(no subfolders)</div>

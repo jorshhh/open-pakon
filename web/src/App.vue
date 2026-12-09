@@ -39,13 +39,13 @@ const spaces = [
   </header>
 
   <UpdateBar />
+  <ConsentPop />
 
   <section v-for="s in spaces" v-show="app.space === s.id" :key="s.id" :id="'space-' + s.id"
            role="tabpanel" :aria-labelledby="'tab-' + s.id">
     <component :is="s.is" />
   </section>
 
-  <ConsentPop />
   <SpaceBar />
   <BrowseModal />
   <AskDialog />

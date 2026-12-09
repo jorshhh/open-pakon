@@ -257,19 +257,19 @@ const grid3 = cells + ' min-[761px]:grid-cols-3';
     </div>
     <!-- a warm scanner Pakon did not start -->
     <div v-if="st?.foreign_firmware === true"
-         class="mt-3.5 flex items-center gap-2.5 border-2 border-warn bg-[#fdf0e6] px-3 py-2.5 font-mono text-body font-bold text-[#9a3b07]">
+         class="mt-3.5 flex items-center gap-2.5 border-2 border-warn bg-[#fdf0e6] px-3 py-2.5 text-body font-semibold text-[#9a3b07]">
       <span class="flex-1">Started by other software. Switch the scanner off and on before scanning.</span>
       <InfoTip label="Why" place="left"
                tip="Pakon didn't load this scanner's firmware, so it may still hold another program's settings (TLX, PakonScan), which can make calibration fail. Switching it off clears them." />
     </div>
     <!-- the lamp did not warm up -->
     <div v-if="lampFailed && !scanning"
-         class="mt-3.5 flex items-center gap-2.5 border-2 border-warn bg-[#fdf0e6] px-3 py-2.5 font-mono text-body font-bold text-[#9a3b07]">
+         class="mt-3.5 flex items-center gap-2.5 border-2 border-warn bg-[#fdf0e6] px-3 py-2.5 text-body font-semibold text-[#9a3b07]">
       <span class="flex-1">The lamp didn't warm up.</span>
       <InfoTip label="About the lamp" place="left" :tip="lampTip" />
       <Btn variant="ghost" :disabled="ejecting" @click="scan(true)">Scan anyway</Btn>
     </div>
-    <div v-if="feed" class="mt-3.5 border-2 border-ok p-3 font-mono font-bold text-ok">{{ feed }}</div>
+    <div v-if="feed" class="mt-3.5 border-2 border-ok p-3 text-body font-semibold text-ok">{{ feed }}</div>
     <!-- strip mode: what to do next, and each strip so far -->
     <div v-if="scanning && runStrips && (nextStrip || strips.length)"
          class="mt-3.5 flex flex-wrap items-center gap-3 border-2 border-ok px-3.5 py-3">
