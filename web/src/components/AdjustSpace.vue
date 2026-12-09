@@ -400,7 +400,7 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
             <span class="flex items-center gap-1.5">Colour
               <InfoTip :tip="engineTip" label="About colour engine" place="left" />
             </span>
-            <select v-model="engineChoice" aria-label="Colour engine" :disabled="exporting">
+            <select class="h-8" v-model="engineChoice" aria-label="Colour engine" :disabled="exporting">
               <option v-for="e in pickable" :key="e.id" :value="e.id">{{ e.name }}</option>
             </select>
           </label>
@@ -414,7 +414,7 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
             <input type="checkbox" :checked="ice && iceOk" :disabled="!iceOk"
                    @change="ice = ($event.target as HTMLInputElement).checked"> Digital ICE</label>
           <label class="flex w-full items-center justify-between gap-2 font-mono font-semibold">Sharpen
-            <select v-model="sharpen" aria-label="Sharpening" :disabled="!adjustable">
+            <select class="h-8" v-model="sharpen" aria-label="Sharpening" :disabled="!adjustable">
               <option value="off">Off</option>
               <option value="low">Low</option>
               <option value="medium">Medium</option>
