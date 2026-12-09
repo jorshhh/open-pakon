@@ -60,6 +60,10 @@ as test fixtures: generated command streams must match them byte for byte.
 - **Per-unit values come from the EEPROM**, never from our unit (serial 3054).
 - Every transfer can be logged: `PAKON_DEBUG=0..4` (4 hexdumps).
 - Hardware steps need the human: stop and give exact commands to run.
+- **All per-raw metadata goes in the sidecar** `<raw>.json`
+  (`pakon-sidecar`, versioned): a new kind of metadata is a new section,
+  never a new file beside the raw. A change older builds cannot read raises
+  `pakon_sidecar::VERSION`. See `docs/TECHNICAL.md` → Raw sidecar.
 
 ## Key protocol facts
 

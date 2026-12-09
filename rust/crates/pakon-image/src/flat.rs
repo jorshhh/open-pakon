@@ -15,7 +15,8 @@ use serde::Deserialize;
 
 use crate::RAW_BLACK;
 
-/// The fields of a `.flat.json` / `flatfield*.json` the pipeline reads.
+/// The fields of a flat field (a sidecar's `flat` section, an archive's
+/// `flatfield*.json`) the pipeline reads.
 #[derive(Debug, Clone, Deserialize)]
 pub struct FlatJson {
     pub line_px: usize,
@@ -43,34 +44,33 @@ impl FlatJson {
     }
 }
 
-fn own_flat(raw: &Path) -> PathBuf {
-    let mut p = raw.as_os_str().to_owned();
-    p.push(".flat.json");
-    PathBuf::from(p)
+/// The raw's own flat field: the `flat` section of its sidecar.
+fn own_flat(raw: &Path) -> Option<Result<FlatJson, String>> {
+    let v = pakon_sidecar::get(raw, pakon_sidecar::Section::Flat)?;
+    Some(serde_json::from_value(v).map_err(|e| format!("{}: flat: {e}", pakon_sidecar::path(raw).display())))
 }
 
-/// The flat-field file for a raw: its own `<raw>.flat.json`, else
-/// `flatfield.json` / `flatfield-base8.json` / `flatfield-base4.json` in the
-/// EEPROM archive, taken only if it covers `width` columns (when given).
-pub fn find_flat_field(raw: &Path, eeprom_dir: Option<&Path>, width: Option<usize>) -> Option<PathBuf> {
-    let own = own_flat(raw);
-    if own.is_file() {
-        return Some(own);
+/// The flat field for a raw and where it came from: its own (the `flat`
+/// section of `<raw>.json`), else `flatfield.json` / `flatfield-base8.json`
+/// / `flatfield-base4.json` in the EEPROM archive, taken only if it covers
+/// `width` columns (when given).
+pub fn find_flat_field(raw: &Path, eeprom_dir: Option<&Path>, width: Option<usize>) -> Option<(PathBuf, FlatJson)> {
+    match own_flat(raw) {
+        Some(Ok(f)) => return Some((pakon_sidecar::path(raw), f)),
+        Some(Err(e)) => eprintln!("flat field not used: {e}"),
+        None => {}
     }
     let dir = eeprom_dir?;
-    ["flatfield.json", "flatfield-base8.json", "flatfield-base4.json"].iter().map(|n| dir.join(n)).find(|p| {
-        p.is_file()
-            && match width {
-                None => true,
-                Some(w) => FlatJson::read(p).is_ok_and(|f| f.line_px.checked_sub(f.px0) == Some(w)),
-            }
+    ["flatfield.json", "flatfield-base8.json", "flatfield-base4.json"].iter().map(|n| dir.join(n)).find_map(|p| {
+        let f = FlatJson::read(&p).ok()?;
+        width.is_none_or(|w| f.line_px.checked_sub(f.px0) == Some(w)).then_some((p, f))
     })
 }
 
-/// (row_samples, ir_lane) recorded in the raw's own `.flat.json`: the stride
+/// (row_samples, ir_lane) recorded in the raw's own flat field: the stride
 /// alone is ambiguous (F-135 Base 8 + IR and F-135+ Base 16 are both 6000).
 pub fn flat_row_layout(raw: &Path) -> Option<(usize, bool)> {
-    let f = FlatJson::read(own_flat(raw)).ok()?;
+    let f = own_flat(raw)?.ok()?;
     Some((f.row_samples?, f.ir_lane.unwrap_or(true)))
 }
 

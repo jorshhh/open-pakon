@@ -26,6 +26,7 @@ Python app and C tools are kept at the git tag `python-final`.
 | `pakon-web` | The web service (axum + tokio): the `/api/*` routes and event streams the page uses, the order folders, EEPROM auto-archive, telemetry, update check. Binary `pakon_web`. |
 | `pakon-app` | The window (tao + wry + muda): WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux, around the service on a free localhost port. Binary `pakon_app` (`Pakon` in the Mac bundle). |
 | `pakon-cli` | `pakon_probe` and `pakon_replay`, for hardware debugging. |
+| `pakon-sidecar` | The one JSON file beside each raw (`<raw>.json`) that holds everything recorded about it, versioned; folds an older build's separate files into it ([Raw sidecar](#raw-sidecar)). |
 
 ```
 pakon-app ──► pakon-web ──► pakon-roll ──► pakon-image
@@ -34,6 +35,9 @@ pakon-app ──► pakon-web ──► pakon-roll ──► pakon-image
                             └───────► pakon-usb
 pakon-cli ──► pakon-scan
 ```
+
+`pakon-sidecar` sits under all of them: `pakon-scan` writes it,
+`pakon-image`, `pakon-roll` and `pakon-web` read and update it.
 
 Rules the layering enforces:
 
@@ -206,9 +210,10 @@ Ctrl-C during a scan stops it and runs the teardown before exiting; a second
 Ctrl-C exits at once. With `PAKON_STOP_STDIN` set, a line starting with
 `stop` on stdin does the same as the first Ctrl-C.
 
-A code-built scan writes beside the raw: `OUT.flat.json` (the calibration's
+A code-built scan writes its sidecar beside the raw, `OUT.json`
+([Raw sidecar](#raw-sidecar)): the `flat` section (the calibration's
 per-column tables and row layout) and, when the scanner read the film's DX
-code, `OUT.dx.json`. In strip mode also `OUT.strips.json`: each strip's
+code, `dx`. In strip mode also `strips`: each strip's
 raw rows (`start`, `film`, `end`; the open gate between strips is left out
 of the raw, except 200 rows in front of each strip) and the DX frame
 numbers read on it. Open the raw in the app to frame and export it; there is
@@ -341,10 +346,42 @@ Inside the data folder:
   that, and runs a full calibration after 20 hours (`calcache::needed`);
   `flatfield.json` from `--light-cal` is used for raws without their own.
 
-Beside each raw: `.flat.json` (calibration tables, row layout, scan duties),
-`.dx.json` (film product code), `.strips.json` (strip mode: the strips'
-rows and DX codes), `.film` (film type), `.format` (framing format),
-`.crops.json` (confirmed crops and their Adjust edits, written at export).
+Beside each raw: its sidecar, `<raw>.json` ([Raw sidecar](#raw-sidecar)).
+
+### Raw sidecar
+
+Everything recorded about a raw goes in one JSON file beside it, `<raw>.json`
+(`scan.raw` → `scan.raw.json`; a folder of planar raws → `<folder>.json`),
+one section per kind (`pakon-sidecar`):
+
+| Section | Holds | Written |
+|---|---|---|
+| `version` | The layout of the file (now 1) | every write |
+| `film` | Film type: `c41`, `bw`, `bwc41`, `slide` | at the scan, when Process picks another |
+| `format` | Framing format: `full`, `half`, `pano` | at auto-frame |
+| `flat` | Calibration tables, row layout, scan duties | at the scan |
+| `dx` | Film product code read during the scan | at the scan |
+| `strips` | Strip mode: each strip's rows and DX codes | at the scan |
+| `crops` | Confirmed crops, their Adjust edits, the colour engine | at export |
+
+Rules:
+
+- **All per-raw metadata goes in the sidecar.** Something new to record about
+  a raw is a new section here, never a new file beside the raw. Read and
+  write it through `pakon_sidecar::get` / `set`; `set` rewrites the file
+  atomically, one writer at a time.
+- **The file is versioned.** `version` is the file's layout. A change that an
+  older build cannot read (a section renamed, moved or given another shape)
+  raises `pakon_sidecar::VERSION`; a new section or a new field inside one
+  does not. A build reads a newer file as far as it goes and never writes
+  it. Sections that had their own `version` (`flat`, `dx`, `strips`) keep
+  it for their contents.
+- **Older rolls are consolidated.** Builds before the sidecar wrote one file
+  per kind: `<raw>.flat.json`, `.dx.json`, `.strips.json`, `.crops.json`,
+  `.film`, `.format`. Opening such a raw in the app folds them into
+  `<raw>.json` and removes them (`pakon_sidecar::consolidate`); a section
+  the sidecar already has wins, and a file that cannot be read stays. Until
+  then the readers fall back to the old files.
 
 A strip-mode raw is framed strip by strip, so the open gate between strips
 is never boxed. When the DX codes say the strips were fed out of film order

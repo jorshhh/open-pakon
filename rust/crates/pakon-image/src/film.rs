@@ -110,11 +110,10 @@ impl ProdTable {
     }
 }
 
-/// (product, generation) read during the scan of `raw` (`<raw>.dx.json`).
+/// (product, generation) read during the scan of `raw` (the `dx` section of
+/// its sidecar).
 pub fn code_for_raw(raw: &Path) -> Option<(i32, i32)> {
-    let mut p = raw.as_os_str().to_owned();
-    p.push(".dx.json");
-    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(p).ok()?).ok()?;
+    let v = pakon_sidecar::get(raw, pakon_sidecar::Section::Dx)?;
     let n = |k: &str| v.get(k).and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok())).map(|x| x as i32);
     Some((n("product")?, n("generation")?))
 }

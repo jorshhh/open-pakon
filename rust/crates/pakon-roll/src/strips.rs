@@ -1,7 +1,7 @@
-//! Strip mode: several cut strips scanned into one raw (`<raw>.strips.json`
-//! from the scan). The strips are put in film order from their DX codes,
-//! and the pictures are found in each strip on its own, so the open gate
-//! between strips is never framed.
+//! Strip mode: several cut strips scanned into one raw (the `strips`
+//! section of its sidecar, from the scan). The strips are put in film order
+//! from their DX codes, and the pictures are found in each strip on its
+//! own, so the open gate between strips is never framed.
 
 use std::io::Write;
 use std::ops::Range;
@@ -99,22 +99,20 @@ impl Plan {
     }
 }
 
-/// `<raw>.strips.json` for a ribbon of `rows` rows decoded with
-/// `row_samples` samples per row; None for a full-roll raw or a file that
-/// does not match the raw.
+/// The plan from the `strips` section of the raw's sidecar for a ribbon of
+/// `rows` rows decoded with `row_samples` samples per row; None for a
+/// full-roll raw or a section that does not match the raw.
 pub fn plan_for_raw(raw: &Path, rows: usize, row_samples: usize) -> Option<Plan> {
-    let mut p = raw.as_os_str().to_owned();
-    p.push(".strips.json");
-    let text = std::fs::read_to_string(&p).ok()?;
-    let f: StripsFile = match serde_json::from_str(&text) {
+    let v = pakon_sidecar::get(raw, pakon_sidecar::Section::Strips)?;
+    let f: StripsFile = match serde_json::from_value(v) {
         Ok(f) => f,
         Err(e) => {
-            eprintln!("strips.json not used: {e}");
+            eprintln!("strips not used: {e}");
             return None;
         }
     };
     if f.version != 1 || f.row_samples != row_samples {
-        eprintln!("strips.json not used: version {}, {} samples per row (the raw has {row_samples})", f.version, f.row_samples);
+        eprintln!("strips not used: version {}, {} samples per row (the raw has {row_samples})", f.version, f.row_samples);
         return None;
     }
     let fed: Vec<Fed> = f.strips.into_iter().map(|s| Fed { rows: s.start..s.end, film: s.film, dx: s.dx }).collect();
@@ -294,7 +292,7 @@ mod tests {
         assert_eq!(m.map(9300), 9300 - 7515);
         assert_eq!(m.map(25711), 25711 - 7515);
         assert_eq!(m.map(100), 0, "in the leader: the strip's start");
-        // no film row (an older strips.json): as before
+        // no film row (an older strips section): as before
         let p = plan(&[fed(0..20683, None, vec![])], 33808).unwrap();
         assert!(!p.repacked() && p.moved.is_none());
     }

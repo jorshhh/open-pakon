@@ -13,6 +13,8 @@ import ProgressBar from '../ui/ProgressBar.vue';
 const meta = computed(() => roll.meta);
 const KEYS = [
   { keys: ['Click'], what: 'place' },
+  { keys: ['Drag'], what: 'move' },
+  { keys: ['Drag edge'], what: 'resize' },
   { keys: ['←', '→'], what: 'nudge' },
   { keys: ['↑', '↓'], what: 'previous / next' },
   { keys: ['Enter'], what: 'add' },
@@ -130,6 +132,47 @@ function stripClick(e: MouseEvent) {
   cp.c = Math.round((e.clientX - rect.left) / pxPerRow() + cp.w / 2);
 }
 
+// Drag a box to move it; drag either end to make it narrower or wider (the
+// other end stays put). Widths go to Adjust and the export per box.
+type DragMode = 'move' | 'left' | 'right';
+let drag: { mode: DragMode; i: number; x0: number; c0: number; w0: number } | null = null;
+const dragging = ref<DragMode | null>(null);
+// narrowest box: a tenth of the frame pitch (full rows)
+const minWidth = () => Math.max(16, Math.round((meta.value?.pitch ?? 0) * 0.1));
+
+function dragStart(e: PointerEvent, i: number, mode: DragMode) {
+  if (e.button !== 0) return;
+  const cp = roll.crops[i];
+  if (!cp) return;
+  select(i);
+  drag = { mode, i, x0: e.clientX, c0: cp.c, w0: cp.w };
+  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  e.preventDefault();
+}
+function dragMove(e: PointerEvent) {
+  const m = meta.value, cp = drag && roll.crops[drag.i];
+  if (!drag || !m || !cp) return;
+  const px = e.clientX - drag.x0;
+  if (!dragging.value && Math.abs(px) < 3) return;   // a click, not a drag
+  dragging.value = drag.mode;
+  const d = px / pxPerRow();
+  const l0 = drag.c0 - drag.w0 / 2, r0 = drag.c0 + drag.w0 / 2;
+  if (drag.mode === 'move') {
+    cp.c = Math.round(Math.max(0, Math.min(m.rows, drag.c0 + d)));
+    return;
+  }
+  // one end moves, the other stays
+  const [l, r] = drag.mode === 'left'
+    ? [Math.max(0, Math.min(r0 - minWidth(), l0 + d)), r0]
+    : [l0, Math.min(m.rows, Math.max(l0 + minWidth(), r0 + d))];
+  cp.w = Math.round(r - l);
+  cp.c = Math.round(l + cp.w / 2);
+}
+function dragEnd() {
+  drag = null;
+  dragging.value = null;
+}
+
 // Auto-frame: the OEM framing in the selected format replaces the boxes.
 const autoBusy = ref(false);
 async function autoFrame() {
@@ -216,12 +259,22 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); window.rem
           <div class="pointer-events-none absolute inset-y-0 left-0 bg-black/65" :style="{ width: Math.max(0, active.left) + 'px' }"></div>
           <div class="pointer-events-none absolute inset-y-0 right-0 bg-black/65" :style="{ left: active.left + active.width + 'px' }"></div>
         </template>
-        <div v-for="b in boxes" :key="b.i" @click.stop="select(b.i)"
-             :class="['absolute inset-y-0 box-border cursor-pointer',
+        <div v-for="b in boxes" :key="b.i" @click.stop
+             :class="['group absolute inset-y-0 box-border touch-none select-none',
+                      dragging === 'move' ? 'cursor-grabbing' : 'cursor-grab',
                       b.i === roll.cur ? 'z-10 border-3 border-danger' : 'border-2 border-accent/80']"
-             :style="{ left: b.left + 'px', width: b.width + 'px' }">
-          <span :class="['absolute top-0.5 left-1 border border-black px-1 font-mono text-tiny leading-normal font-semibold',
+             :style="{ left: b.left + 'px', width: b.width + 'px' }"
+             @pointerdown="dragStart($event, b.i, 'move')" @pointermove="dragMove" @pointerup="dragEnd" @pointercancel="dragEnd">
+          <span :class="['pointer-events-none absolute top-0.5 left-1 border border-black px-1 font-mono text-tiny leading-normal font-semibold',
                          b.i === roll.cur ? 'bg-danger text-white' : 'bg-accent text-black']">{{ b.i + 1 }}</span>
+          <!-- the ends: drag to make the box narrower or wider -->
+          <div v-for="end in (['left', 'right'] as const)" :key="end"
+               :class="['absolute inset-y-0 z-10 flex w-6 cursor-ew-resize items-center justify-center', end === 'left' ? '-left-3' : '-right-3']"
+               :title="end === 'left' ? 'Drag to move the left edge' : 'Drag to move the right edge'"
+               @pointerdown.stop="dragStart($event, b.i, end)" @pointermove="dragMove" @pointerup="dragEnd" @pointercancel="dragEnd">
+            <span :class="['size-4 rounded-full border-2 bg-white shadow-[0_0_0_2px_rgb(0_0_0/0.6)] transition-transform hover:scale-125',
+                           b.i === roll.cur ? 'border-danger' : 'border-accent opacity-0 group-hover:opacity-100']"></span>
+          </div>
         </div>
         <!-- strip mode: a line where each cut strip starts, its feed number below -->
         <template v-if="stripMarks.length > 1">

@@ -96,15 +96,15 @@ pub fn build(raw_path: &Path, opt: &Options, progress: &mut dyn FnMut(&str, f64)
     let (leads, leads_measured) = decode::validated_leads(decode::measure_leads(img, width, m), width);
     let mut rgb = decode::register(img, width, m, leads);
 
-    let flat_path = if opt.no_flat { None } else { flat::find_flat_field(raw_path, opt.eeprom_dir.as_deref(), Some(width)) };
+    let found = if opt.no_flat { None } else { flat::find_flat_field(raw_path, opt.eeprom_dir.as_deref(), Some(width)) };
     let mut applied = None;
     let mut flat_json = None;
-    if let Some(p) = &flat_path {
-        match FlatJson::read(p).and_then(|f| flat::load_flat_field(&f, width).map(|ff| (f, ff))) {
-            Ok((f, ff)) => {
+    if let Some((p, f)) = found {
+        match flat::load_flat_field(&f, width) {
+            Ok(ff) => {
                 flat::apply_flat_field(&mut rgb, &ff);
                 progress(&format!("Flat field: {}", p.file_name().unwrap_or_default().to_string_lossy()), 0.55);
-                applied = Some(p.clone());
+                applied = Some(p);
                 flat_json = Some(f);
             }
             Err(e) => eprintln!("flat field not applied: {e}"),

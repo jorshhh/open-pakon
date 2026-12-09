@@ -119,12 +119,17 @@ async fn routes_without_a_scanner() {
     let (s, _) = call(&r, "GET", "/api/frames/1/thumb", None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 
-    // opening a raw (in place) reads the film recorded beside it
+    // opening a raw (in place) reads the film recorded beside it; an older
+    // build's file per kind is folded into the sidecar
     let raw = work.join("roll.raw");
     std::fs::write(&raw, b"").unwrap();
     std::fs::write(work.join("roll.raw.film"), "slide\n").unwrap();
+    std::fs::write(work.join("roll.raw.format"), "half\n").unwrap();
     let (s, v) = call(&r, "POST", "/api/open", Some(json!({"path": raw}))).await;
-    assert_eq!((s, v), (StatusCode::OK, json!({"path": raw, "film": "slide", "format": "full", "dx": null, "planar": false})));
+    assert_eq!((s, v), (StatusCode::OK, json!({"path": raw, "film": "slide", "format": "half", "dx": null, "planar": false})));
+    assert!(!work.join("roll.raw.film").exists() && !work.join("roll.raw.format").exists());
+    let sidecar: Value = serde_json::from_str(&std::fs::read_to_string(work.join("roll.raw.json")).unwrap()).unwrap();
+    assert_eq!(sidecar, json!({"version": 1, "film": "slide", "format": "half"}));
     let (s, v) = call(&r, "POST", "/api/open", Some(json!({"path": work.join("y.txt")}))).await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
     assert!(v["error"].as_str().unwrap().starts_with("not a .raw file: "));

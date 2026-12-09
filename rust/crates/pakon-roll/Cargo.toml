@@ -10,6 +10,7 @@ publish.workspace = true
 pakon-image = { path = "../pakon-image" }
 pakon-oem = { path = "../pakon-oem" }
 pakon-proto = { path = "../pakon-proto" }
+pakon-sidecar = { path = "../pakon-sidecar" }
 ndarray = { version = "0.16", features = ["rayon"] }
 ndarray-npy = "0.9"
 memmap2 = "0.9"
