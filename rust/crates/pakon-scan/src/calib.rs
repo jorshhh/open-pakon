@@ -540,9 +540,10 @@ fn iso_now() -> String {
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem / 60 % 60, rem % 60)
 }
 
-/// The flat-field file the decoder reads (`<raw>.flat.json`, or the
-/// archive's `flatfield*.json`): the calibration-line tables, black-pixel
-/// means, smear, where the scan window sits, the mode and the row layout.
+/// The flat field the decoder reads (the `flat` section of `<raw>.json`, or
+/// the archive's `flatfield*.json`): the calibration-line tables,
+/// black-pixel means, smear, where the scan window sits, the mode and the
+/// row layout.
 /// `scan_duty` are the duties the scan ran at (None for a plain light cal).
 pub fn flat_json(serial: u32, offset: u16, base: u32, film: Film, res: &Cal, scan_duty: Option<[u16; 4]>) -> String {
     let (lp, px0) = (res.line_px, res.px0);

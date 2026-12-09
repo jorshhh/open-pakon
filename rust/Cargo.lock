@@ -2606,6 +2606,7 @@ dependencies = [
  "memmap2",
  "ndarray",
  "ndarray-npy",
+ "pakon-sidecar",
  "rayon",
  "serde",
  "serde_json",
@@ -2637,6 +2638,7 @@ dependencies = [
  "pakon-image",
  "pakon-oem",
  "pakon-proto",
+ "pakon-sidecar",
  "rayon",
  "serde",
  "serde_json",
@@ -2648,7 +2650,16 @@ name = "pakon-scan"
 version = "0.1.0"
 dependencies = [
  "pakon-proto",
+ "pakon-sidecar",
  "pakon-usb",
+ "serde_json",
+]
+
+[[package]]
+name = "pakon-sidecar"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
 ]
 
 [[package]]
@@ -2672,6 +2683,7 @@ dependencies = [
  "pakon-proto",
  "pakon-roll",
  "pakon-scan",
+ "pakon-sidecar",
  "pakon-usb",
  "regex",
  "serde",

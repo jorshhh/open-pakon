@@ -1,6 +1,6 @@
 //! The image routes: open a raw, prescan (Process), auto-frame, export the
 //! frames, save them to the work folder. The pipeline is `pakon-roll`; this
-//! is the state around it and the files beside a raw.
+//! is the state around it and the raw's sidecar (`pakon-sidecar`).
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -18,10 +18,11 @@ use pakon_image::film::Film;
 use pakon_image::framing::Format;
 use pakon_roll::{ColorEngine, ExportRequest, FilmKind, FrameFiles, Orient, Progress};
 use serde::Deserialize;
+use pakon_sidecar::{self as sidecar, Section};
 use serde_json::{json, Value};
 
 use crate::files::reveal_label;
-use crate::paths::{beside, expand_user, resolve};
+use crate::paths::{expand_user, resolve};
 use crate::sse::{self, refuse};
 use crate::{error, fields, missing, App};
 
@@ -44,53 +45,50 @@ pub(crate) fn film_json(film: Option<Film>) -> Value {
     }
 }
 
-// ── Film type of a raw: <raw>.film beside it ─────────────────────────────────
+// ── Film type of a raw: the sidecar's `film` ─────────────────────────────────
 // Written by the scan and whenever the operator picks another type in
-// Process; a code-built scan also records it in <raw>.flat.json. Colour
+// Process; a code-built scan also records it in the `flat` section. Colour
 // negative when neither says.
 
-fn read_choice(path: &Path, allowed: &[&str]) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let choice = text.trim();
-    allowed.contains(&choice).then(|| choice.to_string())
+/// The raw's `section` when it is one of `allowed`.
+fn read_choice(raw: &Path, section: Section, allowed: &[&str]) -> Option<String> {
+    sidecar::get_str(raw, section).filter(|c| allowed.contains(&c.as_str()))
 }
 
 pub(crate) fn raw_film(raw: &Path) -> String {
-    if let Some(f) = read_choice(&beside(raw, ".film"), &FILMS) {
+    if let Some(f) = read_choice(raw, Section::Film, &FILMS) {
         return f;
     }
-    let flat: Option<Value> = std::fs::read_to_string(beside(raw, ".flat.json")).ok().and_then(|t| serde_json::from_str(&t).ok());
-    match flat.as_ref().and_then(|f| f["film"].as_str()) {
+    match sidecar::get(raw, Section::Flat).as_ref().and_then(|f| f["film"].as_str()) {
         Some(f) if FILMS.contains(&f) => f.to_string(),
         _ => "c41".to_string(),
     }
 }
 
-/// Write `value` beside the raw in `<raw><ext>` (one word and a newline, as
-/// [`read_choice`] reads it back); `what` names it when that fails.
-fn save_choice(raw: &Path, ext: &str, value: &str, what: &str) {
-    if let Err(e) = std::fs::write(beside(raw, ext), format!("{value}\n")) {
+/// Record `value` as the raw's `section`; `what` names it when that fails.
+fn save_section(raw: &Path, section: Section, value: Value, what: &str) {
+    if let Err(e) = sidecar::set(raw, section, value) {
         println!("{what} not saved: {e}");
     }
 }
 
 pub(crate) fn save_film(raw: &Path, film: &str) {
-    save_choice(raw, ".film", film, "film type");
+    save_section(raw, Section::Film, json!(film), "film type");
 }
 
-// ── Picture format of a raw: <raw>.format beside it ──────────────────────────
+// ── Picture format of a raw: the sidecar's `format` ──────────────────────────
 // full | half | pano. Written when the operator auto-frames the raw in
 // Frames. Full frame when absent.
 
 fn raw_format(raw: &Path) -> String {
-    read_choice(&beside(raw, ".format"), &FRAME_FORMATS).unwrap_or_else(|| "full".to_string())
+    read_choice(raw, Section::Format, &FRAME_FORMATS).unwrap_or_else(|| "full".to_string())
 }
 
 fn save_format(raw: &Path, fmt: &str) {
-    save_choice(raw, ".format", fmt, "format");
+    save_section(raw, Section::Format, json!(fmt), "format");
 }
 
-// ── Saved crop positions: <raw>.crops.json beside the raw ────────────────────
+// ── Saved crop positions: the sidecar's `crops` ──────────────────────────────
 // Written at export, read back when the same raw is processed again, so the
 // operator's boxes come back.
 
@@ -99,7 +97,7 @@ fn load_crops(raw: &Path, rows: usize, moved: Option<&pakon_roll::strips::RowMap
 }
 
 fn saved_crops(raw: &Path, rows: usize, moved: Option<&pakon_roll::strips::RowMap>) -> Option<Value> {
-    let mut s: Value = serde_json::from_str(&std::fs::read_to_string(beside(raw, ".crops.json")).ok()?).ok()?;
+    let mut s = sidecar::get(raw, Section::Crops)?;
     if s["centres"].as_array().is_none_or(|c| c.is_empty()) {
         return None;
     }
@@ -127,8 +125,8 @@ fn saved_crops(raw: &Path, rows: usize, moved: Option<&pakon_roll::strips::RowMa
     Some(s)
 }
 
-/// The boxes and, per box, Adjust's edits (`{}` for none) beside the raw,
-/// plus the roll's colour engine when non-default.
+/// The boxes and, per box, Adjust's edits (`{}` for none) in the raw's
+/// sidecar, plus the roll's colour engine when non-default.
 fn save_crops(raw: &Path, rows: usize, centres: &[i64], widths: &[usize], edits: &[Value], color_engine: ColorEngine) {
     let mut v = json!({"rows": rows, "centres": centres, "widths": widths});
     if edits.iter().any(|e| e.as_object().is_some_and(|o| !o.is_empty())) {
@@ -137,10 +135,7 @@ fn save_crops(raw: &Path, rows: usize, centres: &[i64], widths: &[usize], edits:
     if color_engine != ColorEngine::Psi3 {
         v["color_engine"] = json!(color_engine);
     }
-    let text = serde_json::to_string_pretty(&v).unwrap_or_default();
-    if let Err(e) = std::fs::write(beside(raw, ".crops.json"), text) {
-        println!("crop positions not saved: {e}");
-    }
+    save_section(raw, Section::Crops, v, "crop positions");
 }
 
 // ── Jobs ─────────────────────────────────────────────────────────────────────
@@ -188,7 +183,7 @@ where
 }
 
 /// A roll of a Pakon's planar raws (the Pakon software's saves of single frames): its folder, which stands
-/// for the roll where a scan's .raw does (`<folder>.crops.json` and the like beside it).
+/// for the roll where a scan's .raw does (its sidecar `<folder>.json` beside it).
 pub(crate) fn is_planar_roll(raw: &Path) -> bool {
     raw.is_dir()
 }
@@ -213,6 +208,12 @@ pub async fn api_open(State(app): State<Arc<App>>, body: Bytes) -> Response {
         }
     }
     let raw = resolve(&raw);
+    // an older build left one file per kind of metadata beside the raw
+    match sidecar::consolidate(&raw) {
+        Ok(0) => {}
+        Ok(n) => println!("{n} metadata files folded into {}", sidecar::path(&raw).display()),
+        Err(e) => println!("metadata files not folded: {e}"),
+    }
     let mut roll = app.roll();
     roll.scan_path = Some(raw.clone());
     roll.forget_outputs();
@@ -299,7 +300,7 @@ pub async fn api_process(State(app): State<Arc<App>>, body: Bytes) -> Response {
 
 /// Place a box on every picture with the OEM framing in `format`
 /// (full | half | pano), and remember the format for the raw. The boxes
-/// replace nothing on disk: <raw>.crops.json is written only at export.
+/// replace nothing on disk: the sidecar's crops are written only at export.
 pub async fn api_autoframe(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let f = fields(&body);
     let format = f.get("format").and_then(Value::as_str).unwrap_or("full").to_string();
@@ -702,12 +703,12 @@ mod tests {
         let d = temp("film");
         let raw = d.join("scan.raw");
         assert_eq!(raw_film(&raw), "c41");
-        std::fs::write(beside(&raw, ".flat.json"), r#"{"film": "slide"}"#).unwrap();
+        sidecar::set(&raw, Section::Flat, json!({"film": "slide"})).unwrap();
         assert_eq!(raw_film(&raw), "slide");
         save_film(&raw, "bw");
-        assert_eq!(std::fs::read_to_string(d.join("scan.raw.film")).unwrap(), "bw\n");
+        assert_eq!(sidecar::get(&raw, Section::Film), Some(json!("bw")));
         assert_eq!(raw_film(&raw), "bw");
-        std::fs::write(beside(&raw, ".film"), "kodachrome\n").unwrap();
+        sidecar::set(&raw, Section::Film, json!("kodachrome")).unwrap();
         assert_eq!(raw_film(&raw), "slide", "an unknown type falls back to the flat file");
         assert_eq!(film_kind("bwc41"), FilmKind::Bwc41);
         assert_eq!(film_kind("nope"), FilmKind::C41);
@@ -772,7 +773,7 @@ mod tests {
         assert!(loaded.get("edits").is_none(), "no edits, no key");
         assert_eq!(loaded["color_engine"], json!("psi24"));
         // explicit psi3 in an older/edited file normalizes cleanly
-        std::fs::write(beside(&raw, ".crops.json"), r#"{"rows":100,"centres":[10],"widths":[40],"color_engine":"psi3"}"#).unwrap();
+        sidecar::set(&raw, Section::Crops, json!({"rows": 100, "centres": [10], "widths": [40], "color_engine": "psi3"})).unwrap();
         assert!(load_crops(&raw, 100, None).get("color_engine").is_none());
         let _ = std::fs::remove_dir_all(&d);
     }

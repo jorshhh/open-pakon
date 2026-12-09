@@ -70,7 +70,7 @@ Base 16).
 
 The stride alone is ambiguous: 6000 is both Base 16 without IR and Base 8
 with IR. The scan therefore records `row_samples` and `ir_lane` in
-`<raw>.flat.json`, and the decoder takes the layout from there
+the `flat` section of the raw's sidecar (`<raw>.json`), and the decoder takes the layout from there
 (`flat::flat_row_layout`). Without it, `detect_row_layout` autocorrelates a
 central window of the file (up to 2 M samples) at each known stride and
 takes the smallest stride within 0.02 of the best score (multiples of the
@@ -178,7 +178,7 @@ The smear term is left out (it measured 0 on serial 3054).
 
 - **Tables.** `pakon_replay --light-cal` writes `flatfield.json` (or
   `flatfield-base8.json` / `flatfield-base4.json`) into the EEPROM archive;
-  `--scan-code` writes `<raw>.flat.json` next to the raw
+  `--scan-code` writes it to the `flat` section of the raw's sidecar
   (`pakon-scan/src/calib.rs`, `flat_json`). Fields: `line_px`, `px0`,
   `black_px` (20 at Base 16, scaled with the width), per-channel `dark` and
   `bright` tables (R, G, B, IR), `film`, `duties`, `scan_duties`,
@@ -548,7 +548,7 @@ Ours, input by input:
   96/any and 43/any have their own (in `oem/ansel/sba/SbaDPI/`), everything
   else `sba-CN-default.dpi`. `sba::dpi_for` reads the map the same way (first
   matching row, `any` matches anything, no DX code matches only `any`),
-  with the DX code from `<raw>.dx.json`. The command switches are the
+  with the DX code from the `dx` section of the raw's sidecar. The command switches are the
   constructor's no-metadata defaults.
 - **Scene `dmin`.** The OEM wrapper (`FUN_10218110`) sets the frame's film
   base to the lower of the scene `dmin` and the frame's own minimum per
@@ -1036,7 +1036,7 @@ of the Citras one on average (mean luma 144 for both), with fine detail kept.
 ## Colour: the PSI 2.4 engine [C]
 
 An alternative to the PSI 3.x path above for colour negative, picked per roll in Adjust (**Colour**:
-PSI 3 / PSI 2.4; `color_engine` in the API and in `<raw>.crops.json`). PSI 3 stays the default. Slides keep
+PSI 3 / PSI 2.4; `color_engine` in the API and in the sidecar's `crops`). PSI 3 stays the default. Slides keep
 their own path; B&W on PSI 2.4 still renders through the grey table without EBP. It reproduces the older
 PSI 2.4 software: its own build of `PakonIMAu.dll` (`oem/psi24/`) balances with **KCDFS** instead of Ansel,
 converts to sRGB with Kodak's CMM,
@@ -1489,8 +1489,8 @@ grain replaced by grain. The cause of the line-start dark tail is unknown.
 | `frame_NN.jpg` | 8-bit (`v >> 8`) of the TIFF, quality 92; in the fallback, the `render_jpeg` look |
 | `thumb_NN.jpg` | every `step`-th pixel so both sides are near 600 px, quality 85 |
 
-The raw scan itself stays as written by the scanner, with its
-`<raw>.flat.json` and `<raw>.dx.json`.
+The raw scan itself stays as written by the scanner, with its sidecar
+`<raw>.json`.
 
 ### TIFF [C]
 
@@ -1530,7 +1530,7 @@ The bytes differ from libjpeg's; the decoded pixels round-trip.
   panorama stays wide), on a dark background with a "Frame NN" label under
   each; JPEG quality 90.
 - **Film metadata** (`film.rs`): the DX product and generation read during
-  the scan (`<raw>.dx.json`) are looked up in
+  the scan (the sidecar's `dx`) are looked up in
   `oem/ansel/common/common-ProdCodeTable.dpi` (DX product/generation → ISO,
   with a product-line label per product, revised to 2006). The label is
   title-cased with a few spelling fixes (Illford → Ilford, Fujicolohr →

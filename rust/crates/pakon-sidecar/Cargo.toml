@@ -1,0 +1,10 @@
+[package]
+name = "pakon-sidecar"
+version = "0.1.0"
+description = "The one JSON file beside each raw (`<raw>.json`) that holds everything recorded about it: versioned, one section per kind."
+edition.workspace = true
+license-file.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde_json = "1"

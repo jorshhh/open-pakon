@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pakon_proto::dx;
+use pakon_sidecar::{self as sidecar, Section};
 use pakon_proto::eeprom::{Base, Eeprom};
 use pakon_proto::lightcal::{self as lc, Film};
 use pakon_proto::LEAD_ROWS;
@@ -407,8 +408,8 @@ pub fn scan_loop(
     s
 }
 
-/// `<raw>.strips.json`: each strip's raw rows and the DX frame numbers read
-/// on it, in feed order.
+/// The sidecar's `strips` section: each strip's raw rows and the DX frame
+/// numbers read on it, in feed order.
 pub fn strips_json(row_samples: usize, strips: &[StripRec]) -> String {
     let mut j = format!("{{\n  \"version\": 1,\n  \"row_samples\": {row_samples},\n  \"strips\": [\n");
     for (i, st) in strips.iter().enumerate() {
@@ -426,8 +427,8 @@ pub fn strips_json(row_samples: usize, strips: &[StripRec]) -> String {
     j
 }
 
-/// The film's DX code next to the raw (`<raw>.dx.json`); nothing when no
-/// code was read.
+/// The sidecar's `dx` section: the film's DX code; nothing when no code was
+/// read.
 pub fn dx_json(roll: &dx::Roll) -> Option<String> {
     let (prod, gen) = roll.film()?;
     Some(format!(
@@ -436,10 +437,13 @@ pub fn dx_json(roll: &dx::Roll) -> Option<String> {
     ))
 }
 
-fn with_suffix(p: &Path, suffix: &str) -> std::path::PathBuf {
-    let mut s = p.as_os_str().to_owned();
-    s.push(suffix);
-    s.into()
+/// Record `json` as the raw's `section` in its sidecar (`<raw>.json`).
+fn record(image: &Path, section: Section, json: &str, out: Out) -> Result<(), String> {
+    let r = serde_json::from_str(json).map_err(|e| e.to_string()).and_then(|v| sidecar::set(image, section, v));
+    if let Err(e) = &r {
+        out(&format!("cannot write the {} section of '{}': {e}", section.key(), sidecar::path(image).display()));
+    }
+    r
 }
 
 /// A code-built scan's options.
@@ -466,8 +470,8 @@ impl Default for ScanOptions {
     }
 }
 
-/// The whole code-built scan into `image` (and `<image>.flat.json`,
-/// `<image>.dx.json`): setup, lamp gate, calibration (reused when recent),
+/// The whole code-built scan into `image` (and its sidecar `<image>.json`:
+/// the flat field, the DX code, the strips): setup, lamp gate, calibration (reused when recent),
 /// scan start, the image loop, teardown. Returns whether film
 /// was seen.
 pub fn scan_code(link: &mut dyn Link, eeprom: Eeprom, eeprom_dir: &Path, image: &Path, opt: &ScanOptions, stop: &AtomicBool, out: Out) -> Result<LoopStats, ScanError> {
@@ -499,7 +503,8 @@ fn scan_body(link: &mut dyn Link, s: &crate::session::Session, eeprom_dir: &Path
     let res = calib::scan_calibrate(link, s, t, eeprom_dir, opt.film, opt.recalibrate, out).inspect_err(|_| out("scan-code: calibration failed"))?;
     let density = opt.film.density();
     let scan_duty: [u16; 4] = std::array::from_fn(|c| lc::scan_duty(res.duty[c], density[c], period));
-    calib::write_flat(&with_suffix(image, ".flat.json"), s.eeprom.serial, offset, opt.base, opt.film, &res, Some(scan_duty), out)?;
+    record(image, Section::Flat, &calib::flat_json(s.eeprom.serial, offset, opt.base, opt.film, &res, Some(scan_duty)), out).map_err(ScanError::Usb)?;
+    out(&format!("flat field -> {}", sidecar::path(image).display()));
     // The EEPROM keeps a transport speed per base for IR on and off.
     let (b, a) = (s.eeprom.base(eb), s.eeprom.adjust(eb));
     let speed = if s.mode.ir { setup::motor_speed(b.motor_speed_ir, a.ir, s.model()) } else { setup::motor_speed(b.motor_speed, a.normal, s.model()) };
@@ -523,16 +528,10 @@ fn scan_body(link: &mut dyn Link, s: &crate::session::Session, eeprom_dir: &Path
     let stats = scan_loop(link, &st, &mut img, row_samples * 2, opt.timeout, opt.max_bytes, (WHITE_THRESH_CODE, WHITE_FRAC_CODE_PCT), stop, &mut roll, strips, out);
     let _ = img.flush();
     if strips.is_some() {
-        let p = with_suffix(image, ".strips.json");
-        if std::fs::write(&p, strips_json(row_samples, &stats.strips)).is_err() {
-            out(&format!("cannot write '{}'", p.display()));
-        }
+        let _ = record(image, Section::Strips, &strips_json(row_samples, &stats.strips), out);
     }
     if let Some(j) = dx_json(&roll) {
-        let p = with_suffix(image, ".dx.json");
-        if std::fs::write(&p, j).is_err() {
-            out(&format!("cannot write '{}'", p.display()));
-        }
+        let _ = record(image, Section::Dx, &j, out);
     }
     out(&format!(
         "scan-code: {} image reads, {} bytes -> {} ({} errors){}",
