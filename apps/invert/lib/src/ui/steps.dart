@@ -653,7 +653,7 @@ class ExportStep extends StatelessWidget {
                   Icon(LucideIcons.circleCheck, size: 16, color: cs.primary),
                   const SizedBox(width: 8),
                   Expanded(child: Text('Exported ${done.$2}', style: tt.small)),
-                  ShadButton.link(size: ShadButtonSize.sm, onPressed: () => Process.run('open', [done.$1]), child: const Text('Show in Finder')),
+                  ShadButton.link(size: ShadButtonSize.sm, onPressed: () => showFolder(done.$1), child: Text('Show in $fileManager')),
                 ]),
               ),
           ]),

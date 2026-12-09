@@ -1,8 +1,18 @@
 // The house pieces every step uses: the round "i" with the longer explanation, the key hints, a side panel's
 // group, a frame's number badge.
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:shadcn_ui/shadcn_ui.dart';
+
+/// Opens [folder] in Finder, or File Explorer on Windows (it needs backslashes).
+void showFolder(String folder) => Platform.isWindows
+    ? Process.run('explorer.exe', [folder.replaceAll('/', r'\')])
+    : Process.run('open', [folder]);
+
+/// The file manager's name, for "Show in …".
+final fileManager = Platform.isWindows ? 'Explorer' : 'Finder';
 
 /// A tooltip that opens for any child. [ShadTooltip] alone opens only over shadcn's own buttons (they report the
 /// hover through [ShadGestureDetector]); plain text, icons and the "i" need the detector around them. A click
