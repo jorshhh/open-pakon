@@ -208,7 +208,8 @@ class FramesStep extends StatelessWidget {
                   title: 'All frames',
                   children: [
                     _MeasureInset(inset: roll.measureInset, onChanged: roll.setMeasureInset),
-                    const SizedBox(height: 6),
+                    Text('Colour will be framed from the smaller box, please use it to avoid sprocket holes', style: theme.textTheme.muted.copyWith(fontSize: 12)),
+                    const SizedBox(height: 8),
                     Row(children: [
                       Expanded(
                         child: Tip(
