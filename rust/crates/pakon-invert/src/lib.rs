@@ -52,6 +52,13 @@ struct Framed {
     widths: Vec<usize>,
     engine: ColorEngine,
     previews: Arc<Previewer>,
+    /// [`pakon_folder::Layout::measure_inset`]: what each frame's measurements leave off its sides.
+    measure_inset: f32,
+}
+
+/// The framed roll's measure inset (0 when it is not framed).
+fn framed_inset() -> f32 {
+    roll().as_ref().and_then(|r| r.framed.as_ref()).map_or(0.0, |f| f.measure_inset)
 }
 
 /// The framed roll's parts (cloned out of the lock), or why there are none.
@@ -117,7 +124,7 @@ fn folder_env(repo: &Path, work: &Path) -> Env {
 }
 
 /// The export (or preview) request of `frames` (indices into the roll).
-fn request(meta: &Meta, widths: &[usize], engine: ColorEngine, frames: &[usize]) -> ExportRequest {
+fn request(meta: &Meta, widths: &[usize], engine: ColorEngine, frames: &[usize], measure_inset: f32) -> ExportRequest {
     let f32s = |v: [f64; 3]| v.map(|x| x as f32);
     ExportRequest {
         ribbon: PathBuf::from(&meta.ribbon),
@@ -138,6 +145,7 @@ fn request(meta: &Meta, widths: &[usize], engine: ColorEngine, frames: &[usize])
         orient: None,
         color_engine: engine,
         black_point: true,
+        measure_inset,
         colour_lock: None,
     }
 }
@@ -228,13 +236,17 @@ pub extern "C" fn pf_scan_preview(i: usize, px: usize, len: *mut usize) -> *mut 
 }
 
 /// Cut every scan to its box (`boxes_json`: one `[x0, y0, x1, y1, angle]` per scan: the box in 0..1 across
-/// the scan before its turn, and its turn in degrees clockwise about its centre, optional) into the ribbon and
+/// the scan before its turn, and its turn in degrees clockwise about its centre, optional; or
+/// `{"boxes": [...], "measure_inset": 0.1}`, each box then measured only inside that share of each side taken
+/// off, see [`pakon_folder::Layout::measure_inset`]) into the ribbon and
 /// prepare the previews with colour engine `engine` (`psi3`, `psi3premium`, `psi24`). Gives `frames` (each
 /// `rotate`, the turn that puts it upright), `engines`, `adjustable`, `engine`.
 #[no_mangle]
 pub extern "C" fn pf_frame(boxes_json: *const c_char, engine: *const c_char, cb: Option<ProgressCb>) -> *mut c_char {
     guarded(|| {
-        let boxes: Vec<Vec<f64>> = serde_json::from_str(&cstr(boxes_json)?).map_err(|e| e.to_string())?;
+        let v: Value = serde_json::from_str(&cstr(boxes_json)?).map_err(|e| e.to_string())?;
+        let measure_inset = v.get("measure_inset").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 0.45) as f32;
+        let boxes: Vec<Vec<f64>> = serde_json::from_value(v.get("boxes").cloned().unwrap_or(v)).map_err(|e| e.to_string())?;
         let engine = engine_of(&cstr(engine)?);
         let (env, scans, lock) = {
             let mut r = roll();
@@ -258,11 +270,11 @@ pub extern "C" fn pf_frame(boxes_json: *const c_char, engine: *const c_char, cb:
             .collect();
         let progress = progress_fn(cb);
         let framing = |s: &str, p: f64| progress(s, p * 0.8);
-        let (meta, built) = pakon_folder::prescan(&env, &scans, &crops, FilmKind::C41, Format::Full, pakon_folder::Layout::default(), Some(&framing))?;
+        let (meta, built) = pakon_folder::prescan(&env, &scans, &crops, FilmKind::C41, Format::Full, pakon_folder::Layout { measure_inset, ..Default::default() }, Some(&framing))?;
         let widths = built.widths();
         let balancing = |s: &str, p: f64| progress(s, 0.8 + p * 0.2);
         let all: Vec<usize> = (0..scans.len()).collect();
-        let previews = Arc::new(pakon_roll::previewer(&env, &request(&meta, &widths, engine, &all), Some(&balancing))?);
+        let previews = Arc::new(pakon_roll::previewer(&env, &request(&meta, &widths, engine, &all, measure_inset), Some(&balancing))?);
         previews.set_colour_lock(lock);
         let v = json!({
             "frames": built.turns.iter().map(|&t| json!({"rotate": t})).collect::<Vec<_>>(),
@@ -271,7 +283,7 @@ pub extern "C" fn pf_frame(boxes_json: *const c_char, engine: *const c_char, cb:
             "engine": engine,
         });
         let mut r = roll();
-        r.as_mut().ok_or("no roll open")?.framed = Some(Framed { meta, widths, engine, previews });
+        r.as_mut().ok_or("no roll open")?.framed = Some(Framed { meta, widths, engine, previews, measure_inset });
         Ok(v)
     })
 }
@@ -284,7 +296,7 @@ pub extern "C" fn pf_set_engine(engine: *const c_char, cb: Option<ProgressCb>) -
         let (env, scans, meta, widths, _, _) = framed()?;
         let progress = progress_fn(cb);
         let all: Vec<usize> = (0..scans.len()).collect();
-        let previews = Arc::new(pakon_roll::previewer(&env, &request(&meta, &widths, engine, &all), Some(&progress))?);
+        let previews = Arc::new(pakon_roll::previewer(&env, &request(&meta, &widths, engine, &all, framed_inset()), Some(&progress))?);
         let mut r = roll();
         let lock = r.as_ref().is_some_and(|r| r.colour_lock);
         previews.set_colour_lock(lock);
@@ -454,7 +466,7 @@ pub extern "C" fn pf_export(request_json: *const c_char, cb: Option<ProgressCb>)
             .filter(|v: &Vec<String>| !v.is_empty())
             .unwrap_or_else(|| vec!["tiff".into()]);
 
-        let mut req = request(&meta, &widths, engine, &frames);
+        let mut req = request(&meta, &widths, engine, &frames, framed_inset());
         // the roll's colour from all its frames, not only those exported
         if roll().as_ref().is_some_and(|r| r.colour_lock) {
             req.colour_lock = previews.roll_colour();

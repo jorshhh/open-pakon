@@ -151,9 +151,10 @@ Future<Uint8List> scanPreview(int i, int px) async {
 }
 
 /// Cut every scan to its box ([x0, y0, x1, y1] in 0..1 each) and prepare the previews with [engine]:
-/// `frames` (each `rotate`), `engines`, `adjustable`, `engine`.
-Future<Map<String, dynamic>> frame(List<List<double>> boxes, String engine, Progress progress) {
-  final json = jsonEncode(boxes);
+/// `frames` (each `rotate`), `engines`, `adjustable`, `engine`. Each frame's colour is measured only inside
+/// its box with [measureInset] (0..0.45) of each side left out.
+Future<Map<String, dynamic>> frame(List<List<double>> boxes, String engine, Progress progress, {double measureInset = 0}) {
+  final json = jsonEncode({'boxes': boxes, 'measure_inset': measureInset});
   return _withProgress(progress, (cb) => using((a) => _take(_frame(json.toNativeUtf8(allocator: a), engine.toNativeUtf8(allocator: a), Pointer.fromAddress(cb)))));
 }
 

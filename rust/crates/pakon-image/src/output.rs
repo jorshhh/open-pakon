@@ -327,12 +327,21 @@ fn linear_to_srgb(l: f32) -> u16 {
 /// An automatic black point for one channel of an sRGB-encoded 16-bit picture: its 0.1st percentile, in
 /// linear light and at most 0.12, becomes black and the rest is stretched to keep white. For other
 /// scanners' files and camera photos of film, whose shadows the render leaves grey.
-pub fn auto_black_point(mut ch: ArrayViewMut2<u16>) {
+pub fn auto_black_point(ch: ArrayViewMut2<u16>) {
+    auto_black_point_within(ch, 0.0)
+}
+
+/// [`auto_black_point`], its shadows measured only inside the channel with `inset` (0..0.45) of its height
+/// and width taken off each side (the sprocket holes and rebate a camera scan may hold); applied to all of it.
+pub fn auto_black_point_within(mut ch: ArrayViewMut2<u16>, inset: f32) {
     let mut hist = vec![0u64; 65536];
-    for &v in ch.iter() {
+    let (h, w) = ch.dim();
+    let (dy, dx) = (inset_px(h, inset), inset_px(w, inset));
+    let inner = ch.slice(ndarray::s![dy..h - dy, dx..w - dx]);
+    for &v in inner.iter() {
         hist[v as usize] += 1;
     }
-    let want = (ch.len() as f64 * 0.001) as u64;
+    let want = (inner.len() as f64 * 0.001) as u64;
     let (mut acc, mut at) = (0u64, 0u16);
     for (i, &c) in hist.iter().enumerate() {
         acc += c;
@@ -347,6 +356,11 @@ pub fn auto_black_point(mut ch: ArrayViewMut2<u16>) {
     }
     let lut: Vec<u16> = (0..=65535u16).map(|v| linear_to_srgb((srgb_to_linear(v) - b) / (1.0 - b))).collect();
     ch.mapv_inplace(|v| lut[v as usize]);
+}
+
+/// Pixels taken off each end of a side of `n` by an inset of `inset` (0..0.45 of it; at least one pixel left).
+pub fn inset_px(n: usize, inset: f32) -> usize {
+    ((n as f32 * inset.clamp(0.0, 0.45)).round() as usize).min(n.saturating_sub(1) / 2)
 }
 
 /// The export thumbnail: every `step`-th pixel, `step` keeping both sides

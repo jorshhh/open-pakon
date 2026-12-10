@@ -52,13 +52,15 @@ class _Px {
   Offset get knob => c + toPicture(Offset(0, -hh - 26));
 }
 
-/// The box drawn over a scan, the outside dimmed; [handles] for the editor.
+/// The box drawn over a scan, the outside dimmed; [handles] for the editor; dashed inside it, the part that
+/// is measured when [inset] (a share of each side) is left out.
 class BoxOverlay extends CustomPainter {
-  BoxOverlay(this.box, this.colour, {this.dim = 0.55, this.handles = false, this.grid = false});
+  BoxOverlay(this.box, this.colour, {this.dim = 0.55, this.handles = false, this.grid = false, this.inset = 0});
   final Box box;
   final Color colour;
   final double dim;
   final bool handles;
+  final double inset;
 
   /// A fine grid inside, to line the picture up while turning.
   final bool grid;
@@ -79,6 +81,7 @@ class BoxOverlay extends CustomPainter {
       ..style = PaintingStyle.stroke
       ..strokeWidth = handles ? 1.5 : 1.2
       ..color = colour);
+    if (inset > 0) _dashed(canvas, _Px(p.c, p.hw * (1 - 2 * inset), p.hh * (1 - 2 * inset), p.a).corners);
     if (!handles) return;
     // thirds, or a fine grid while turning
     final n = grid ? 8 : 3;
@@ -109,8 +112,26 @@ class BoxOverlay extends CustomPainter {
       ..color = colour);
   }
 
+  /// The closed outline through [corners], dashed.
+  void _dashed(Canvas canvas, List<Offset> corners) {
+    final paint = Paint()
+      ..color = colour.withValues(alpha: 0.9)
+      ..strokeWidth = 1.2;
+    const dash = 6.0, gap = 4.0;
+    for (var k = 0; k < corners.length; k++) {
+      final a = corners[k], b = corners[(k + 1) % corners.length];
+      final len = (b - a).distance;
+      if (len == 0) continue;
+      final dir = (b - a) / len;
+      for (var t = 0.0; t < len; t += dash + gap) {
+        canvas.drawLine(a + dir * t, a + dir * math.min(t + dash, len), paint);
+      }
+    }
+  }
+
   @override
-  bool shouldRepaint(BoxOverlay old) => old.box != box || old.colour != colour || old.dim != dim || old.handles != handles || old.grid != grid;
+  bool shouldRepaint(BoxOverlay old) =>
+      old.box != box || old.colour != colour || old.dim != dim || old.handles != handles || old.grid != grid || old.inset != inset;
 }
 
 /// Which parts of the box a drag moves.
@@ -262,7 +283,7 @@ class _BoxEditorState extends State<BoxEditor> {
                 size: size,
                 child: Stack(fit: StackFit.expand, clipBehavior: Clip.none, children: [
                   ScanImage(roll: widget.roll, index: widget.index, px: px.clamp(600, 3000), fit: BoxFit.fill),
-                  CustomPaint(painter: BoxOverlay(_box, theme.colorScheme.primary, handles: true, grid: _grip?.turn ?? false)),
+                  CustomPaint(painter: BoxOverlay(_box, theme.colorScheme.primary, handles: true, grid: _grip?.turn ?? false, inset: widget.roll.measureInset)),
                 ]),
               ),
             ),

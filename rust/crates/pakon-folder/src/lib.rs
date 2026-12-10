@@ -496,6 +496,13 @@ impl Crop {
         Crop { y0, y1, x0, x1, angle: 0.0 }
     }
 
+    /// The part of the box that is measured ([`Layout::measure_inset`]): `inset` (0..0.45) of its height
+    /// and width taken off each side, the turn kept.
+    pub fn inset(self, inset: f32) -> Crop {
+        let (dy, dx) = (pakon_image::output::inset_px(self.y1 - self.y0, inset), pakon_image::output::inset_px(self.x1 - self.x0, inset));
+        Crop { y0: self.y0 + dy, y1: self.y1 - dy, x0: self.x0 + dx, x1: self.x1 - dx, angle: self.angle }
+    }
+
     /// Inside a `h` × `w` scan (before its turn) and at least 16 pixels each way; the angle within ±45°.
     pub fn clamp(self, h: usize, w: usize) -> Crop {
         let y0 = self.y0.min(h.saturating_sub(16));
@@ -533,20 +540,43 @@ fn cut_turned(a: ArrayView3<u16>, b: Crop) -> Array3<u16> {
     out
 }
 
+/// Box `b` of a scan's small copy (square to the scan: a box's turn is a degree or two).
+fn small_box(small: ArrayView3<u16>, b: Crop) -> ArrayView3<u16> {
+    let (h, w, _) = small.dim();
+    let at = |v: usize, n: usize| (v / STEP).min(n.saturating_sub(1));
+    let (y0, x0) = (at(b.y0, h), at(b.x0, w));
+    let (y1, x1) = ((b.y1 / STEP).clamp(y0 + 1, h), (b.x1 / STEP).clamp(x0 + 1, w));
+    small.slice_move(s![y0..y1, x0..x1, ..])
+}
+
+/// Each camera photo's film base, measured only inside its box `boxes[i]`: the clear film the box holds (the
+/// rebate or the gap between frames, when the box takes them in). Light outside the box (sprocket holes, past
+/// the film's edge, the next frame) is never looked at. A box holding no clear film takes the median of the
+/// others'; with none on the roll, its picture's thinnest part (each channel's 99.9th percentile in the box).
+/// Other scans keep their own.
+fn box_bases(scans: &[Scan], boxes: &[Crop]) -> Result<Vec<[f32; 3]>, String> {
+    let mut own: Vec<Option<[f32; 3]>> = vec![None; scans.len()];
+    let mut thin: Vec<[f32; 3]> = scans.iter().map(|s| s.base).collect();
+    for (i, (st, b)) in scans.iter().zip(boxes).enumerate().filter(|(_, (s, _))| s.camera) {
+        let npy = Npy::open(&st.small)?;
+        let inside = small_box(npy.view3()?, *b);
+        own[i] = find_in_small(inside).1;
+        thin[i] = [0, 1, 2].map(|k| quantile(&mut inside.index_axis(Axis(2), k).iter().map(|&v| v as f32).collect::<Vec<_>>(), 0.999));
+    }
+    let found: Vec<[f32; 3]> = own.iter().flatten().copied().collect();
+    let roll = (!found.is_empty()).then(|| [0, 1, 2].map(|k| quantile(&mut found.iter().map(|p| p[k]).collect::<Vec<_>>(), 0.5)));
+    Ok(scans.iter().enumerate().map(|(i, st)| if st.camera { own[i].or(roll).unwrap_or(thin[i]) } else { st.base }).collect())
+}
+
 /// The median density (log10 of film base over value) per channel over the camera photos' boxes, sampled every
 /// 16th pixel each way (from the small copies; zero for a roll of scanner files).
-fn camera_median(scans: &[Scan], boxes: &[Crop]) -> Result<([f32; 3], f32, f32), String> {
+fn camera_median(scans: &[Scan], boxes: &[Crop], bases: &[[f32; 3]]) -> Result<([f32; 3], f32, f32), String> {
     let mut v: [Vec<f32>; 3] = Default::default();
     let mut n: Vec<f32> = vec![];
-    for (st, b) in scans.iter().zip(boxes).filter(|(s, _)| s.camera) {
+    for ((st, b), base) in scans.iter().zip(boxes).zip(bases).filter(|((s, _), _)| s.camera) {
         let npy = Npy::open(&st.small)?;
-        let small = npy.view3()?;
-        let (h, w, _) = small.dim();
-        let at = |v: usize, n: usize| (v / STEP).min(n.saturating_sub(1));
-        let (y0, x0) = (at(b.y0, h), at(b.x0, w));
-        let (y1, x1) = (at(b.y1, h).max(y0 + 1), at(b.x1, w).max(x0 + 1));
-        for p in small.slice(s![y0..y1;16 / STEP, x0..x1;16 / STEP, ..]).lanes(Axis(2)) {
-            let d = [0, 1, 2].map(|c| (st.base[c].max(1.0) / (p[c] as f32).max(1.0)).log10());
+        for p in small_box(npy.view3()?, *b).slice(s![..;16 / STEP, ..;16 / STEP, ..]).lanes(Axis(2)) {
+            let d = [0, 1, 2].map(|c| (base[c].max(1.0) / (p[c] as f32).max(1.0)).log10());
             for c in 0..3 {
                 v[c].push(d[c]);
             }
@@ -565,6 +595,10 @@ pub struct Layout {
     /// Each frame with its long side along the ribbon, as a scan's frames lie, turned a quarter
     /// counter-clockwise (pakon-roll's export turns them back with its usual 90). Else across it, landscape.
     pub along: bool,
+    /// What is measured of each frame (its film base, the roll's density, the scene balance, the black point)
+    /// is measured only inside its box with this share (0..0.45) of each side taken off, so a box may take
+    /// in the sprocket holes and rebate: they are cut, not measured. 0: the whole box.
+    pub measure_inset: f32,
 }
 
 /// The film base as the ribbon holds it: a Pakon's planar raws keep their own counts, so theirs (the median
@@ -729,7 +763,9 @@ pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, layout: Layout, p
     let roll_base = (!scan.is_empty()).then(|| [0, 1, 2].map(|k| quantile(&mut scan.iter().map(|s| s.base[k]).collect::<Vec<_>>(), 0.5)));
 
     // camera photos: the roll's median density per channel, about which [`CHANNEL`] scales
-    let (pivot, mid, hi) = camera_median(scans, &boxes)?;
+    let inner: Vec<Crop> = boxes.iter().map(|b| b.inset(layout.measure_inset)).collect();
+    let bases = box_bases(scans, &inner)?;
+    let (pivot, mid, hi) = camera_median(scans, &inner, &bases)?;
     let span = hi - mid;
 
     // frame `i` on the ribbon: its rows of interleaved R, G, B
@@ -759,7 +795,7 @@ pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, layout: Layout, p
         let a = resized.as_ref().map_or(v, |r| r.view());
         let h = heights[i];
         debug_assert_eq!(a.dim().0, h);
-        let base = if st.camera { st.base } else { roll_base.unwrap_or(st.base) };
+        let base = if st.camera { bases[i] } else { roll_base.unwrap_or(st.base) };
         let m = if st.camera { CHANNEL } else { [1.0; 3] };
         let mut buf = vec![0u16; cols * 3 * h];
         if st.pakon {
@@ -839,7 +875,7 @@ pub fn prescan(env: &Env, scans: &[Scan], boxes: &[Crop], film: FilmKind, fmt: F
     let _ = std::fs::remove_file(env.ir_noise_path());
     let framing = |s: &str, p: f64| emit(progress, s, 0.9 * p);
     let built = assemble(scans, boxes, &env.ribbon_path(), layout, Some(&framing))?;
-    let meta = meta(env, &built, ribbon_base(scans), film, fmt, progress)?;
+    let meta = meta(env, &built, ribbon_base(scans), film, fmt, layout.measure_inset, progress)?;
     Ok((meta, built))
 }
 
@@ -862,7 +898,7 @@ pub fn planar_roll(env: &Env, dir: &Path, film: FilmKind, progress: Option<Progr
     let boxes: Vec<Crop> = scans.iter().map(|s| s.found).collect();
     // laid as a scan's frames: long side along the ribbon, 2 mm of clear film between 36 mm frames
     let long = scans.iter().map(|s| s.h.max(s.w)).max().unwrap_or(0);
-    let layout = Layout { gap: long / 18, along: true };
+    let layout = Layout { gap: long / 18, along: true, ..Layout::default() };
     let framing = |s: &str, p: f64| emit(progress, s, 0.3 + 0.7 * p);
     let (meta, built) = prescan(env, &scans, &boxes, film, Format::Full, layout, Some(&framing))?;
     Ok((meta, built.widths()))
@@ -872,7 +908,7 @@ pub fn planar_roll(env: &Env, dir: &Path, film: FilmKind, progress: Option<Progr
 const PREVIEW_H: f64 = 500.0;
 
 /// The roll's [`Meta`] from its ribbon: the boxes placed, the roll balance, a preview strip.
-fn meta(env: &Env, built: &Built, base: [f32; 3], film: FilmKind, fmt: Format, progress: Option<Progress>) -> Result<Meta, String> {
+fn meta(env: &Env, built: &Built, base: [f32; 3], film: FilmKind, fmt: Format, inset: f32, progress: Option<Progress>) -> Result<Meta, String> {
     let npy = Npy::open(&env.ribbon_path())?;
     let rgb = npy.view3()?;
     let (rows, cols) = (built.rows, built.cols);
@@ -898,7 +934,7 @@ fn meta(env: &Env, built: &Built, base: [f32; 3], film: FilmKind, fmt: Format, p
     let pos = match &oem {
         Some(o) => {
             // as a scan's strip: the roll's mean scene balance over its frames
-            let (out, bal) = pakon_roll::oem_strip(env, rgb, small.view(), &centres, frame_w as i64, o, sba_dpi.as_deref(), scene_dmin, film.grey());
+            let (out, bal) = pakon_roll::oem_strip(env, rgb, small.view(), &centres, frame_w as i64, inset, o, sba_dpi.as_deref(), scene_dmin, film.grey());
             rpd_balance = Some(bal);
             out
         }
@@ -1037,6 +1073,32 @@ mod tests {
         let base = base.unwrap();
         assert!((0..3).all(|c| (base[c] - film[c] as f32).abs() < 0.03 * film[c] as f32), "{base:?}");
         assert!(b.x1 <= 1170 && b.y0 >= 120 && b.y1 <= 680, "{b:?}");
+    }
+
+    #[test]
+    fn film_base_comes_from_inside_the_box() {
+        // sprocket holes left of the box let bright, unmasked light through (not clipped); inside the box, the
+        // picture and a strip of clear film on its right
+        let (h, w) = (800usize, 1200usize);
+        let light = [22000u16, 40000, 28000];
+        let film = [7000u16, 5000, 1100];
+        let a = Array3::from_shape_fn((h, w, 3), |(y, x, c)| {
+            if x < 80 && (y % 100) < 50 {
+                light[c]
+            } else if x < 100 || x >= 1060 {
+                film[c]
+            } else {
+                film[c] / 3 + ((x * 7 + y * 3) % 600) as u16 // the picture
+            }
+        });
+        let dir = std::env::temp_dir().join(format!("pakon-folder-box-base-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let small = dir.join("scan.npy");
+        write_npy(&small, &a.slice(s![..;STEP, ..;STEP, ..]).as_standard_layout()).unwrap();
+        let st = Scan { source: dir.join("x.raw"), small, preview: dir.join("x.jpg"), h, w, camera: true, pakon: false, base: [light[0] as f32, light[1] as f32, light[2] as f32], found: Crop::straight(0, h, 0, w) };
+        let bases = box_bases(&[st], &[Crop::straight(0, h, 100, 1120)]).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+        assert!((0..3).all(|c| (bases[0][c] - film[c] as f32).abs() < 0.03 * film[c] as f32), "{bases:?}");
     }
 
     #[test]

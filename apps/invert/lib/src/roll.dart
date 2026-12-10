@@ -124,7 +124,12 @@ class Roll extends ChangeNotifier {
 
   bool get isOpen => scans.isNotEmpty;
   bool get isCut => _cutWith != null;
-  bool get boxesChanged => !listEquals(_cutWith, boxes);
+  bool get boxesChanged => !listEquals(_cutWith, boxes) || _cutInset != measureInset;
+
+  /// What each frame's colour is measured from: its box with this share of each side left out (0..0.25), so a
+  /// box may take in the sprocket holes and rebate. The frame is still cut to the whole box.
+  double measureInset = 0;
+  double _cutInset = 0;
 
   /// One colour balance for the whole roll (each frame keeps its own brightness).
   bool colourLock = false;
@@ -153,6 +158,7 @@ class Roll extends ChangeNotifier {
       colourLock = false;
       boxes = [for (final s in scans) s.found];
       _cutWith = null;
+      measureInset = 0;
       autoRotate = [];
       edits = [];
       checked = {for (var i = 0; i < scans.length; i++) i};
@@ -208,13 +214,15 @@ class Roll extends ChangeNotifier {
     _busy('Cutting ${scans.length} frames', 'Framing', 0);
     final clock = Stopwatch()..start();
     try {
-      final r = await native.frame([for (final b in boxes) [b.rect.left, b.rect.top, b.rect.right, b.rect.bottom, b.angle]], engine, _progress);
+      final inset = measureInset;
+      final r = await native.frame([for (final b in boxes) [b.rect.left, b.rect.top, b.rect.right, b.rect.bottom, b.angle]], engine, _progress, measureInset: inset);
       final auto = [for (final f in r['frames'] as List) f['rotate'] as int];
       edits = [
         for (var i = 0; i < auto.length; i++) i < edits.length ? edits[i].turned((auto[i] - autoRotate[i] + 360) % 360) : Edit(rotate: auto[i]),
       ];
       autoRotate = auto;
       _cutWith = List.of(boxes);
+      _cutInset = inset;
       _engines(r);
       _newRenders();
       telemetry.event('cut_done', {'frames': scans.length, 'turned': boxes.where((b) => b.angle != 0).length, 'seconds': clock.elapsed.inSeconds});
@@ -299,6 +307,14 @@ class Roll extends ChangeNotifier {
 
   void setBox(int i, Box b) {
     boxes[i] = b;
+    notifyListeners();
+  }
+
+  /// The share of each side of every box left out of what is measured ([measureInset]), 0..0.25.
+  void setMeasureInset(double v) {
+    final r = double.parse(v.clamp(0.0, 0.25).toStringAsFixed(2));
+    if (r == measureInset) return;
+    measureInset = r;
     notifyListeners();
   }
 
@@ -621,6 +637,7 @@ class Roll extends ChangeNotifier {
         'engine': engine,
         'colour_lock': colourLock,
         'sharpen': sharpen,
+        if (measureInset > 0) 'measure_inset': measureInset,
         'formats': formats.toList()..sort(),
         if (exportDir != null) 'export_dir': exportDir,
         'frames': [
@@ -639,6 +656,7 @@ class Roll extends ChangeNotifier {
   bool get _untouched =>
       !colourLock &&
       sharpen == 'off' &&
+      measureInset == 0 &&
       exportDir == null &&
       checked.length == scans.length &&
       [for (var i = 0; i < scans.length; i++) boxes[i] == scans[i].found].every((same) => same) &&
@@ -700,6 +718,7 @@ class Roll extends ChangeNotifier {
       }
       engine = m['engine'] as String? ?? engine;
       sharpen = m['sharpen'] as String? ?? sharpen;
+      measureInset = ((m['measure_inset'] as num?)?.toDouble() ?? 0).clamp(0.0, 0.25);
       formats = {...((m['formats'] as List?) ?? ['tiff']).cast<String>()};
       exportDir = m['export_dir'] as String?;
       if (m['colour_lock'] == true) {

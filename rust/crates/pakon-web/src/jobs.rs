@@ -451,6 +451,7 @@ fn export_request(
         orient: None,
         color_engine,
         black_point: false,
+        measure_inset: 0.0,
         colour_lock: None,
     }
 }
