@@ -4,6 +4,7 @@
 //! OUT/scans/NN.jpg: each scan whole (quick inversion); OUT/frames/NN.jpg: each frame rendered; scans.json.
 //! When FOLDER has a session (pakon-invert.json, or an earlier build's inversion/roll.json), its boxes and turns are used instead of the found ones,
 //! and frames_saved/ has each frame with its saved colour edits (with the roll's colour lock as saved).
+//! INSPECT_INSET: the measure inset (0..0.45; default the session's, else 0).
 //! INSPECT_PX: frames_saved/'s long side (default 900; 6000 for full size). INSPECT_ENGINE: psi3 (default),
 //! psi3premium or psi24.
 use std::ffi::{c_char, CStr, CString};
@@ -53,6 +54,10 @@ fn main() {
     let boxes: Vec<serde_json::Value> = scans.iter().map(|s| saved(&s["name"]).map_or(s["box"].clone(), |f| f["box"].clone())).collect();
     // the turn: the session's, else what framing found
     let turn = |i: usize, found: &serde_json::Value| saved(&scans[i]["name"]).and_then(|f| f["edit"]["rotate"].as_i64()).unwrap_or(found.as_i64().unwrap_or(0));
+    // the measure inset: INSPECT_INSET (0..0.45), else the session's
+    let inset = std::env::var("INSPECT_INSET").ok().and_then(|v| v.parse::<f64>().ok()).or_else(|| session.as_ref()?["measure_inset"].as_f64()).unwrap_or(0.0);
+    println!("measure inset {inset}");
+    let boxes = serde_json::json!({"boxes": boxes, "measure_inset": inset});
     let r = take(pakon_invert::pf_frame(c(&serde_json::to_string(&boxes).unwrap()).as_ptr(), c(&std::env::var("INSPECT_ENGINE").unwrap_or_else(|_| "psi3".into())).as_ptr(), None));
     let f: serde_json::Value = serde_json::from_str(&r).unwrap();
     assert_eq!(f["ok"], true, "{r}");

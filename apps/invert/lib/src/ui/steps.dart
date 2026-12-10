@@ -207,6 +207,9 @@ class FramesStep extends StatelessWidget {
                 PanelGroup(
                   title: 'All frames',
                   children: [
+                    _MeasureInset(inset: roll.measureInset, onChanged: roll.setMeasureInset),
+                    Text('Colour will be framed from the smaller box, please use it to avoid sprocket holes', style: theme.textTheme.muted.copyWith(fontSize: 12)),
+                    const SizedBox(height: 8),
                     Row(children: [
                       Expanded(
                         child: Tip(
@@ -236,7 +239,7 @@ class FramesStep extends StatelessWidget {
                   aspectRatio: roll.scans[k].aspect,
                   child: Stack(fit: StackFit.expand, children: [
                     ScanImage(roll: roll, index: k, px: 320, fit: BoxFit.fill),
-                    CustomPaint(painter: BoxOverlay(roll.boxes[k], cs.primary, dim: 0.5)),
+                    CustomPaint(painter: BoxOverlay(roll.boxes[k], cs.primary, dim: 0.5, inset: roll.measureInset)),
                   ]),
                 ),
               ),
@@ -317,6 +320,73 @@ class _StraightenState extends State<_Straighten> {
           ),
         ),
       ]),
+    );
+  }
+}
+
+/// The roll's measure inset: the share of each side of every box left out of what the colour is measured from
+/// (the dashed box), 0 to 25 % in whole steps.
+class _MeasureInset extends StatefulWidget {
+  const _MeasureInset({required this.inset, required this.onChanged});
+  final double inset;
+  final ValueChanged<double> onChanged;
+  @override
+  State<_MeasureInset> createState() => _MeasureInsetState();
+}
+
+class _MeasureInsetState extends State<_MeasureInset> {
+  late final _c = ShadSliderController(initialValue: widget.inset * 100);
+
+  @override
+  void didUpdateWidget(_MeasureInset old) {
+    super.didUpdateWidget(old);
+    final v = widget.inset * 100;
+    if ((_c.value - v).abs() > 0.001) _c.value = v;
+  }
+
+  @override
+  void dispose() {
+    _c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = ShadTheme.of(context);
+    final cs = theme.colorScheme;
+    final pct = (widget.inset * 100).round();
+    final text = theme.textTheme.small.copyWith(fontWeight: FontWeight.w400, fontFeatures: const [FontFeature.tabularFigures()]);
+    return Tip(
+      'Measure colour only inside the dashed box, so the sprockets in a box are ignored. Each side moves in by this much.',
+      child: SizedBox(
+        height: 30,
+        child: Row(children: [
+          SizedBox(width: 76, child: Text('Measure', style: text)),
+          Expanded(
+            child: ShadSlider(
+              controller: _c,
+              min: 0,
+              max: 25,
+              divisions: 25,
+              trackHeight: 3,
+              thumbRadius: 6,
+              activeTrackColor: cs.mutedForeground,
+              inactiveTrackColor: cs.muted,
+              onChanged: (v) {
+                final r = v.round();
+                if (r != pct) widget.onChanged(r / 100);
+              },
+            ),
+          ),
+          GestureDetector(
+            onDoubleTap: () => widget.onChanged(0),
+            child: SizedBox(
+              width: 40,
+              child: Text(pct == 0 ? 'All' : '$pct%', textAlign: TextAlign.right, style: text.copyWith(color: pct == 0 ? cs.mutedForeground : cs.foreground)),
+            ),
+          ),
+        ]),
+      ),
     );
   }
 }

@@ -32,6 +32,7 @@ fn main() {
         sba_dpi: meta.sba_dpi.clone(), scene_dmin: meta.scene_dmin, adjustments: None, orient: None,
         color_engine,
         black_point: false,
+        measure_inset: 0.0,
         colour_lock: None,
     };
     for fr in export_frames(&env, &req, None).unwrap() { println!("{}", fr.jpg.display()); }

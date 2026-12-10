@@ -690,8 +690,8 @@ fn mean_colour(shifts: &[[f32; 3]]) -> Option<[f32; 3]> {
 /// whole roll, with a warning, and the balance is kept.
 /// A ribbon's preview strip through the OEM colour path, as the prescan renders it: `small` (the ribbon
 /// shrunk for the strip) with the roll's mean OEM scene balance shift over its frames (`rgb` in full, frames
-/// `fw` rows wide about `centres`), else the roll balance; the export applies each frame's own. Gives the
-/// strip, and the roll balance (RPD) for the export.
+/// `fw` rows wide about `centres`, each measured inside `inset`: [`measured`]), else the roll balance; the
+/// export applies each frame's own. Gives the strip, and the roll balance (RPD) for the export.
 #[allow(clippy::too_many_arguments)]
 pub fn oem_strip(
     env: &Env,
@@ -699,6 +699,7 @@ pub fn oem_strip(
     small: ArrayView3<u16>,
     centres: &[i64],
     fw: i64,
+    inset: f32,
     o: &Oem,
     sba_dpi: Option<&str>,
     scene_dmin: Option<[i64; 3]>,
@@ -707,7 +708,7 @@ pub fn oem_strip(
     let rows = rgb.len_of(Axis(0));
     let bal = balance::roll_balance(small, &o.negmat, &o.lut, balance::OEM_BALANCE);
     let crops: Vec<ArrayView3<u16>> =
-        centres.iter().map(|&c| rgb.slice(s![(c - fw / 2).max(0) as usize..((c + fw / 2).max(0) as usize).min(rows), .., ..])).collect();
+        centres.iter().map(|&c| measured(rgb.slice(s![(c - fw / 2).max(0) as usize..((c + fw / 2).max(0) as usize).min(rows), .., ..]), inset)).collect();
     let oemb = sba_shifts(env, &crops, Some(o), None, sba_dpi, scene_dmin);
     let (shifts, scp) = match oemb {
         Some(b) => (Some(b.shifts), b.scp),
@@ -938,7 +939,7 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
         Picture16Owned::Rgb(slide::render_slide(small.view(), &env.slide_path()?, Some(fl)))
     } else if let Some(o) = &oem {
         let fw = frame_w.min(pitch) as i64;
-        let (out, bal) = oem_strip(env, rgb.view(), small.view(), &centres, fw, o, sba_dpi.as_deref(), scene_dmin, grey);
+        let (out, bal) = oem_strip(env, rgb.view(), small.view(), &centres, fw, 0.0, o, sba_dpi.as_deref(), scene_dmin, grey);
         rpd_balance = Some(bal);
         if grey {
             Picture16Owned::Grey(colour::to_grey(out.view()))
@@ -1055,6 +1056,14 @@ fn row_views<'a>(rgb: ArrayView3<'a, u16>, rows: &[(usize, usize)]) -> Vec<Array
     rows.iter().map(|&(a, b)| rgb.slice_move(s![a..b, .., ..])).collect()
 }
 
+/// `a` with `inset` (0..0.45) of its height and width taken off each side: the part of a frame that is
+/// measured ([`ExportRequest::measure_inset`]).
+pub fn measured(a: ArrayView3<u16>, inset: f32) -> ArrayView3<u16> {
+    let (h, w, _) = a.dim();
+    let (dy, dx) = (output::inset_px(h, inset), output::inset_px(w, inset));
+    a.slice_move(s![dy..h - dy, dx..w - dx, ..])
+}
+
 /// What `export_frames` takes (the prescan's meta plus the operator's
 /// boxes and choices).
 #[derive(Debug, Clone, Default)]
@@ -1085,6 +1094,10 @@ pub struct ExportRequest {
     /// The automatic black point after the render ([`output::auto_black_point`]): the shadows of each
     /// channel lifted to black (other scanners' files and camera photos of film).
     pub black_point: bool,
+    /// What is measured of each frame (its scene balance, black point and PSI 2.4's decisions) is measured
+    /// only inside it with this share (0..0.45) of each side taken off: a box that takes in the sprocket holes
+    /// and rebate on purpose. The whole frame is still rendered. 0: all of it.
+    pub measure_inset: f32,
     /// One colour balance for the roll: each frame keeps its scene balance's density (the mean of its
     /// three shifts) and takes this colour (RPD, per channel, summing to 0) instead of its own. None: each
     /// frame its own ([`Previewer::roll_colour`] gives the roll's, so an export of some frames matches).
@@ -1207,6 +1220,8 @@ struct Renderer {
     ebp_noise: bool,
     /// [`ExportRequest::black_point`].
     black_point: bool,
+    /// [`ExportRequest::measure_inset`].
+    measure_inset: f32,
 }
 
 /// Saturation / tone tables a renderer keeps of each kind (least recently used dropped first): ~1.7 MB each,
@@ -1346,7 +1361,9 @@ impl Renderer {
             if oem.is_some() && engine.balance_on(env) {
                 emit(progress, "OEM scene balance", 0.0);
             }
-            balance = engine.balance(env, req, crops, oem.as_ref(), roll);
+            let inner: Vec<ArrayView3<u16>> = crops.iter().map(|c| measured(c.view(), req.measure_inset)).collect();
+            let roll_inner: Option<Vec<ArrayView3<u16>>> = roll.map(|r| r.iter().map(|c| measured(c.view(), req.measure_inset)).collect());
+            balance = engine.balance(env, req, &inner, oem.as_ref(), roll_inner.as_deref());
         }
         let engine::SceneBalance { shifts, scp_luts, tones, aggr } = balance;
         let roll_colour = req.colour_lock.or_else(|| shifts.as_ref().and_then(|s| mean_colour(s)));
@@ -1379,6 +1396,7 @@ impl Renderer {
             psi3_ebp: env.psi3_ebp,
             ebp_noise: env.ebp_noise,
             black_point: req.black_point,
+            measure_inset: req.measure_inset,
         })
     }
 
@@ -1405,12 +1423,13 @@ impl Renderer {
         self.oem.is_some() && self.slide.is_none() && self.engine.has_decisions(self.grey)
     }
 
-    /// The field frame `i`'s decisions are made on, when renders have decisions, else None.
+    /// The field frame `i`'s decisions are made on, when renders have decisions, else None: only the part
+    /// inside [`ExportRequest::measure_inset`].
     fn field(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>) -> Option<Vec<Vec<f32>>> {
         if !self.has_decisions() {
             return None;
         }
-        self.engine.field(self, self.oem.as_ref()?, i, part, adj)
+        self.engine.field(self, self.oem.as_ref()?, i, measured(part, self.measure_inset), adj)
     }
 
     /// PSI 2.4's decisions of frame `i`'s full-resolution `part` with `adj`, from a field made with the
@@ -1450,8 +1469,8 @@ impl Renderer {
                 return Ok((pos, u8s));
             }
             match &mut pos {
-                Picture16Owned::Rgb(a) => a.axis_iter_mut(Axis(2)).for_each(output::auto_black_point),
-                Picture16Owned::Grey(a) => output::auto_black_point(a.view_mut()),
+                Picture16Owned::Rgb(a) => a.axis_iter_mut(Axis(2)).for_each(|ch| output::auto_black_point_within(ch, self.measure_inset)),
+                Picture16Owned::Grey(a) => output::auto_black_point_within(a.view_mut(), self.measure_inset),
             }
             let u8s = output::to_u8(&pos.picture());
             return Ok((pos, u8s));
@@ -1977,6 +1996,7 @@ mod tests {
             psi3_ebp: false,
             ebp_noise: true,
             black_point: false,
+            measure_inset: 0.0,
         }
     }
 
