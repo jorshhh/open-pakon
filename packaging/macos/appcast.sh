@@ -15,9 +15,17 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 VERSION="$1" DMG="$2" NOTES="$3" OUT="$4"
 [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || { echo "bad version: $VERSION" >&2; exit 1; }
 [ -n "${SPARKLE_ED_PRIVATE_KEY:-}" ] || { echo "SPARKLE_ED_PRIVATE_KEY is not set" >&2; exit 1; }
-BIN="$("$HERE/sparkle.sh")/bin"
+# EdDSA signatures: Sparkle's sign_update on a Mac, packaging/ed_sign.sh (OpenSSL 3, the same output) elsewhere
+if [ "$(uname)" = Darwin ]; then
+    BIN="$("$HERE/sparkle.sh")/bin"
+    sign() { printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | "$BIN/sign_update" --ed-key-file - "$1"; }
+    sign_feed() { printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | "$BIN/sign_update" --ed-key-file - --disable-signing-warning "$1"; }
+else
+    sign() { "$HERE/../ed_sign.sh" "$1"; }
+    sign_feed() { "$HERE/../ed_sign.sh" --feed "$1"; }
+fi
 # sparkle:edSignature="..." length="..."
-ENC="$(printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | "$BIN/sign_update" --ed-key-file - "$DMG")"
+ENC="$(sign "$DMG")"
 [[ "$ENC" == sparkle:edSignature=* ]] || { echo "sign_update: $ENC" >&2; exit 1; }
 URL="${PAKON_DOWNLOAD_BASE:-https://github.com/jorshhh/open-pakon/releases/download}/v$VERSION/$(basename "$DMG")"
 TITLE="${PAKON_APPCAST_TITLE:-Pakon}"
@@ -46,4 +54,4 @@ XML
 XML
 } > "$OUT"
 xmllint --noout "$OUT"
-printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | "$BIN/sign_update" --ed-key-file - --disable-signing-warning "$OUT"
+sign_feed "$OUT"

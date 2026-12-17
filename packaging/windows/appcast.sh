@@ -5,7 +5,7 @@
 #   SPARKLE_ED_PRIVATE_KEY=... packaging/windows/appcast.sh VERSION SETUP.exe NOTES.md OUT.xml
 #
 # One item: Pakon-Setup.exe at the release's download URL, EdDSA-signed
-# with the Mac feed's key (Sparkle's sign_update, so it runs on a Mac),
+# with the Mac feed's key (Sparkle's sign_update on a Mac, else packaging/ed_sign.sh),
 # for 64-bit Windows, run as `/S /UPDATE` (installer.nsi: silent, waits for
 # the app to quit, starts the new one), with the release notes as Markdown.
 # PAKON_DOWNLOAD_BASE replaces the download URL (a test; Pakon Invert's
@@ -16,9 +16,17 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 VERSION="$1" SETUP="$2" NOTES="$3" OUT="$4"
 [[ "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]] || { echo "bad version: $VERSION" >&2; exit 1; }
 [ -n "${SPARKLE_ED_PRIVATE_KEY:-}" ] || { echo "SPARKLE_ED_PRIVATE_KEY is not set" >&2; exit 1; }
-BIN="$("$HERE/../macos/sparkle.sh")/bin"
+# EdDSA signatures: Sparkle's sign_update on a Mac, packaging/ed_sign.sh (OpenSSL 3, the same output) elsewhere
+if [ "$(uname)" = Darwin ]; then
+    BIN="$("$HERE/../macos/sparkle.sh")/bin"
+    sign() { printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | "$BIN/sign_update" --ed-key-file - "$1"; }
+    sign_feed() { printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | "$BIN/sign_update" --ed-key-file - --disable-signing-warning "$1"; }
+else
+    sign() { "$HERE/../ed_sign.sh" "$1"; }
+    sign_feed() { "$HERE/../ed_sign.sh" --feed "$1"; }
+fi
 # sparkle:edSignature="..." length="..."
-ENC="$(printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | "$BIN/sign_update" --ed-key-file - "$SETUP")"
+ENC="$(sign "$SETUP")"
 [[ "$ENC" == sparkle:edSignature=* ]] || { echo "sign_update: $ENC" >&2; exit 1; }
 URL="${PAKON_DOWNLOAD_BASE:-https://github.com/jorshhh/open-pakon/releases/download}/v$VERSION/$(basename "$SETUP")"
 TITLE="${PAKON_APPCAST_TITLE:-Pakon}"
