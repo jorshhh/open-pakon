@@ -2,7 +2,7 @@
 // An image that only loads the newest `src` asked for and keeps showing the
 // last one until it is ready: quick clicks skip the renders in between and
 // the picture never blanks. A `src` that fails is not asked for again
-// until another one comes. With `lazy`, defers loading until near the viewport.
+// until another one has loaded. With `lazy`, defers loading until near the viewport.
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 defineOptions({ inheritAttrs: false });
@@ -22,7 +22,7 @@ function next() {
   const img = new Image();
   img.src = s;
   img.decode()
-    .then(() => { if (alive) shown.value = s; })
+    .then(() => { if (alive) { shown.value = s; failed = ''; } })
     .catch(() => { if (alive) failed = s; })
     .finally(() => {
       loading = '';

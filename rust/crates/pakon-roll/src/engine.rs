@@ -179,8 +179,12 @@ pub struct Control {
 pub enum ControlKind {
     /// A per-frame slider of `-max..=max` clicks, each click `unit` of the value; `less` / `more` name the ends.
     Slider { max: i32, unit: i32, less: &'static str, more: &'static str },
-    /// A per-roll choice of (value, label), the first one the default (value 0).
+    /// A per-roll choice of (value, label), shown in this order; the one with value 0 is the default.
     Choice { options: &'static [(i32, &'static str)] },
+    /// A per-roll tick box: value `on` ticked, `off` not; one of them is 0, the default.
+    Check { on: i32, off: i32 },
+    /// Not shown: a retired control that keeps its slot, so the controls after it keep theirs. The page sends 0 (a struct variant: serde flattens it as `"hidden": {}`).
+    Hidden {},
 }
 
 /// What a roll's engine is built with.
@@ -189,6 +193,9 @@ pub struct EngineCtx<'a> {
     pub eeprom_dir: Option<PathBuf>,
     /// The clear leader's film base in ribbon samples (`Meta::leader`), if the prescan found one.
     pub leader: Option<[f64; 3]>,
+    /// RGB scan-to-calibration LED duty ratio (`scan_duties / cal_duties`) from the raw's flat field,
+    /// for open-gate density calibration on live C-41 scans. `None` for TLX imports, slides, or missing duties.
+    pub duty_ratio: Option<[f64; 3]>,
     pub progress: Option<Progress<'a>>,
 }
 

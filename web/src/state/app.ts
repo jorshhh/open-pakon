@@ -17,10 +17,13 @@ export const msg = (text = '', kind?: Msg['kind'], title?: string): Msg => ({ te
 export interface Telemetry { available: boolean; asked: boolean; usage: boolean; crashes: boolean }
 export interface Update { latest: string; current: string; install?: boolean; url?: string; os?: 'macos' | 'windows' | 'linux' }
 // A colour engine a program registered (pakon_roll::engine), with its own controls: per-frame sliders
-// (clicks of -max..max, each `unit` of the value) and per-roll choices (value, label; the first the default).
+// (clicks of -max..max, each `unit` of the value), per-roll choices (value, label; value 0 the default) and
+// per-roll tick boxes (value `on` ticked, `off` not; one of them 0, the default); a hidden one keeps its slot.
 export type EngineControl = { id: string; name: string; about: string } & (
   | { slider: { max: number; unit: number; less: string; more: string } }
   | { choice: { options: [number, string][] } }
+  | { check: { on: number; off: number } }
+  | { hidden: Record<string, never> }   // retired: not shown, keeps its slot, always 0
 );
 export interface ExtEngine { id: string; name: string; about?: string; controls?: EngineControl[] }
 
