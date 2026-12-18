@@ -7,6 +7,7 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
+pakon-fdia = { path = "../pakon-fdia" }
 pakon-proto = { path = "../pakon-proto" }
 pakon-usb = { path = "../pakon-usb" }
 pakon-scan = { path = "../pakon-scan" }
