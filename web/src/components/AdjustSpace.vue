@@ -67,9 +67,10 @@ const hasPremium = computed(() => engines.value.some((e) => e.id === PREMIUM));
 const EXT = 'ext:';
 const extEngines = computed(() => (meta.value?.film === 'c41' ? app.status?.engines ?? [] : []));
 const extEngine = computed(() => (extEngines.value.some((e) => e.id === roll.engine) ? roll.engine : ''));
-// the engine's own controls (slot k is the service's extra[k]): sliders per frame, choices for the roll
+// the engine's own controls (slot k is the service's extra[k]): sliders per frame, choices and tick boxes for the roll
 const extControls = computed(() => (extEngines.value.find((e) => e.id === extEngine.value)?.controls ?? []).map((c, k) => ({ ...c, k })));
 const extChoices = computed(() => extControls.value.flatMap((c) => ('choice' in c ? [{ ...c, options: c.choice.options }] : [])));
+const extChecks = computed(() => extControls.value.flatMap((c) => ('check' in c ? [{ ...c, on: c.check.on, off: c.check.off }] : [])));
 function choiceOf(k: number) { return roll.engineRoll[extEngine.value]?.[k] ?? 0; }
 function setChoice(k: number, v: number) {
   const l = [...(roll.engineRoll[extEngine.value] ?? [])];
@@ -102,11 +103,19 @@ function syncEdits(key: string) {
   for (const c of roll.crops) {
     const by = { ...(c.by ?? {}) };
     if (roll.editsKey) { const own = colourOf(c.e); if (own) by[roll.editsKey] = own; else delete by[roll.editsKey]; }
-    c.e = withColour(c.e, by[key]);
+    c.e = sliderSlots(withColour(c.e, by[key]));
     delete by[key];
     c.by = by;
   }
   roll.editsKey = key;
+}
+// A registered engine's edit with only its per-frame sliders in `x`: the page sends the roll's choices and tick
+// boxes in each frame's `extra` too, and a roll saved that way would otherwise come back with them in every frame.
+function sliderSlots(e?: Edit): Edit | undefined {
+  if (!e || !extEngine.value || !extControls.value.length) return e;
+  const keep = new Set(extControls.value.flatMap((c) => ('slider' in c ? [c.k] : [])));
+  const out = { ...e, x: (e.x ?? []).map((v, k) => (keep.has(k) ? v : 0)) };
+  return edited(out) ? out : undefined;
 }
 watch([engineKey, () => roll.crops, meta], () => syncEdits(engineKey.value), { immediate: true });
 // the other engines' colour edits, per box, for the saved boxes
@@ -220,6 +229,7 @@ async function openPreviews() {
   prepFailed.value = false;
   status.value = { busy: true, value: null, label: 'Preparing the previews', error: false };
   setBusy('adjust', true);
+  const done = { st: 0 };   // the new set's stamp, once made
   try {
     await postSSE('/api/adjust/open', {
       centres: roll.crops.map(c => Math.round(c.c)),
@@ -227,16 +237,23 @@ async function openPreviews() {
       color_engine: colorEngine.value,
       engine: extEngine.value,
     }, ev => {
-      if (ev.type === 'progress') status.value = { busy: true, value: ev.pct, label: ev.step, error: false };
-      else if (ev.type === 'done') {
-        opened.value = key; openedBoxes.value = JSON.stringify(JSON.parse(key).b);
-        stamp.value = (ev.cached && stamps.get(key)) || Date.now();
-        stamps.set(key, stamp.value); status.value = { busy: false, value: null, label: '', error: false }; }
+      // the service's "Done" is not yet: the pictures are still to come (loadFirst)
+      if (ev.type === 'progress') { if (ev.step !== 'Done') status.value = { busy: true, value: ev.pct, label: ev.step, error: false }; }
+      else if (ev.type === 'done') done.st = (ev.cached && stamps.get(key)) || Date.now();
       else if (ev.type === 'error') {
         prepFailed.value = true;
         status.value = { busy: false, value: null, label: ev.message ?? 'Could not prepare the previews', error: true };
       }
     });
+    if (done.st) {
+      // keep the overlay until the frames on screen have their new pictures: an engine's first renders can wait on
+      // roll-wide work it does after opening (FDIA's face detection and class stage), and the old pictures would
+      // stay up meanwhile; the page's images then come from the browser's cache
+      await loadFirst(done.st);
+      opened.value = key; openedBoxes.value = JSON.stringify(JSON.parse(key).b);
+      stamp.value = done.st;
+      stamps.set(key, stamp.value); status.value = { busy: false, value: null, label: '', error: false };
+    }
   } finally {
     preparing.value = false;
     setBusy('adjust', false);
@@ -253,14 +270,44 @@ function frameJSON(i: number, colour = true): EditJSON {
   const j = editJSON(roll.crops[i]?.e, colour, false);
   if (!extEngine.value) return j;
   const x = roll.crops[i]?.e?.x ?? [];
-  const extra = extControls.value.map((c) => ('choice' in c ? choiceOf(c.k) : colour ? Math.round(x[c.k] ?? 0) : 0));
+  const extra = extControls.value.map((c) => ('slider' in c ? (colour ? Math.round(x[c.k] ?? 0) : 0) : 'hidden' in c ? 0 : choiceOf(c.k)));
   if (extra.some((v) => v)) j.extra = extra;
   return j;
 }
-function src(i: number, size: number, colour = true) {
+// The pictures the frames on screen will ask for under preview set `st`, loaded (each at most a minute; one that
+// fails is left to the page), with the count on the status line.
+async function loadFirst(st: number) {
+  const want = visible.value.map((i) => src(i, px.value, true, st));
+  let n = 0;
+  const show = () => { status.value = { busy: true, value: n / want.length, label: `Rendering the previews ${n} / ${want.length}`, error: false }; };
+  show();
+  const one = (u: string) => {
+    const img = new Image();
+    img.src = u;
+    const t = new Promise<void>((r) => setTimeout(r, 60_000));
+    return Promise.race([img.decode().catch(() => {}), t]).then(() => {
+      n += 1;
+      show();
+    });
+  };
+  await Promise.all(want.map(one));
+}
+// the last URL each image asked for: while a new set of previews is prepared, the images keep it, so an edit
+// changed meanwhile (an engine switch takes that engine's) asks nothing of a set that is not there yet
+const lastSrc = new Map<string, string>();
+function src(i: number, size: number, colour = true, st?: number) {
+  const k = `${i}|${size}|${colour}`;
+  if (st === undefined && preparing.value && lastSrc.has(k)) return lastSrc.get(k)!;
+  const u = srcAt(i, size, colour, st ?? stamp.value);
+  if (st === undefined) lastSrc.set(k, u);
+  return u;
+}
+function srcAt(i: number, size: number, colour: boolean, st: number) {
   const q = new URLSearchParams(Object.entries(frameJSON(i, colour)).map(([k, v]) => [k, String(v)]));
+  // the roll's sharpening shows on the previews too (made on the preview, so a rough guide to the export's)
+  if (colour && adjustable.value && sharpen.value !== 'off') q.set('sharpen', sharpen.value);
   q.set('px', String(size));
-  q.set('t', String(stamp.value));
+  q.set('t', String(st));
   return `/api/adjust/${i + 1}?${q}`;
 }
 
@@ -433,8 +480,8 @@ const iceOff = computed(() => meta.value?.film === 'bw'
   : 'This scan has no infrared channel to find dust with.');
 const ice = ref(store.get('pakon-ice') !== '0');
 watch(ice, v => store.set('pakon-ice', v ? '1' : '0'));
-// Sharpening for the whole roll: the OEM's unsharp mask at 1 / 2 / 3 TLX
-// clicks; on the export only (the previews are for colour).
+// Sharpening for the whole roll: the engine's sharpening at 1 / 2 / 3 TLX
+// clicks, on the export and the previews.
 const SHARPEN = ['off', 'low', 'medium', 'high'] as const;
 const sharpen = rememberedRef('pakon-sharpen', 'off', SHARPEN);
 
@@ -470,6 +517,8 @@ async function exportFrames() {
   }
 }
 
+// the roll box's menus: one width, so their edges line up
+const selCls = 'w-32';
 const btnCls = 'grid size-11 shrink-0 cursor-pointer place-items-center border-2 border-ink bg-surface hover:bg-accent';
 // the panel's turn and flip buttons: square, sized to the window height
 const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer place-items-center border-2 border-ink bg-surface hover:bg-accent';
@@ -536,22 +585,15 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
       <div class="flex w-80 shrink-0 flex-col gap-2" :style="{ height: box.h + 'px' }">
         <!-- for the whole roll -->
         <div class="flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 border-2 border-ink bg-paper px-3 py-1.5 text-body">
+          <!-- one row each, name left, control right (the menus one width, so they line up): Colour, the engine's
+               own options (PSI 3's Premium colour, a registered engine's choices and tick boxes), Digital ICE, Sharpen -->
           <label v-if="!isSlide && engines.length" class="flex w-full items-center justify-between gap-2 font-mono font-semibold">
             <span class="flex items-center gap-1.5">Colour
               <InfoTip :tip="engineTip" label="About colour engine" place="left" />
             </span>
-            <select class="h-8" v-model="engineChoice" aria-label="Colour engine" :disabled="exporting">
+            <select class="h-8" v-model="engineChoice" aria-label="Colour engine" :disabled="exporting" :class="selCls">
               <option v-for="e in pickable" :key="e.id" :value="e.id">{{ e.name }}</option>
               <option v-for="e in extEngines" :key="EXT + e.id" :value="EXT + e.id">{{ e.name }}</option>
-            </select>
-          </label>
-          <label v-for="c in extChoices" :key="c.id" class="flex w-full items-center justify-between gap-2 font-mono font-semibold">
-            <span class="flex items-center gap-1.5">{{ c.name }}
-              <InfoTip v-if="c.about" :tip="c.about" :label="`About ${c.name}`" place="left" />
-            </span>
-            <select :value="choiceOf(c.k)" :aria-label="c.name" :disabled="exporting"
-                    @change="setChoice(c.k, Number(($event.target as HTMLSelectElement).value))">
-              <option v-for="[v, label] in c.options" :key="v" :value="v">{{ label }}</option>
             </select>
           </label>
           <span v-if="!isSlide && hasPremium && engineChoice === 'psi3'" class="flex w-full items-center gap-1.5">
@@ -559,12 +601,27 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
               <input v-model="premium" type="checkbox" :disabled="exporting"> Premium colour</label>
             <InfoTip :tip="premiumTip" label="About Premium colour" place="left" />
           </span>
+          <label v-for="c in extChoices" :key="c.id" class="flex w-full items-center justify-between gap-2 font-mono font-semibold">
+            <span class="flex items-center gap-1.5">{{ c.name }}
+              <InfoTip v-if="c.about" :tip="c.about" :label="`About ${c.name}`" place="left" />
+            </span>
+            <select class="h-8" :value="choiceOf(c.k)" :aria-label="c.name" :disabled="exporting" :class="selCls"
+                    @change="setChoice(c.k, Number(($event.target as HTMLSelectElement).value))">
+              <option v-for="[v, label] in c.options" :key="v" :value="v">{{ label }}</option>
+            </select>
+          </label>
+          <span v-for="c in extChecks" :key="c.id" class="flex w-full items-center gap-1.5">
+            <label class="inline-flex cursor-pointer items-center gap-1.5 whitespace-nowrap font-mono font-semibold">
+              <input type="checkbox" :checked="choiceOf(c.k) === c.on" :disabled="exporting"
+                     @change="setChoice(c.k, ($event.target as HTMLInputElement).checked ? c.on : c.off)"> {{ c.name }}</label>
+            <InfoTip v-if="c.about" :tip="c.about" :label="`About ${c.name}`" place="left" />
+          </span>
           <label :title="iceOk ? undefined : iceOff"
                  :class="['flex w-full items-center gap-1.5 whitespace-nowrap font-mono font-semibold', iceOk ? 'cursor-pointer' : 'cursor-not-allowed opacity-45']">
             <input type="checkbox" :checked="ice && iceOk" :disabled="!iceOk"
                    @change="ice = ($event.target as HTMLInputElement).checked"> Digital ICE</label>
           <label class="flex w-full items-center justify-between gap-2 font-mono font-semibold">Sharpen
-            <select class="h-8" v-model="sharpen" aria-label="Sharpening" :disabled="!adjustable">
+            <select class="h-8" v-model="sharpen" aria-label="Sharpening" :disabled="!adjustable" :class="selCls">
               <option value="off">Off</option>
               <option value="low">Low</option>
               <option value="medium">Medium</option>

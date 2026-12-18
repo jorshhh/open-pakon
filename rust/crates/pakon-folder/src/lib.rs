@@ -982,6 +982,7 @@ fn meta(env: &Env, built: &Built, base: [f32; 3], film: FilmKind, fmt: Format, i
         sba_dpi,
         scene_dmin,
         leader: None,
+        duty_ratio: None,
         strips: vec![],
         dx_order: false,
         first_frame: Some(0),
