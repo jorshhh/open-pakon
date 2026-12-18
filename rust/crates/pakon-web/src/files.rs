@@ -49,6 +49,8 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
         "update": update,                       // a newer release, or null
         "telemetry": app.telemetry.consent(),
         "version": update::current(),           // the app's, null from a checkout
+        // colour engines this program registered (pakon_roll::engine), besides the built-in path
+        "engines": pakon_roll::engine::offered(),
         "native_picker": app.picker().is_some(), // /api/pick shows the system's dialog
         "logs": log_dir().is_some() && reveal_label().is_some(), // Settings › Show log
         // a warm scanner Pakon did not start (TLX, PakonScan, another computer)

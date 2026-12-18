@@ -107,11 +107,14 @@ It's an independent project, not made or supported by Kodak.
    colour, density, contrast and saturation, or turn and flip it. The
    previews change as you click. Beside the frames, for the whole roll:
    **Colour** picks the look: PSI 3 (the default; tick **Premium colour**
-   for contrast and range fitted to each frame) or PSI 2.4, the older Pakon
+   for contrast and range fitted to each frame); PSI 2.4, the older Pakon
    software's, with deeper blacks and stronger correction of under-exposed or
-   tinted frames. **Digital ICE** removes dust and scratches. **Sharpen**
-   (Low, Medium, High; the stronger settings also sharpen the film grain)
-   applies to the export only: the previews are for colour.
+   tinted frames; or, for colour negatives, **Frontier**, the look of Fuji's
+   Frontier minilab software, with its own **Highlights**, **Shadows**,
+   **Face detector** and **Under / over** controls. **Digital ICE** removes
+   dust and scratches. **Sharpen** (Low, Medium, High; the stronger settings
+   also sharpen the film grain) applies to the export, and the previews show
+   it roughly.
 7. **Save.** Press **Export**, then choose what to save: JPEGs, TIFFs, raw
    negatives or a contact sheet. Everything lands in your work folder
    (a `pakon` folder in your home folder unless you pick another), one
@@ -204,7 +207,8 @@ pakon stands on other people's work:
   ([#118](https://github.com/jorshhh/open-pakon/pull/118)) and the PSI 2.4
   colour engine: its KCDFS balance under emulation and the EBP port
   ([#119](https://github.com/jorshhh/open-pakon/pull/119),
-  [#122](https://github.com/jorshhh/open-pakon/pull/122)).
+  [#122](https://github.com/jorshhh/open-pakon/pull/122)), and the Frontier
+  engine: the port of Fuji's FDIA (`fdia-core`) and its fit to Pakon scans.
 - **Digital ICE** ([#37](https://github.com/jorshhh/open-pakon/pull/37)): a
   port of the dust removal in
   [nkscan](https://github.com/activexray/nkscan) (`src/dust.rs`, MIT OR
@@ -224,6 +228,10 @@ pakon stands on other people's work:
   product-code table and the Digital ICE library `DMLDICELib.dll` (Applied
   Science Fiction) are used as-is (`oem/`), as are the colour profiles in
   `profiles/` (© Eastman Kodak Company).
+- **Fujifilm**: FDIA, the image engine of the Frontier scanner software. Its
+  pixel stages were reimplemented from the disassembly of its Windows DLLs
+  (`rust/crates/fdia-core`); its parameter files and tables are used as-is
+  (`oem/fdia`, listed in `oem/README.md`).
 - **Software**: [Rust](https://www.rust-lang.org) and its crates, among
   them [nusb](https://github.com/kevinmehall/nusb) (USB),
   [axum](https://github.com/tokio-rs/axum) and
@@ -262,5 +270,5 @@ covered by this license; see `firmware/README.md`, `oem/README.md` and
 
 ## Disclaimer
 
-Reverse-engineered and unofficial. Not affiliated with or endorsed by Kodak or
-Pakon.
+Reverse-engineered and unofficial. Not affiliated with or endorsed by Kodak,
+Pakon or Fujifilm.

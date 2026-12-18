@@ -3,7 +3,7 @@
 import { reactive } from 'vue';
 import { post, postJSON, postSSE } from '../api';
 import { app, browse, msg, remembered, setBusy, showSpace, splitPath, useWorkDir } from './app';
-import { editFrom, type Edit } from './edits';
+import { colourOf, editFrom, withColour, type Edit, type EditJSON } from './edits';
 import { resetExport } from './exported';
 
 export type Film = 'c41' | 'bw' | 'bwc41' | 'slide';
@@ -36,7 +36,13 @@ export interface RollMeta {
   format?: string;
   film?: Film;
   ice?: boolean;
-  saved?: { centres: number[]; widths?: number[]; edits?: Record<string, number | boolean>[]; color_engine?: ColorEngine } | null;
+  saved?: {
+    centres: number[]; widths?: number[]; edits?: EditJSON[]; color_engine?: ColorEngine; engine?: string;
+    // the other engines' colour edits, per box, by engine key (see engineKeyOf)
+    edits_by_engine?: Record<string, EditJSON[]>;
+    // the roll's choices for registered engines, by engine id: the values of its choice controls
+    engine_roll?: Record<string, number[]>;
+  } | null;
   strips?: Strip[];      // strip mode: the strips in film order
   dx_order?: boolean;    // put in that order from their DX codes
   first_frame?: number | null;  // row where the first picture found starts
@@ -45,8 +51,13 @@ export interface RollMeta {
 }
 // One cut strip on the ribbon: full rows [start, end), fed = its place in the feed.
 export interface Strip { start: number; end: number; fed: number }
-// A box: centre row, width (full res), and Adjust's edits on it.
-export interface Crop { c: number; w: number; e?: Edit }
+// A box: centre row, width (full res), and Adjust's edits on it: `e` the edit
+// in use (the current engine's colour, the box's turns and flips), `by` the
+// colour edits of the other engines, by engine key.
+export interface Crop { c: number; w: number; e?: Edit; by?: Record<string, Edit> }
+
+// The key colour edits are kept under: a registered engine `ext:<id>`, else the built-in engine's id.
+export const engineKeyOf = (colorEngine: string, engine?: string) => (engine ? 'ext:' + engine : colorEngine || 'psi3');
 
 export const roll = reactive({
   path: '',
@@ -65,6 +76,9 @@ export const roll = reactive({
   wait: { title: 'No roll open', msg: 'Scan a roll or open a raw.', pct: null as number | null },
   meta: null as RollMeta | null,
   crops: [] as Crop[],
+  engine: '',            // colour engine id ('' = the built-in path), saved with the boxes
+  editsKey: '',          // the engine whose colour edits the boxes' `e` hold ('' = none taken yet)
+  engineRoll: {} as Record<string, number[]>,  // the roll's choices for registered engines, by engine id
   cur: 0,
   framesError: '',
   previewStamp: 0,
@@ -122,13 +136,26 @@ export async function processRaw() {
 // else none.
 function openRoll(m: RollMeta) {
   const saved = m.saved;
-  roll.crops = saved ? saved.centres.map((c, i) => ({ c, w: saved.widths?.[i] || m.frame_w, e: editFrom(saved.edits?.[i]) })) : [];
+  // each box's edits as saved: the turns and flips in use, every engine's colour put by until Adjust takes
+  // its current engine's (AdjustSpace's syncEdits)
+  const savedKey = saved ? engineKeyOf(saved.color_engine ?? 'psi3', saved.engine) : '';
+  roll.crops = saved ? saved.centres.map((c, i) => {
+    const e = editFrom(saved.edits?.[i]);
+    const by: Record<string, Edit> = {};
+    for (const [k, list] of Object.entries(saved.edits_by_engine ?? {})) { const x = colourOf(editFrom(list?.[i])); if (x) by[k] = x; }
+    const own = colourOf(e); if (own) by[savedKey] = own;
+    return { c, w: saved.widths?.[i] || m.frame_w, e: withColour(e, undefined), by };
+  }) : [];
+  roll.editsKey = '';
   // the engine saved with the boxes (none saved: the default), else the one chosen last, if this roll has it
   const ids = (m.engines ?? []).map((e) => e.id);
   const fallback = ids[0] ?? 'psi3';
   roll.colorEngine = saved
     ? (saved.color_engine && ids.includes(saved.color_engine) ? saved.color_engine : fallback)
     : remembered('pakon-color-engine', fallback, ids);
+  roll.engine = saved?.engine ?? '';
+  roll.engineRoll = Object.fromEntries(Object.entries(saved?.engine_roll ?? {}).flatMap(([k, v]) =>
+    Array.isArray(v) ? [[k, v.map(x => Math.round(Number(x) || 0))]] : []));
   roll.cur = 0;
   roll.previewStamp = Date.now();
   roll.meta = m;

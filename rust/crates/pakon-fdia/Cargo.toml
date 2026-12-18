@@ -1,0 +1,22 @@
+[package]
+name = "pakon-fdia"
+version = "0.1.0"
+description = "FDIA (Fuji Frontier's negative engine, in fdia-core) as a colour engine for open-pakon."
+edition.workspace = true
+publish = false
+
+[dependencies]
+fdia-core = { path = "../fdia-core" }
+pakon-proto = { path = "../pakon-proto" }
+pakon-image = { path = "../pakon-image" }
+pakon-roll = { path = "../pakon-roll" }
+ndarray = "0.16"
+rayon = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+
+[dev-dependencies]
+pakon-oem = { path = "../pakon-oem" }
+ndarray-npy = "0.9"
+memmap2 = "0.9"

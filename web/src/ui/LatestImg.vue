@@ -2,7 +2,7 @@
 // An image that only loads the newest `src` asked for and keeps showing the
 // last one until it is ready: quick clicks skip the renders in between and
 // the picture never blanks. A `src` that fails is not asked for again
-// until another one comes.
+// until another one has loaded.
 import { ref, watch } from 'vue';
 
 const props = defineProps<{ src: string; alt?: string }>();
@@ -17,7 +17,7 @@ function next() {
   const img = new Image();
   img.src = s;
   img.decode()
-    .then(() => { shown.value = s; })
+    .then(() => { shown.value = s; failed = ''; })
     .catch(() => { failed = s; })
     .finally(() => { loading = ''; next(); });
 }

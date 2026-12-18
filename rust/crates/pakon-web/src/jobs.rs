@@ -96,6 +96,21 @@ fn load_crops(raw: &Path, rows: usize, moved: Option<&pakon_roll::strips::RowMap
     saved_crops(raw, rows, moved).unwrap_or(Value::Null)
 }
 
+/// The roll's choices for registered colour engines (`engine_roll`: engine id -> the values of its controls,
+/// [`pakon_roll::engine::Control`]), kept for the saved boxes: lists of numbers with something set; None
+/// when there are none.
+fn engine_roll(f: &serde_json::Map<String, Value>) -> Option<Value> {
+    let o = f.get("engine_roll")?.as_object()?;
+    let kept: serde_json::Map<String, Value> = o
+        .iter()
+        .filter_map(|(k, v)| {
+            let l: Vec<i64> = v.as_array()?.iter().take(pakon_roll::engine::EXTRA).map(|x| x.as_f64().map_or(0, |x| x.round() as i64)).collect();
+            l.iter().any(|&x| x != 0).then(|| (k.clone(), json!(l)))
+        })
+        .collect();
+    (!kept.is_empty()).then_some(Value::Object(kept))
+}
+
 fn saved_crops(raw: &Path, rows: usize, moved: Option<&pakon_roll::strips::RowMap>) -> Option<Value> {
     let mut s = sidecar::get(raw, Section::Crops)?;
     if s["centres"].as_array().is_none_or(|c| c.is_empty()) {
@@ -125,17 +140,51 @@ fn saved_crops(raw: &Path, rows: usize, moved: Option<&pakon_roll::strips::RowMa
     Some(s)
 }
 
-/// The boxes and, per box, Adjust's edits (`{}` for none) in the raw's
-/// sidecar, plus the roll's colour engine when non-default.
-fn save_crops(raw: &Path, rows: usize, centres: &[i64], widths: &[usize], edits: &[Value], color_engine: ColorEngine) {
-    let mut v = json!({"rows": rows, "centres": centres, "widths": widths});
-    if edits.iter().any(|e| e.as_object().is_some_and(|o| !o.is_empty())) {
-        v["edits"] = json!(edits);
+struct CropSave<'a> {
+    rows: usize,
+    centres: &'a [i64],
+    widths: &'a [usize],
+    edits: &'a [Value],
+    color_engine: ColorEngine,
+    engine: Option<&'a str>,
+    by_engine: Option<&'a Value>,
+    engine_roll: Option<&'a Value>,
+}
+
+/// The boxes and, per box, Adjust's edits (`{}` for none) beside the raw,
+/// plus the roll's colour engine and registered-engine choices when non-default.
+fn save_crops(raw: &Path, c: &CropSave<'_>) {
+    let mut v = json!({"rows": c.rows, "centres": c.centres, "widths": c.widths});
+    if let Some(b) = c.by_engine.filter(|b| b.as_object().is_some_and(|o| !o.is_empty())) {
+        v["edits_by_engine"] = b.clone();
     }
-    if color_engine != ColorEngine::Psi3 {
-        v["color_engine"] = json!(color_engine);
+    if let Some(e) = c.engine {
+        v["engine"] = json!(e);
+    }
+    if let Some(r) = c.engine_roll {
+        v["engine_roll"] = r.clone();
+    }
+    if c.edits.iter().any(|e| e.as_object().is_some_and(|o| !o.is_empty())) {
+        v["edits"] = json!(c.edits);
+    }
+    if c.color_engine != ColorEngine::Psi3 {
+        v["color_engine"] = json!(c.color_engine);
     }
     save_section(raw, Section::Crops, v, "crop positions");
+}
+
+/// The other engines' colour edits of a request (`edits_by_engine`: engine key -> one edit per box), kept
+/// for the saved boxes: lists of `n` objects with something in them; None when there are none.
+fn edits_by_engine(f: &serde_json::Map<String, Value>, n: usize) -> Option<Value> {
+    let o = f.get("edits_by_engine")?.as_object()?;
+    let kept: serde_json::Map<String, Value> = o
+        .iter()
+        .filter_map(|(k, v)| {
+            let l = v.as_array().filter(|l| l.len() == n && l.iter().all(Value::is_object))?;
+            l.iter().any(|e| e.as_object().is_some_and(|o| !o.is_empty())).then(|| (k.clone(), Value::Array(l.clone())))
+        })
+        .collect();
+    (!kept.is_empty()).then_some(Value::Object(kept))
 }
 
 // ── Jobs ─────────────────────────────────────────────────────────────────────
@@ -441,6 +490,8 @@ fn export_request(
         frame_w: meta.frame_w,
         rpd_balance: meta.rpd_balance.map(|b| b.map(f32s)),
         roll_centres: Some(meta.centres.clone()),
+        leader: meta.leader.map(f32s),
+        duty_ratio: meta.duty_ratio.map(f32s),
         film: meta.film,
         flare: meta.flare.map(f32s),
         dx_film: raw.and_then(|r| pakon_roll::dx_for_raw(&app.paths.root, r)),
@@ -453,6 +504,17 @@ fn export_request(
         black_point: false,
         measure_inset: 0.0,
         colour_lock: None,
+        engine: None,
+    }
+}
+
+/// The request's registered colour engine (`engine`: an id; absent or empty
+/// for the built-in engines), or why it cannot run.
+fn engine_field(f: &serde_json::Map<String, Value>) -> Result<Option<String>, Box<Response>> {
+    match f.get("engine").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(id) if pakon_roll::engine::get(id).is_some_and(|e| e.available()) => Ok(Some(id.to_string())),
+        Some(id) => Err(Box::new(refuse(&format!("Colour engine {id:?} is not available here")))),
     }
 }
 
@@ -462,7 +524,11 @@ pub async fn api_adjust_open(State(app): State<Arc<App>>, body: Bytes) -> Respon
     let f = fields(&body);
     let Some((centres, widths)) = boxes(&f) else { return missing("centres") };
     let color_engine_of = |film| color_engine_from(&body, film);
-    let key = json!([centres, widths, f.get("color_engine")]).to_string();
+    let engine = match engine_field(&f) {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
+    let key = json!([centres, widths, f.get("color_engine"), engine]).to_string();
     let (meta, raw, kept) = {
         let mut roll = app.roll();
         let meta = match roll.processed() {
@@ -475,7 +541,8 @@ pub async fn api_adjust_open(State(app): State<Arc<App>>, body: Bytes) -> Respon
     };
     let color_engine = color_engine_of(meta.film);
     let cached = kept.is_some();
-    let req = export_request(&app, &meta, raw.as_deref(), centres, widths, false, color_engine);
+    let mut req = export_request(&app, &meta, raw.as_deref(), centres, widths, false, color_engine);
+    req.engine = engine.clone();
     let env = app.env();
     // Not the roll's `processing` flag: previews must not refuse a scan's
     // processing or an auto-frame. The job lock still runs jobs one at a
@@ -504,7 +571,7 @@ pub async fn api_adjust_open(State(app): State<Arc<App>>, body: Bytes) -> Respon
                 roll.previews_kept.truncate(crate::PREVIEWS_KEPT);
                 roll.previews = Some(p);
             }
-            (json!({"type": "done", "frames": n, "cached": cached}), json!({"frames": n, "film": meta.film, "color_engine": color_engine, "cached": cached}))
+            (json!({"type": "done", "frames": n, "cached": cached}), json!({"frames": n, "film": meta.film, "color_engine": color_engine, "engine": engine, "cached": cached}))
         },
     )
 }
@@ -539,8 +606,14 @@ pub async fn api_export_frames(State(app): State<Arc<App>>, body: Bytes) -> Resp
     let sharpen = sharpen_amount(f.get("sharpen").and_then(Value::as_str));
     let edits: Vec<Value> = f.get("edits").and_then(Value::as_array).cloned().unwrap_or_default();
     let edits: Vec<Value> = (0..centres.len()).map(|i| edits.get(i).cloned().unwrap_or_else(|| json!({}))).collect();
+    let by_engine = edits_by_engine(&f, centres.len());
+    let engine = match engine_field(&f) {
+        Ok(e) => e,
+        Err(r) => return *r,
+    };
 
-    let (meta, raw) = {
+    let engine_roll = engine_roll(&f);
+    let (meta, raw, reuse) = {
         let mut roll = app.roll();
         let meta = match roll.processed() {
             Ok(m) => m,
@@ -552,12 +625,17 @@ pub async fn api_export_frames(State(app): State<Arc<App>>, body: Bytes) -> Resp
         if let Some(p) = &roll.previews {
             p.release_kept();
         }
-        (meta, roll.scan_path.clone())
+        (meta, roll.scan_path.clone(), roll.previews.clone())
     };
     let color_engine = color_engine_from(&body, meta.film);
     let ice = ice && meta.ice;
     let mut req = export_request(&app, &meta, raw.as_deref(), centres.clone(), widths.clone(), ice, color_engine);
+    req.engine = engine.clone();
     let (adjustments, orient): (Vec<Option<Adjust>>, Vec<Orient>) = edits.iter().map(frame_edit).unzip();
+    let adjustments: Vec<Option<Adjust>> = adjustments
+        .into_iter()
+        .map(|a| if engine.is_some() { a } else { a.and_then(Adjust::built_in) })
+        .collect();
     let edited = adjustments.iter().filter(|a| a.is_some()).count();
     let adjustments: Vec<Option<Adjust>> = adjustments.into_iter().map(|a| with_sharpen(a, sharpen)).collect();
     let turned = orient.iter().filter(|o| **o != Orient::default()).count();
@@ -569,15 +647,27 @@ pub async fn api_export_frames(State(app): State<Arc<App>>, body: Bytes) -> Resp
         "export",
         "frames",
         true,
-        move |progress| pakon_roll::export_frames(&env, &req, Some(progress)),
+        move |progress| pakon_roll::export_frames_reusing(&env, &req, reuse.as_deref(), Some(progress)),
         move |app, frames: Vec<FrameFiles>| {
             let n = frames.len();
             app.roll().frames = frames;
             if let Some(raw) = &raw {
                 let widths = widths.unwrap_or_else(|| vec![meta.frame_w; centres.len()]);
-                save_crops(raw, meta.rows, &centres, &widths, &edits, color_engine);
+                save_crops(
+                    raw,
+                    &CropSave {
+                        rows: meta.rows,
+                        centres: &centres,
+                        widths: &widths,
+                        edits: &edits,
+                        color_engine,
+                        engine: engine.as_deref(),
+                        by_engine: by_engine.as_ref(),
+                        engine_roll: engine_roll.as_ref(),
+                    },
+                );
             }
-            (json!({"type": "done", "count": n}), json!({"frames": n, "film": meta.film, "color_engine": color_engine, "ice": ice, "sharpen": sharpen, "adjusted": edited, "turned": turned}))
+            (json!({"type": "done", "count": n}), json!({"frames": n, "film": meta.film, "color_engine": color_engine, "engine": engine, "ice": ice, "sharpen": sharpen, "adjusted": edited, "turned": turned}))
         },
     )
 }
@@ -725,15 +815,15 @@ mod tests {
         assert_eq!(raw_format(&raw), "pano");
         assert_eq!(frame_format("half"), Format::Half);
         assert_eq!(load_crops(&raw, 100, None), Value::Null);
-        save_crops(&raw, 100, &[10, 60], &[40, 40], &[json!({}), json!({})], ColorEngine::Psi3);
+        save_crops(&raw, &CropSave { rows: 100, centres: &[10, 60], widths: &[40, 40], edits: &[json!({}), json!({})], color_engine: ColorEngine::Psi3, engine: None, by_engine: None, engine_roll: None });
         assert_eq!(load_crops(&raw, 100, None), json!({"rows": 100, "centres": [10, 60], "widths": [40, 40]}));
         assert_eq!(load_crops(&raw, 101, None), Value::Null, "another ribbon length");
-        save_crops(&raw, 100, &[], &[], &[], ColorEngine::Psi3);
+        save_crops(&raw, &CropSave { rows: 100, centres: &[], widths: &[], edits: &[], color_engine: ColorEngine::Psi3, engine: None, by_engine: None, engine_roll: None });
         assert_eq!(load_crops(&raw, 100, None), Value::Null, "no boxes");
         // saved before the strip leader was dropped: moved with the pictures
         use pakon_roll::strips::{plan, Fed};
         let moved = plan(&[Fed { rows: 0..300, film: Some(250), dx: vec![] }, Fed { rows: 300..400, film: None, dx: vec![] }], 400).unwrap().moved;
-        save_crops(&raw, 400, &[260, 350], &[40, 40], &[json!({}), json!({})], ColorEngine::Psi3);
+        save_crops(&raw, &CropSave { rows: 400, centres: &[260, 350], widths: &[40, 40], edits: &[json!({}), json!({})], color_engine: ColorEngine::Psi3, engine: None, by_engine: None, engine_roll: None });
         assert_eq!(load_crops(&raw, 350, moved.as_ref()), json!({"rows": 350, "centres": [210, 300], "widths": [40, 40]}));
         assert_eq!(load_crops(&raw, 350, None), Value::Null, "not moved: another ribbon");
         let _ = std::fs::remove_dir_all(&d);
@@ -760,22 +850,41 @@ mod tests {
         assert_eq!(with_sharpen(None, 67).unwrap().sharpness, 67);
         let a = with_sharpen(frame_edit(&json!({"red": 25})).0, 200).unwrap();
         assert_eq!((a.red, a.sharpness), (25, 200));
+        assert_eq!(frame_edit(&json!({"extra": "0,10"})).0.and_then(Adjust::built_in), None);
     }
 
     #[test]
     fn edits_saved_with_the_boxes() {
         let d = temp("edits");
         let raw = d.join("scan.raw");
-        save_crops(&raw, 100, &[10, 60], &[40, 40], &[json!({}), json!({"red": 25})], ColorEngine::Psi3);
+        save_crops(&raw, &CropSave { rows: 100, centres: &[10, 60], widths: &[40, 40], edits: &[json!({}), json!({"red": 25})], color_engine: ColorEngine::Psi3, engine: None, by_engine: None, engine_roll: None });
         assert_eq!(load_crops(&raw, 100, None)["edits"], json!([{}, {"red": 25}]));
         assert!(load_crops(&raw, 100, None).get("color_engine").is_none(), "psi3 omitted like empty edits");
-        save_crops(&raw, 100, &[10], &[40], &[json!({})], ColorEngine::Psi24);
+        assert!(load_crops(&raw, 100, None).get("engine").is_none(), "no registered engine, no key");
+        save_crops(&raw, &CropSave { rows: 100, centres: &[10, 60], widths: &[40, 40], edits: &[json!({}), json!({})], color_engine: ColorEngine::Psi3, engine: Some("other"), by_engine: None, engine_roll: None });
+        assert_eq!(load_crops(&raw, 100, None)["engine"], json!("other"));
+        // the other engines' colour edits are kept with the boxes, checked against the box count
+        let f = fields(&Bytes::from_static(br#"{"edits_by_engine": {"psi24": [{"brightness": -350}, {}], "bad": [{}], "none": [{}, {}]}}"#));
+        let by = edits_by_engine(&f, 2).unwrap();
+        assert_eq!(by, json!({"psi24": [{"brightness": -350}, {}]}));
+        save_crops(&raw, &CropSave { rows: 100, centres: &[10, 60], widths: &[40, 40], edits: &[json!({}), json!({})], color_engine: ColorEngine::Psi3, engine: Some("other"), by_engine: Some(&by), engine_roll: None });
+        assert_eq!(load_crops(&raw, 100, None)["edits_by_engine"]["psi24"][0]["brightness"], json!(-350));
+        assert!(edits_by_engine(&fields(&Bytes::from_static(br#"{}"#)), 2).is_none());
+        save_crops(&raw, &CropSave { rows: 100, centres: &[10], widths: &[40], edits: &[json!({})], color_engine: ColorEngine::Psi24, engine: None, by_engine: None, engine_roll: None });
         let loaded = load_crops(&raw, 100, None);
         assert!(loaded.get("edits").is_none(), "no edits, no key");
         assert_eq!(loaded["color_engine"], json!("psi24"));
         // explicit psi3 in an older/edited file normalizes cleanly
         sidecar::set(&raw, Section::Crops, json!({"rows": 100, "centres": [10], "widths": [40], "color_engine": "psi3"})).unwrap();
         assert!(load_crops(&raw, 100, None).get("color_engine").is_none());
+        // the roll's choices for registered engines: kept per engine when something is set
+        let f = fields(&Bytes::from_static(br#"{"engine_roll": {"one": [0, 2, 1.4], "zero": [0, 0], "bad": "x"}}"#));
+        let er = engine_roll(&f).unwrap();
+        assert_eq!(er, json!({"one": [0, 2, 1]}));
+        assert!(engine_roll(&fields(&Bytes::from_static(br#"{"engine_roll": {"zero": [0]}}"#))).is_none());
+        // kept when exporting with a built-in engine too
+        save_crops(&raw, &CropSave { rows: 100, centres: &[10], widths: &[40], edits: &[json!({})], color_engine: ColorEngine::Psi3, engine: None, by_engine: None, engine_roll: Some(&er) });
+        assert_eq!(load_crops(&raw, 100, None)["engine_roll"], json!({"one": [0, 2, 1]}));
         let _ = std::fs::remove_dir_all(&d);
     }
 
