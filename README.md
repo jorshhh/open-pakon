@@ -149,6 +149,12 @@ If a strip stays inside the scanner, press **Advance film** on the Scan page.
 The work folder can be changed in the app. Temporary files (about 1 GB per
 roll) go to the system's temp folder and are cleared when Pakon starts.
 
+Each scan keeps its scanner's colour settings beside it, so a roll looks the
+same on any computer. Older scans, and scans from other software, take them
+from the factory settings saved here. If the scanner that made a roll isn't
+among them, **Process** says so in red, and another scanner's colour settings,
+if there are any, stand in until you connect that scanner once.
+
 ## Coming next
 
 More resolutions and everything the F-135+ still lacks. Follow along in the

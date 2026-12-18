@@ -205,6 +205,13 @@ pub struct Env {
     pub work_dir: PathBuf,
     /// The scanner's EEPROM archive.
     pub eeprom_dir: Option<PathBuf>,
+    /// The colour matrices the roll's raw records ([`raw_matrices`]): used
+    /// before the archive's.
+    pub unit_matrices: Option<UnitMatrices>,
+    /// `eeprom_dir` is another unit's, standing in for the roll's own
+    /// ([`EepromChoice::stands_in`]): only its colour matrices are used, not
+    /// its CCD flat field.
+    pub stand_in: bool,
     pub layout: Option<Layout>,
     pub no_flat: bool,
     pub sba: bool,
@@ -328,18 +335,154 @@ pub fn archive_serial(d: &Path) -> Option<u64> {
     report(d)?.get("decoded")?.get("serial")?.as_u64()
 }
 
-/// The scanner's EEPROM archive (`find_eeprom_dir`): PAKON_EEPROM_DIR; else
-/// the newest archive for the connected scanner's serial; else the newest.
+/// The scanner serial a raw records: the `"serial"` of its sidecar's `flat`
+/// section (or an older `<raw>.flat.json`), which open-pakon's scans write.
+/// None for PakonScan `.raw`, TLX and TIFF scans, which record none.
+pub fn raw_serial(raw: &Path) -> Option<u64> {
+    let v = pakon_sidecar::get(raw, pakon_sidecar::Section::Flat)?;
+    v.get("serial")?.as_u64().filter(|s| *s != 0)
+}
+
+/// A unit's colour matrices (EEPROM section A): what a roll's colour depends on in its archive.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UnitMatrices {
+    pub neg: colour::Matrix,
+    pub pos: colour::Matrix,
+}
+
+/// The colour matrices a raw records: `neg_matrix` and `pos_matrix` in its
+/// sidecar's `flat` section, which open-pakon's scans write from the unit's
+/// EEPROM. None for older scans and imports, or when either is not 3 x 10
+/// finite numbers.
+pub fn raw_matrices(raw: &Path) -> Option<UnitMatrices> {
+    let v = pakon_sidecar::get(raw, pakon_sidecar::Section::Flat)?;
+    let m = |k: &str| -> Option<colour::Matrix> {
+        let m: colour::Matrix = serde_json::from_value(v.get(k)?.clone()).ok()?;
+        m.iter().flatten().all(|x| x.is_finite()).then_some(m)
+    };
+    Some(UnitMatrices { neg: m("neg_matrix")?, pos: m("pos_matrix")? })
+}
+
+/// Why a roll has the EEPROM archive it has ([`choose_eeprom_dir`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EepromWhy {
+    /// `PAKON_EEPROM_DIR`, the manual override.
+    Override,
+    /// The serial the raw records.
+    Raw(u64),
+    /// The raw records no serial: the connected scanner's.
+    Connected(u64),
+    /// The raw records no serial and no scanner is connected: the only unit
+    /// with archives here (its serial, None when the archive records none).
+    OnlyUnit(Option<u64>),
+    /// The raw's unit has no archive here: another unit's stands in (the
+    /// connected scanner's, else the newest), which measured closer to the
+    /// unit's own colour than no matrix.
+    Missing(u64),
+    /// No serial known, no scanner connected and several units' archives:
+    /// the newest stands in.
+    Unknown,
+    /// No archive at all.
+    None,
+}
+
+/// An EEPROM archive for a roll and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EepromChoice {
+    pub dir: Option<PathBuf>,
+    pub why: EepromWhy,
+}
+
+impl EepromChoice {
+    /// One line for the log, e.g. `EEPROM F135PLUS-1234-… (serial 1234 from the scan)`.
+    pub fn describe(&self) -> String {
+        let name = self.dir.as_ref().map_or("none".into(), |d| d.file_name().unwrap_or(d.as_os_str()).to_string_lossy().into_owned());
+        let stand_in = || match self.dir.as_deref() {
+            Some(d) => match archive_serial(d) {
+                Some(t) => format!("serial {t}'s stands in"),
+                None => "it stands in".to_string(),
+            },
+            None => "none stands in".to_string(),
+        };
+        let why = match &self.why {
+            EepromWhy::Override => "PAKON_EEPROM_DIR".to_string(),
+            EepromWhy::Raw(s) => format!("serial {s} from the scan"),
+            EepromWhy::Connected(s) => format!("serial {s} of the connected scanner; the scan records none"),
+            EepromWhy::OnlyUnit(Some(s)) => format!("serial {s}, the only unit with an archive; the scan records none"),
+            EepromWhy::OnlyUnit(None) => "the only archive here; the scan records no serial".to_string(),
+            EepromWhy::Missing(s) => format!("no archive for serial {s}, the unit that scanned it; {}", stand_in()),
+            EepromWhy::Unknown => format!("the scan records no serial and the archives here are not all one unit's; {}", stand_in()),
+            EepromWhy::None => "no archive found".to_string(),
+        };
+        format!("EEPROM {name} ({why})")
+    }
+
+    /// The roll's own unit's archive was not found, or the unit is not
+    /// known: it renders with another unit's matrix, or none.
+    pub fn is_missing(&self) -> bool {
+        matches!(self.why, EepromWhy::Missing(_) | EepromWhy::Unknown)
+    }
+
+    /// The archive is known to be another unit's than the roll's
+    /// ([`EepromWhy::Missing`] with a stand-in).
+    pub fn stands_in(&self) -> bool {
+        matches!(self.why, EepromWhy::Missing(_)) && self.dir.is_some()
+    }
+}
+
+/// The EEPROM archive for a roll: `override_dir` (PAKON_EEPROM_DIR) wins;
+/// else the newest archive under `root` for the raw's serial; a raw with no
+/// serial takes the connected scanner's, else the only unit's with archives
+/// here. When the roll's own unit has no archive here, or is not known,
+/// another unit's stands in: the connected scanner's, else the newest
+/// (another unit's matrix measured closer than none, see docs/EEPROM.md).
+pub fn choose_eeprom_in(override_dir: Option<PathBuf>, root: &Path, raw_serial: Option<u64>, connected_serial: Option<u64>) -> EepromChoice {
+    if let Some(p) = override_dir {
+        return EepromChoice { dir: p.is_dir().then_some(p), why: EepromWhy::Override };
+    }
+    let found = archives(root);
+    let newest = |s: u64| found.iter().find(|d| archive_serial(d) == Some(s)).cloned();
+    if let Some(s) = raw_serial {
+        return match newest(s) {
+            Some(d) => EepromChoice { dir: Some(d), why: EepromWhy::Raw(s) },
+            None => EepromChoice { dir: find_eeprom_dir_in(root, connected_serial), why: EepromWhy::Missing(s) },
+        };
+    }
+    if let Some((c, d)) = connected_serial.and_then(|c| newest(c).map(|d| (c, d))) {
+        return EepromChoice { dir: Some(d), why: EepromWhy::Connected(c) };
+    }
+    let Some(first) = found.first() else { return EepromChoice { dir: None, why: EepromWhy::None } };
+    match archive_serial(first) {
+        Some(s) if found.iter().all(|d| archive_serial(d) == Some(s)) => EepromChoice { dir: Some(first.clone()), why: EepromWhy::OnlyUnit(Some(s)) },
+        // one archive that records no serial (copied in by hand): still the only one
+        None if found.len() == 1 => EepromChoice { dir: Some(first.clone()), why: EepromWhy::OnlyUnit(None) },
+        _ => EepromChoice { dir: Some(first.clone()), why: EepromWhy::Unknown },
+    }
+}
+
+fn eeprom_override() -> Option<PathBuf> {
+    std::env::var_os("PAKON_EEPROM_DIR").filter(|v| !v.is_empty()).map(PathBuf::from)
+}
+
+/// [`choose_eeprom_in`] with PAKON_EEPROM_DIR and [`eeprom_root`].
+pub fn choose_eeprom_dir(repo: &Path, raw_serial: Option<u64>, connected_serial: Option<u64>) -> EepromChoice {
+    choose_eeprom_in(eeprom_override(), &eeprom_root(repo), raw_serial, connected_serial)
+}
+
+/// The scanner's EEPROM archive (`find_eeprom_dir`), for scanning and when
+/// no roll is open: PAKON_EEPROM_DIR; else the newest archive for the
+/// connected scanner's serial; else the newest.
 pub fn find_eeprom_dir(repo: &Path, connected_serial: Option<u64>) -> Option<PathBuf> {
-    if let Some(o) = std::env::var_os("PAKON_EEPROM_DIR").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(o);
+    if let Some(p) = eeprom_override() {
         return p.is_dir().then_some(p);
     }
-    let found = archives(&eeprom_root(repo));
-    if let Some(s) = connected_serial {
-        if let Some(d) = found.iter().find(|d| archive_serial(d) == Some(s)) {
-            return Some(d.clone());
-        }
+    find_eeprom_dir_in(&eeprom_root(repo), connected_serial)
+}
+
+fn find_eeprom_dir_in(root: &Path, connected_serial: Option<u64>) -> Option<PathBuf> {
+    let found = archives(root);
+    if let Some(d) = connected_serial.and_then(|s| found.iter().find(|d| archive_serial(d) == Some(s))) {
+        return Some(d.clone());
     }
     found.into_iter().next()
 }
@@ -364,6 +507,8 @@ impl Env {
             repo: repo.to_path_buf(),
             work_dir: default_work_dir(),
             eeprom_dir,
+            unit_matrices: None,
+            stand_in: false,
             layout,
             no_flat: var("PAKON_FLAT").as_deref() == Some("0"),
             sba: var("PAKON_OEM_SBA").as_deref() != Some("0"),
@@ -440,13 +585,23 @@ impl Env {
         Some(if e.decodable { Ok(e) } else { Err(dir.display().to_string()) })
     }
 
+    /// The roll's colour matrices: the raw's own ([`Env::unit_matrices`]),
+    /// else its archive's; None without either, `Err(dir)` when the archive
+    /// does not decode.
+    fn matrices(&self) -> Option<Result<UnitMatrices, String>> {
+        if let Some(m) = self.unit_matrices {
+            return Some(Ok(m));
+        }
+        self.eeprom().map(|e| e.map(|e| UnitMatrices { neg: e.neg_matrix, pos: e.pos_matrix }))
+    }
+
     pub fn oem_path_for(&self, engine: ColorEngine) -> Option<Oem> {
         let engine = engine.engine();
         if !self.profiles().join(engine.rpd_profile()).is_file() {
             return None;
         }
-        let negmat = match self.eeprom() {
-            Some(e) => e.ok()?.neg_matrix,
+        let negmat = match self.matrices() {
+            Some(m) => m.ok()?.neg,
             None if self.generic_matrix => engine.generic_neg_matrix().unwrap_or_else(colour::psi24_neg_matrix_default),
             None => {
                 let m = engine.generic_neg_matrix()?;
@@ -465,8 +620,8 @@ impl Env {
     pub fn adjustable(&self, engine: ColorEngine) -> bool {
         let engine = engine.engine();
         self.profiles().join(engine.rpd_profile()).is_file()
-            && match self.eeprom() {
-                Some(e) => e.is_ok(),
+            && match self.matrices() {
+                Some(m) => m.is_ok(),
                 None => self.generic_matrix || engine.generic_neg_matrix().is_some(),
             }
     }
@@ -474,9 +629,9 @@ impl Env {
     /// The slide path: the unit's PosMatrix when its archive decodes, else
     /// the factory one (`_slide_path`).
     pub fn slide_path(&self) -> Result<slide::SlidePath, String> {
-        let posmat = match self.eeprom() {
+        let posmat = match self.matrices() {
             None => colour::pos_matrix_default(),
-            Some(e) => e.map_err(|dir| format!("no usable positive_matrix in {dir}"))?.pos_matrix,
+            Some(m) => m.map_err(|dir| format!("no usable positive_matrix in {dir}"))?.pos,
         };
         slide::SlidePath::load(posmat, &self.profiles())
     }
@@ -1076,7 +1231,9 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     std::fs::create_dir_all(&env.work_dir).map_err(|e| format!("{}: {e}", env.work_dir.display()))?;
     env.clear_work(false);
 
-    let opt = ribbon::Options { layout: env.layout, eeprom_dir: env.eeprom_dir.clone(), no_flat: env.no_flat };
+    // a stand-in archive lends its colour matrices, never its flat field to another scanner's raw
+    let flat_dir = if env.stand_in { None } else { env.eeprom_dir.clone() };
+    let opt = ribbon::Options { layout: env.layout, eeprom_dir: flat_dir, no_flat: env.no_flat };
     let mut prog = |s: &str, p: f64| emit(progress, s, p);
     let r = ribbon::build(raw, &opt, &mut prog)?;
     let plan = strips::plan_for_raw(raw, r.rgb.len_of(Axis(0)), r.info.layout.row_samples);
@@ -2220,6 +2377,105 @@ mod colour_lock_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A fake decodable archive for `serial`, `age` seconds old.
+    #[cfg(unix)] // its tests set a folder's mtime
+    fn fake_archive(root: &Path, name: &str, serial: u64, age: u64) -> PathBuf {
+        let d = root.join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("eeprom_0x52_sectionA_primary.bin"), [0u8; 4]).unwrap();
+        std::fs::write(d.join("report.json"), format!(r#"{{"decodable": true, "decoded": {{"serial": {serial}}}}}"#)).unwrap();
+        let t = std::time::SystemTime::now() - std::time::Duration::from_secs(age);
+        std::fs::File::open(&d).unwrap().set_modified(t).unwrap();
+        d
+    }
+
+    #[test]
+    fn raw_serial_reads_the_flat_section() {
+        let dir = std::env::temp_dir().join(format!("pakon-roll-raw-serial-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("scan.raw");
+        assert_eq!(raw_serial(&raw), None); // no flat.json (PakonScan, TLX, TIFF)
+        std::fs::write(dir.join("scan.raw.flat.json"), r#"{"version": 1, "serial": 1111, "base": 16}"#).unwrap();
+        assert_eq!(raw_serial(&raw), Some(1111));
+        std::fs::write(dir.join("scan.raw.flat.json"), r#"{"film": "slide"}"#).unwrap();
+        assert_eq!(raw_serial(&raw), None);
+        std::fs::write(dir.join("scan.raw.flat.json"), "not json").unwrap();
+        assert_eq!(raw_serial(&raw), None);
+        std::fs::remove_file(dir.join("scan.raw.flat.json")).unwrap();
+        pakon_sidecar::set(&raw, pakon_sidecar::Section::Flat, serde_json::json!({"serial": 2222, "base": 16})).unwrap();
+        assert_eq!(raw_serial(&raw), Some(2222)); // the sidecar's flat section
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)] // sets a folder's mtime
+    #[test]
+    fn eeprom_choice_order() {
+        let root = std::env::temp_dir().join(format!("pakon-roll-eeprom-choice-{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let a = fake_archive(&root, "F135PLUS-1111-20261125", 1111, 3600);
+        let choose = |raw, conn| choose_eeprom_in(None, &root, raw, conn);
+        // one unit here: a raw with no serial takes it; a raw from another unit borrows it, with a warning
+        assert_eq!(choose(None, None), EepromChoice { dir: Some(a.clone()), why: EepromWhy::OnlyUnit(Some(1111)) });
+        let c = choose(Some(999), None);
+        assert_eq!(c, EepromChoice { dir: Some(a.clone()), why: EepromWhy::Missing(999) });
+        assert!(c.is_missing() && c.stands_in() && c.describe().contains("no archive for serial 999, the unit that scanned it; serial 1111's stands in"));
+        let b = fake_archive(&root, "F135-2222-20261207", 2222, 60);
+        // the raw's serial first, over the connected scanner's and the newest
+        assert_eq!(choose(Some(1111), Some(2222)), EepromChoice { dir: Some(a.clone()), why: EepromWhy::Raw(1111) });
+        assert!(choose(Some(1111), None).describe().contains("(serial 1111 from the scan)"));
+        assert!(!choose(Some(1111), None).is_missing() && !choose(Some(1111), None).stands_in());
+        // no serial in the raw: the connected scanner's
+        assert_eq!(choose(None, Some(1111)), EepromChoice { dir: Some(a.clone()), why: EepromWhy::Connected(1111) });
+        // the raw's unit has no archive: the connected scanner's stands in, else the newest
+        assert_eq!(choose(Some(999), Some(1111)), EepromChoice { dir: Some(a.clone()), why: EepromWhy::Missing(999) });
+        assert_eq!(choose(Some(999), None), EepromChoice { dir: Some(b.clone()), why: EepromWhy::Missing(999) });
+        // no serial, no scanner, two units: the newest, with a warning
+        let c = choose(None, None);
+        assert_eq!(c, EepromChoice { dir: Some(b.clone()), why: EepromWhy::Unknown });
+        assert!(c.is_missing() && !c.stands_in()); // the roll's unit is not known: it may be this one
+        assert_eq!(choose(None, Some(999)).why, EepromWhy::Unknown);
+        // the scanner's own archive keeps the newest fallback
+        assert_eq!(find_eeprom_dir_in(&root, None), Some(b.clone()));
+        // the override wins over everything
+        let c = choose_eeprom_in(Some(a.clone()), &root, Some(2222), Some(2222));
+        assert_eq!(c, EepromChoice { dir: Some(a.clone()), why: EepromWhy::Override });
+        // no archives at all
+        let c = choose_eeprom_in(None, &root.join("none"), Some(2222), None);
+        assert_eq!(c, EepromChoice { dir: None, why: EepromWhy::Missing(2222) });
+        assert!(c.describe().ends_with("none stands in)"));
+        assert_eq!(choose_eeprom_in(None, &root.join("none"), None, None), EepromChoice { dir: None, why: EepromWhy::None });
+        // one archive with no report.json (copied in by hand): the only one, and named as the stand-in
+        let solo = root.join("solo");
+        let s = solo.join("F135-copied");
+        std::fs::create_dir_all(&s).unwrap();
+        std::fs::write(s.join("eeprom_0x52_sectionA_primary.bin"), [0u8; 4]).unwrap();
+        assert_eq!(choose_eeprom_in(None, &solo, None, None), EepromChoice { dir: Some(s.clone()), why: EepromWhy::OnlyUnit(None) });
+        assert!(choose_eeprom_in(None, &solo, Some(9999), None).describe().ends_with("no archive for serial 9999, the unit that scanned it; it stands in)"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn raw_matrices_from_the_flat_section() {
+        let dir = std::env::temp_dir().join(format!("pakon-roll-raw-matrices-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("scan.raw");
+        let mut neg = colour::psi24_neg_matrix_default();
+        neg[1][7] = 1.0e-7 / 3.0; // an f32 that needs all its digits
+        let pos = colour::pos_matrix_default();
+        pakon_sidecar::set(&raw, pakon_sidecar::Section::Flat, serde_json::json!({"serial": 1111})).unwrap();
+        assert_eq!(raw_matrices(&raw), None); // an older scan
+        let mut env = Env::from_env_with_eeprom(&dir, None);
+        assert!(env.matrices().is_none());
+        pakon_sidecar::set(&raw, pakon_sidecar::Section::Flat, serde_json::json!({"serial": 1111, "neg_matrix": neg, "pos_matrix": pos})).unwrap();
+        let m = raw_matrices(&raw).unwrap();
+        assert_eq!(m, UnitMatrices { neg, pos }); // bit for bit through the JSON
+        env.unit_matrices = Some(m);
+        assert_eq!(env.matrices(), Some(Ok(m)));
+        pakon_sidecar::set(&raw, pakon_sidecar::Section::Flat, serde_json::json!({"neg_matrix": [[1.0]], "pos_matrix": pos})).unwrap();
+        assert_eq!(raw_matrices(&raw), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn lru_drops_only_the_least_recently_used() {
