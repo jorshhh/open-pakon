@@ -2,7 +2,7 @@
 // The open raw, and processing it (the prescan: a long preview + detected
 // frame centres), which opens the roll in Frames.
 import { computed } from 'vue';
-import { splitPath } from '../state/app';
+import { app, splitPath } from '../state/app';
 import { FILMS, pick, processRaw, roll } from '../state/roll';
 import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
@@ -14,6 +14,12 @@ import ProgressBar from '../ui/ProgressBar.vue';
 const name = computed(() => (roll.path ? splitPath(roll.path).name : 'No raw open'));
 const dir = computed(() => (roll.path ? splitPath(roll.path).dir : ''));
 const dx = computed(() => roll.dx ? `DX: ${roll.dx.name ? roll.dx.name + ' · ' : ''}ISO ${roll.dx.iso}` : '');
+// the scanner that made this raw has no EEPROM archive here: another unit's matrix stands in
+// (the status of this raw, not of the one open before it)
+const eeprom = computed(() => {
+  const e = app.status?.roll_eeprom;
+  return roll.path && e?.missing && e.path === roll.path ? e : null;
+});
 
 const pencil = '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/>';
 // another roll of the same kind: a scan's .raw, or a folder of planar RAWs
@@ -32,6 +38,9 @@ const changeTip = computed(() => (roll.planar ? 'Open another folder of planar R
         <div :class="['truncate text-body', roll.path ? 'font-semibold' : 'text-muted']">{{ name }}</div>
         <div v-if="dir" class="mt-0.5 truncate text-small text-muted">{{ dir }}</div>
         <div v-if="dx" class="mt-0.5 truncate text-small text-muted">{{ dx }}</div>
+        <div v-if="eeprom" class="mt-0.5 text-small text-danger" :title="eeprom.why">
+          {{ eeprom.archive ? "No EEPROM archive for the scanner of this roll: another unit's colour matrix stands in." : "No EEPROM archive for the scanner of this roll: colours without a unit matrix." }} Connect that scanner once to read it.
+        </div>
       </div>
       <Btn variant="ghost" icon :title="changeTip" :aria-label="changeTip" :disabled="roll.processing" @click="change">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" aria-hidden="true" v-html="pencil"></svg>

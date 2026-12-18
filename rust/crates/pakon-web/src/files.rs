@@ -45,6 +45,19 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
         "processing": processing,
         "eeprom": app.eeprom_dir().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())),
         "eeprom_unit": app.eeprom.status(),
+        // the open roll's colour matrices: from the scan, else its unit's archive and why; `eeprom` is the scanner's.
+        // `missing`: its unit's archive is not here, so another unit's stands in (or none).
+        "roll_eeprom": scan_path.as_deref().map(|r| {
+            let c = app.eeprom_for(Some(r));
+            let own = app.own_matrices(r).is_some();
+            json!({
+                "path": r.to_string_lossy(),
+                "archive": c.dir.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()),
+                "why": if own { "colour matrices from the scan".to_string() } else { c.describe() },
+                "from_scan": own,
+                "missing": !own && c.is_missing(),
+            })
+        }),
         "firmware_hex": app.paths.fw_hex_available(),
         "update": update,                       // a newer release, or null
         "telemetry": app.telemetry.consent(),
