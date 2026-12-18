@@ -1,0 +1,12 @@
+[package]
+name = "fdia-core"
+version = "0.1.0"
+edition = "2024"
+license-file = "../../../LICENSE"
+publish = false
+description = "FDIA (Fuji Frontier) pixel stages in plain Rust, ported from the FDIA disassembly; used by pakon-fdia."
+
+[lib]
+name = "fdia_core"
+
+[dependencies]
