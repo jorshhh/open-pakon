@@ -151,6 +151,7 @@ pub struct App {
 
 impl App {
     pub fn new(root: PathBuf) -> Arc<App> {
+        pakon_fdia::engine::register(&root);
         let paths = Paths::new(root);
         let settings = Arc::new(orders::Settings::new(paths.settings.clone()));
         Arc::new(App {

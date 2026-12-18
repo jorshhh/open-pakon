@@ -26,16 +26,20 @@ Python app and C tools are kept at the git tag `python-final`.
 | `pakon-web` | The web service (axum + tokio): the `/api/*` routes and event streams the page uses, the order folders, EEPROM auto-archive, telemetry, update check. Binary `pakon_web`. |
 | `pakon-app` | The window (tao + wry + muda): WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux, around the service on a free localhost port. Binary `pakon_app` (`Pakon` in the Mac bundle). |
 | `pakon-cli` | `pakon_probe` and `pakon_replay`, for hardware debugging. |
+| `fdia-core` | FDIA's pixel stages (the negative engine of Fuji's Frontier software) in plain Rust, no dependencies; every Fuji table comes from the caller. |
+| `pakon-fdia` | The Frontier colour engine: reads the `oem/fdia` bundle, maps each unit's colour, runs a roll through `fdia-core` and registers with `pakon-roll` ([its README](../rust/crates/pakon-fdia/README.md); the pipeline: [FDIA.md](FDIA.md)). |
 | `pakon-sidecar` | The one JSON file beside each raw (`<raw>.json`) that holds everything recorded about it, versioned; folds an older build's separate files into it ([Raw sidecar](#raw-sidecar)). |
 
 ```
 pakon-app ──► pakon-web ──► pakon-roll ──► pakon-image
                   │              └───────► pakon-oem
+                  ├──► pakon-fdia ──► fdia-core
                   └──► pakon-scan ──► pakon-proto
                             └───────► pakon-usb
 pakon-cli ──► pakon-scan
 ```
 
+`pakon-fdia` also uses `pakon-roll`'s engine API.
 `pakon-sidecar` sits under all of them: `pakon-scan` writes it,
 `pakon-image`, `pakon-roll` and `pakon-web` read and update it.
 
@@ -67,7 +71,7 @@ beside the built-in sliders: control `k`'s value is `Adjust::extra[k]`, saved
 with the roll's edits for that engine, 0 its default. `open` gets the whole
 roll, so an engine can analyse the roll once and render every frame the same
 way. `rust/crates/pakon-web/examples/engine_demo.rs` is a small working
-example.
+example; `rust/crates/pakon-fdia` (Frontier) is a full one.
 
 ## The page
 
@@ -306,6 +310,7 @@ counts as unset.
 | `PAKON_DATA=DIR` | Settings (`settings.json`) and EEPROM archives (`eeprom/`); also where the window app keeps its single-instance lock |
 | `PAKON_LOGS=DIR` | The log folder (set by the app and the Linux launcher) |
 | `PAKON_EEPROM_DIR=DIR` | Use this EEPROM archive and skip the automatic read |
+| `PAKON_FDIA_DIR=DIR`, `PAKON_FDIA_*` | The Frontier engine's data (default `oem/fdia`) and switches: see `rust/crates/pakon-fdia/README.md` |
 | `PAKON_PAKSCAN=FILE` | Scan with this capture script instead of detecting the model |
 | `PAKON_ENGINE=ID` | Render with this registered colour engine, for scripts. Leave it unset for the app: when the page picks a built-in engine it sends no id, so the server would fall back to this one for every choice |
 | `PAKON_FLAT=0` | No flat field |
