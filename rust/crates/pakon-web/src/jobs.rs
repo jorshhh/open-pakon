@@ -320,7 +320,7 @@ pub async fn api_process(State(app): State<Arc<App>>, body: Bytes) -> Response {
             f.to_string()
         }
     };
-    let env = app.env();
+    let env = app.env_for(Some(&raw));
     if is_planar_roll(&raw) {
         let (job_raw, job_film) = (raw.clone(), film.clone());
         return run_job(
@@ -436,7 +436,8 @@ pub async fn api_engines(State(app): State<Arc<App>>, Query(q): Query<std::colle
         return error(StatusCode::BAD_REQUEST, format!("unknown film: {film}"));
     }
     let me = app.clone();
-    match tokio::task::spawn_blocking(move || pakon_roll::engines(&me.env(), film_kind(&film))).await {
+    let raw = app.roll().scan_path.clone();
+    match tokio::task::spawn_blocking(move || pakon_roll::engines(&me.env_for(raw.as_deref()), film_kind(&film))).await {
         Ok(list) => Json(list).into_response(),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "engines check failed"),
     }
@@ -527,7 +528,7 @@ pub async fn api_adjust_open(State(app): State<Arc<App>>, body: Bytes) -> Respon
     let work_inputs = if kept.is_none() {
         let mut req = export_request(&app, &meta, raw.as_deref(), centres, widths, false, color_engine);
         req.engine = engine.clone();
-        Some((req, app.env(), app.alloc_preview_id()))
+        Some((req, app.env_for(raw.as_deref()), app.alloc_preview_id()))
     } else {
         None
     };
@@ -650,7 +651,7 @@ pub async fn api_export_frames(State(app): State<Arc<App>>, body: Bytes) -> Resp
     let turned = orient.iter().filter(|o| **o != Orient::default()).count();
     req.adjustments = adjustments.iter().any(Option::is_some).then_some(adjustments);
     req.orient = (turned > 0).then_some(orient);
-    let env = app.env();
+    let env = app.env_for(raw.as_deref());
     run_job(
         app,
         "export",
@@ -945,7 +946,7 @@ pub async fn api_save(State(app): State<Arc<App>>, body: Bytes) -> Response {
         roll.processing = true;
         (roll.frames.clone(), raw)
     };
-    let (env, out) = (app.env(), app.settings.export_dir(&raw));
+    let (env, out) = (app.env_for(Some(&raw)), app.settings.export_dir(&raw));
     let job_fmt = fmt.clone();
     let info = f.get("info").cloned().unwrap_or(Value::Null);
     run_job(
