@@ -39,7 +39,7 @@ pub mod telemetry;
 pub mod update;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -147,6 +147,8 @@ pub struct App {
     /// place (POST /api/update/open).
     updater: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     update_seen: Mutex<HashSet<String>>,
+    /// The raw and EEPROM archive `env_for` last logged.
+    eeprom_logged: Mutex<Option<(Option<PathBuf>, pakon_roll::EepromChoice, bool)>>,
 }
 
 impl App {
@@ -170,6 +172,7 @@ impl App {
             picker: Mutex::new(None),
             updater: Mutex::new(None),
             update_seen: Mutex::new(HashSet::new()),
+            eeprom_logged: Mutex::new(None),
         })
     }
 
@@ -183,8 +186,53 @@ impl App {
         pakon_roll::Env::from_env(&self.paths.root, self.eeprom.connected_serial())
     }
 
+    /// The connected scanner's EEPROM archive, for scanning and eject.
     pub(crate) fn eeprom_dir(&self) -> Option<PathBuf> {
         pakon_roll::find_eeprom_dir(&self.paths.root, self.eeprom.connected_serial())
+    }
+
+    /// The EEPROM archive for a roll ([`pakon_roll::choose_eeprom_dir`]):
+    /// PAKON_EEPROM_DIR; else the archive for the serial the raw records (its
+    /// sidecar's `flat` section), another unit's standing in when that unit
+    /// has none here; a raw with no serial takes the connected scanner's, else
+    /// the only unit's here.
+    pub(crate) fn eeprom_for(&self, raw: Option<&Path>) -> pakon_roll::EepromChoice {
+        let serial = raw.and_then(pakon_roll::raw_serial);
+        pakon_roll::choose_eeprom_dir(&self.paths.root, serial, self.eeprom.connected_serial())
+    }
+
+    /// The colour matrices `raw`'s scan recorded, unless PAKON_EEPROM_DIR
+    /// overrides them.
+    pub(crate) fn own_matrices(&self, raw: &Path) -> Option<pakon_roll::UnitMatrices> {
+        if std::env::var_os("PAKON_EEPROM_DIR").is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        pakon_roll::raw_matrices(raw)
+    }
+
+    /// [`App::env`] for the roll in `raw`: its own colour matrices when the
+    /// scan recorded them ([`pakon_roll::raw_matrices`]), else its unit's
+    /// archive ([`App::eeprom_for`]). Logs the source when it changes.
+    pub(crate) fn env_for(&self, raw: Option<&Path>) -> pakon_roll::Env {
+        let choice = self.eeprom_for(raw);
+        let own = raw.and_then(|r| self.own_matrices(r));
+        let key = (raw.map(Path::to_path_buf), choice.clone(), own.is_some());
+        let mut last = self.eeprom_logged.lock().unwrap_or_else(|e| e.into_inner());
+        if last.as_ref() != Some(&key) {
+            let name = raw.and_then(|r| r.file_name()).map_or("roll".into(), |n| n.to_string_lossy().into_owned());
+            if own.is_some() {
+                eprintln!("[eeprom] {name}: colour matrices from the scan");
+            } else if choice.is_missing() {
+                eprintln!("[eeprom] WARNING {name}: {}; rendered with another unit's colour matrix, or none", choice.describe());
+            } else {
+                eprintln!("[eeprom] {name}: {}", choice.describe());
+            }
+            *last = Some(key);
+        }
+        let mut env = pakon_roll::Env::with_eeprom(&self.paths.root, choice.dir.clone());
+        env.stand_in = choice.stands_in();
+        env.unit_matrices = own;
+        env
     }
 
     /// What a second launch of the window app calls (POST /api/app/focus).

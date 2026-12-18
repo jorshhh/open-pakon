@@ -291,7 +291,7 @@ counts as unset.
 | `PAKON_RESOURCES=DIR` / `PAKON_FIRMWARE=DIR` | Captured scripts / HEX firmware (default `<root>/resources`, `<root>/firmware`) |
 | `PAKON_DATA=DIR` | Settings (`settings.json`) and EEPROM archives (`eeprom/`); also where the window app keeps its single-instance lock |
 | `PAKON_LOGS=DIR` | The log folder (set by the app and the Linux launcher) |
-| `PAKON_EEPROM_DIR=DIR` | Use this EEPROM archive and skip the automatic read |
+| `PAKON_EEPROM_DIR=DIR` | Use this EEPROM archive for every roll, whichever unit scanned it, and skip the automatic read |
 | `PAKON_PAKSCAN=FILE` | Scan with this capture script instead of detecting the model |
 | `PAKON_FLAT=0` | No flat field |
 | `PAKON_LINEWIDTH=N` (+ `PAKON_IR_LANE=0/1`) | Force the row layout (samples per row, IR lane) instead of detecting it per raw |
@@ -359,7 +359,7 @@ one section per kind (`pakon-sidecar`):
 | `version` | The layout of the file (now 1) | every write |
 | `film` | Film type: `c41`, `bw`, `bwc41`, `slide` | at the scan, when Process picks another |
 | `format` | Framing format: `full`, `half`, `pano` | at auto-frame |
-| `flat` | Calibration tables, row layout, scan duties | at the scan |
+| `flat` | Calibration tables, row layout, scan duties; the scanner's serial and its colour matrices (`neg_matrix`, `pos_matrix`, [EEPROM.md](EEPROM.md)) | at the scan |
 | `dx` | Film product code read during the scan | at the scan |
 | `strips` | Strip mode: each strip's rows and DX codes | at the scan |
 | `crops` | Confirmed crops, their Adjust edits, the colour engine | at export |
