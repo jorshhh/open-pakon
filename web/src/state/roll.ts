@@ -154,7 +154,8 @@ function openRoll(m: RollMeta) {
     ? (saved.color_engine && ids.includes(saved.color_engine) ? saved.color_engine : fallback)
     : remembered('pakon-color-engine', fallback, ids);
   roll.engine = saved?.engine ?? '';
-  roll.engineRoll = Object.fromEntries(Object.entries(saved?.engine_roll ?? {}).map(([k, v]) => [k, v.map(x => Math.round(Number(x) || 0))]));
+  roll.engineRoll = Object.fromEntries(Object.entries(saved?.engine_roll ?? {}).flatMap(([k, v]) =>
+    Array.isArray(v) ? [[k, v.map(x => Math.round(Number(x) || 0))]] : []));
   roll.cur = 0;
   roll.previewStamp = Date.now();
   roll.meta = m;

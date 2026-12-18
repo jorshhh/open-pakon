@@ -521,6 +521,10 @@ pub struct Meta {
     /// roll's base from the leader. None: no clear leader before the first frame, or a slide.
     #[serde(default)]
     pub leader: Option<[f64; 3]>,
+    /// RGB scan-to-calibration LED duty ratio (`scan_duties / cal_duties`) from the raw's flat field, for open-gate
+    /// film-base calibration on live C-41 scans. None: TLX import, slide, or duties absent.
+    #[serde(default)]
+    pub duty_ratio: Option<[f64; 3]>,
     /// Leader dropped: from the ribbon older builds made of this raw, for
     /// the boxes saved on it.
     #[serde(skip)]
@@ -868,6 +872,17 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     let mut prog = |s: &str, p: f64| emit(progress, s, p);
     let r = ribbon::build(raw, &opt, &mut prog)?;
     let plan = strips::plan_for_raw(raw, r.rgb.len_of(Axis(0)), r.info.layout.row_samples);
+    let duty_ratio = r.flat.as_ref().and_then(|f| {
+        if f.film.as_deref() == Some("slide") {
+            return None;
+        }
+        let (cal, scan) = (f.duties.as_deref()?, f.scan_duties.as_deref()?);
+        if cal.len() < 3 || scan.len() < 3 {
+            return None;
+        }
+        let ratio = [scan[0] / cal[0], scan[1] / cal[1], scan[2] / cal[2]];
+        ratio.iter().all(|v| v.is_finite() && *v > 0.0).then_some(ratio)
+    });
     // Strips fed out of film order or with leader dropped: the cached
     // ribbon is written from the plan's row ranges, streamed into the .npy,
     // and used from there.
@@ -992,6 +1007,7 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
         dx_order: plan.as_ref().is_some_and(|p| p.reordered),
         first_frame,
         leader,
+        duty_ratio,
         moved: plan.and_then(|p| p.moved),
         strips: strip_list,
         adjustable: film == FilmKind::Slide || oem.is_some(),
@@ -1105,6 +1121,8 @@ pub struct ExportRequest {
     pub roll_centres: Option<Vec<i64>>,
     /// The prescan's leader film base (`Meta::leader`), handed to an external engine.
     pub leader: Option<[f32; 3]>,
+    /// RGB scan-to-calibration LED duty ratio (`Meta::duty_ratio`), handed to an external engine.
+    pub duty_ratio: Option<[f32; 3]>,
     pub film: FilmKind,
     pub flare: Option<[f32; 3]>,
     pub dx_film: Option<Film>,
@@ -1215,6 +1233,7 @@ struct ExtKey {
     roll_centres: Option<Vec<i64>>,
     frame_w: usize,
     leader: Option<[f32; 3]>,
+    duty_ratio: Option<[f32; 3]>,
 }
 
 impl ExtKey {
@@ -1230,6 +1249,7 @@ impl ExtKey {
             roll_centres: req.roll_centres.clone(),
             frame_w: req.frame_w,
             leader: req.leader,
+            duty_ratio: req.duty_ratio,
         })
     }
 }
@@ -1435,7 +1455,12 @@ impl Renderer {
                         AnalysisFrame::Roll(j) => rot90(roll.unwrap()[j].view(), k),
                     })
                     .collect();
-                let ctx = engine::EngineCtx { eeprom_dir: env.eeprom_dir.clone(), leader: req.leader.map(|b| b.map(f64::from)), progress };
+                let ctx = engine::EngineCtx {
+                    eeprom_dir: env.eeprom_dir.clone(),
+                    leader: req.leader.map(|b| b.map(f64::from)),
+                    duty_ratio: req.duty_ratio.map(|r| r.map(f64::from)),
+                    progress,
+                };
                 let opened: std::sync::Arc<dyn engine::RollEngine> = std::sync::Arc::from(f.open(&ctx, &upright)?);
                 Some((opened, map))
             }
@@ -2465,6 +2490,7 @@ mod tests {
             rpd_balance: None,
             roll_centres: Some(vec![10, 30]),
             leader: None,
+            duty_ratio: None,
             film: FilmKind::C41,
             flare: None,
             dx_film: None,

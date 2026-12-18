@@ -491,6 +491,7 @@ fn export_request(
         rpd_balance: meta.rpd_balance.map(|b| b.map(f32s)),
         roll_centres: Some(meta.centres.clone()),
         leader: meta.leader.map(f32s),
+        duty_ratio: meta.duty_ratio.map(f32s),
         film: meta.film,
         flare: meta.flare.map(f32s),
         dx_film: raw.and_then(|r| pakon_roll::dx_for_raw(&app.paths.root, r)),

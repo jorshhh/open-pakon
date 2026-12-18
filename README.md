@@ -111,7 +111,7 @@ It's an independent project, not made or supported by Kodak.
    software's, with deeper blacks and stronger correction of under-exposed or
    tinted frames. **Digital ICE** removes dust and scratches. **Sharpen**
    (Low, Medium, High; the stronger settings also sharpen the film grain)
-   applies to the export only: the previews are for colour.
+   applies to the export, and the previews show it roughly.
 7. **Save.** Press **Export**, then choose what to save: JPEGs, TIFFs, raw
    negatives or a contact sheet. Everything lands in your work folder
    (a `pakon` folder in your home folder unless you pick another), one
