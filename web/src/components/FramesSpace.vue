@@ -256,34 +256,12 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); window.rem
       <span v-if="strips.length > 1" class="border-2 border-ink px-2 py-0.5 font-mono text-small font-bold uppercase">{{ strips.length }} strips</span>
       <span v-if="meta?.dx_order" class="border-2 border-ink bg-accent px-2 py-0.5 font-mono text-small font-bold uppercase">DX order</span>
     </template>
-    <div class="flex flex-wrap items-center justify-between gap-3">
-      <div class="flex flex-wrap items-center gap-3">
-        <label class="flex items-center gap-2 font-mono text-body font-semibold">Format
-          <select v-model="format" aria-label="Picture format" @change="formatChanged">
-            <option value="full">Full frame</option>
-            <option value="half">Half frame</option>
-            <option value="pano">Panoramic</option>
-          </select>
-        </label>
-        <label class="flex items-center gap-2 font-mono text-body font-semibold">Width
-          <input type="number" min="1" step="0.1" class="w-20" aria-label="Box width in mm"
-                 :value="widthMm ?? ''" :disabled="widthMm == null" @change="setWidthMm" @keydown.enter="($event.target as HTMLInputElement).blur()">
-          <span class="text-muted">mm</span>
-        </label>
-        <Btn variant="ghost" title="Every box this width" :disabled="!roll.crops.length" @click="sizeAll">Size all</Btn>
-        <InfoTip label="About width" tip="Full frame is 36 mm. Size all gives every box, and new ones, the selected box's width. Picking a format resets it." />
-        <span class="h-7 w-0.5 bg-ink" aria-hidden="true"></span>
-        <Btn variant="ghost" title="Put a box on every frame" :disabled="autoBusy" @click="autoFrame">Auto-frame</Btn>
-        <span class="h-7 w-0.5 bg-ink" aria-hidden="true"></span>
-        <Btn variant="ghost" title="Add a box (Enter)" @click="addFrame">+ Add</Btn>
-        <Btn variant="ghost" title="Remove the selected box (Delete)" @click="delFrame">− Remove</Btn>
-      </div>
-      <Btn :disabled="!roll.crops.length" @click="showSpace('adjust')">Adjust {{ roll.crops.length }} frames</Btn>
-    </div>
-    <KeyHints class="mt-2.5" :hints="KEYS" />
+    <KeyHints :hints="KEYS" />
     <div v-if="roll.framesError" class="mt-2.5 font-mono text-body font-semibold text-danger">{{ roll.framesError }}</div>
 
-    <div ref="wrap" tabindex="-1" class="strip relative mt-3.5 overflow-x-auto overflow-y-hidden border-2 border-ink bg-ink py-2.5 outline-none">
+    <div class="mt-3.5 flex items-start gap-4">
+    <div class="min-w-0 flex-1">
+    <div ref="wrap" tabindex="-1" class="strip relative overflow-x-auto overflow-y-hidden border-2 border-ink bg-ink py-2.5 outline-none">
       <div ref="inner" class="relative my-2 leading-0" :style="{ width: stripW + 'px', marginLeft: -hiddenPx + 'px' }" @click.self="stripClick">
         <img :src="'/api/preview?t=' + roll.previewStamp" alt="film strip" class="block max-w-none"
              :style="{ width: stripW + 'px', height: stripH + 'px' }" @click="stripClick">
@@ -318,6 +296,44 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); window.rem
           </div>
         </template>
       </div>
+    </div>
+    </div>
+
+    <!-- the right column: the box's size, the boxes, on to Adjust -->
+    <div class="flex w-72 shrink-0 flex-col gap-3">
+      <div class="grid gap-2 border-2 border-ink bg-paper p-3 font-mono text-body font-semibold">
+        <div class="flex items-center justify-between">
+          <h3 class="font-display text-heading font-bold uppercase">Box</h3>
+          <InfoTip label="About width" tip="Full frame is 36 mm. Size all gives every box, and new ones, the selected box's width. Picking a format resets it." place="left" />
+        </div>
+        <label class="flex items-center justify-between gap-2">Format
+          <select v-model="format" class="w-36" aria-label="Picture format" @change="formatChanged">
+            <option value="full">Full frame</option>
+            <option value="half">Half frame</option>
+            <option value="pano">Panoramic</option>
+          </select>
+        </label>
+        <label class="flex items-center justify-between gap-2">Width
+          <span class="flex items-center gap-2">
+            <input type="number" min="1" step="0.1" class="h-8! w-24" aria-label="Box width in mm"
+                   :value="widthMm ?? ''" :disabled="widthMm == null" @change="setWidthMm" @keydown.enter="($event.target as HTMLInputElement).blur()">
+            <span class="text-muted">mm</span>
+          </span>
+        </label>
+        <Btn variant="ghost" class="py-1!" title="Every box this width" :disabled="!roll.crops.length" @click="sizeAll">Size all</Btn>
+      </div>
+
+      <div class="grid gap-2 border-2 border-ink bg-paper p-3">
+        <h3 class="font-display text-heading font-bold uppercase">Frames</h3>
+        <Btn variant="ghost" class="py-1!" title="Put a box on every frame" :disabled="autoBusy" @click="autoFrame">Auto-frame</Btn>
+        <div class="grid grid-cols-2 gap-2">
+          <Btn variant="ghost" class="py-1!" title="Add a box (Enter)" @click="addFrame">+ Add</Btn>
+          <Btn variant="ghost" class="py-1!" title="Remove the selected box (Delete)" @click="delFrame">− Remove</Btn>
+        </div>
+      </div>
+
+      <Btn :disabled="!roll.crops.length" @click="showSpace('adjust')">Adjust {{ roll.crops.length }} frames</Btn>
+    </div>
     </div>
   </Card>
 </template>
