@@ -1,8 +1,8 @@
 <script setup lang="ts">
 // Export: the exported frames, and saving them into the work folder.
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { postJSON, postSSE, store } from '../api';
-import { msg, setBusy } from '../state/app';
+import { app, msg, setBusy } from '../state/app';
 import { exported } from '../state/exported';
 import { roll } from '../state/roll';
 import Btn from '../ui/Btn.vue';
@@ -67,6 +67,20 @@ const selDate = computed<string>({
 });
 const short = (d?: string) => (d ? d.replace(/^(\d{4})-(\d\d)-(\d\d)$/, '$3.$2.$1').slice(0, 10) : '');
 
+// The page fits the window, as Adjust does: frames and panel down to the bar.
+const body = ref<HTMLElement | null>(null);
+const boxH = ref(480);
+function measure() {
+  const el = body.value;
+  if (!el) return;
+  const top = el.getBoundingClientRect().top + window.scrollY;
+  const below = parseFloat(getComputedStyle(document.body).paddingBottom) || 0;
+  boxH.value = Math.max(320, Math.floor(window.innerHeight - top - below - 28));
+}
+watch(() => [app.space, n.value], () => nextTick(measure));
+onMounted(() => { window.addEventListener('resize', measure); nextTick(measure); });
+onBeforeUnmount(() => window.removeEventListener('resize', measure));
+
 async function save(fmt: string) {
   saving.value = true;
   setBusy('export', true);
@@ -101,7 +115,7 @@ async function save(fmt: string) {
       </div>
     </template>
 
-    <div class="flex items-start gap-4" style="height: calc(100vh - 15rem)">
+    <div ref="body" class="flex items-start gap-4" :style="{ height: boxH + 'px' }">
       <!-- the frames -->
       <div class="h-full min-w-0 flex-1 overflow-y-auto border-2 border-ink bg-ink p-2.5 [scrollbar-color:var(--color-muted)_transparent] [scrollbar-width:thin]">
         <div class="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-2">
