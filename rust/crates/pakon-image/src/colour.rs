@@ -720,7 +720,9 @@ mod tests {
     fn levels() {
         assert!(Adjust::default().levels().is_none());
         let f = Adjust { black: 10, white: 10, ..Default::default() }.levels().unwrap();
-        assert_eq!((f(0.1), f(0.9), f(0.5)), (0.0, 1.0, 0.5));
+        for (v, want) in [(0.05, 0.0), (0.1, 0.0), (0.5, 0.5), (0.9, 1.0), (0.95, 1.0)] {
+            assert!((f(v) - want).abs() < 1e-5, "{v} -> {}", f(v));
+        }
         let f = Adjust { black: -10, white: -10, ..Default::default() }.levels().unwrap();
         assert!((f(0.0) - 0.1).abs() < 1e-6 && (f(1.0) - 0.9).abs() < 1e-6);
         assert_eq!(Adjust { black: 5, ..Default::default() }.without_levels(), None);
