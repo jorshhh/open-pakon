@@ -634,7 +634,7 @@ fn details_for_page(raw: &Path) -> Option<Value> {
     Some(d)
 }
 
-/// Keep Export's film and per-frame dates in the roll's sidecar.
+/// Keep Export's film, notes and dates in the roll's sidecar.
 pub async fn api_details(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let f = fields(&body);
     let Some(raw) = app.roll().scan_path.clone() else { return refuse("No roll open") };
@@ -655,8 +655,10 @@ pub async fn api_details(State(app): State<Arc<App>>, body: Bytes) -> Response {
     dates.extend(placed_dates(&old).into_iter().filter(|(at, _)| frame_at(&boxes, *at).is_none()));
     dates.sort();
     let mut out = json!({"dates": dates.into_iter().map(|(at, date)| json!({"at": at, "date": date})).collect::<Vec<_>>()});
-    if let Some(film) = text(f.get("film")) {
-        out["film"] = Value::from(film);
+    for key in ["film", "notes"] {
+        if let Some(v) = text(f.get(key)) {
+            out[key] = Value::from(v);
+        }
     }
     // the roll's one date, and whether dates are set per frame instead
     if let Some(date) = text(f.get("date")) {
@@ -696,8 +698,8 @@ fn text_of(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-/// The photo details the page sends with a save: `{"camera", "film",
-/// "dates": {"<frame index>": "YYYY-MM-DD"}}`, for one frame.
+/// The photo details the page sends with a save: `{"camera", "lens", "film",
+/// "notes", "dates": {"<frame index>": "YYYY-MM-DD"}}`, for one frame.
 fn photo_info(v: &Value, index: usize) -> pakon_image::meta::PhotoInfo {
     let s = |x: &Value| text_of(Some(x));
     let camera = s(&v["camera"]);
@@ -706,6 +708,8 @@ fn photo_info(v: &Value, index: usize) -> pakon_image::meta::PhotoInfo {
         make: camera.as_deref().and_then(|c| c.split_whitespace().next()).map(str::to_string),
         model: camera,
         film: s(&v["film"]),
+        lens: s(&v["lens"]),
+        notes: s(&v["notes"]),
     }
 }
 

@@ -33,17 +33,19 @@ watch(() => exported.stamp, () => {
   prog.value = { show: false, value: 0, label: '' };
 });
 
-// Photo details written into the JPEGs and TIFFs: the camera (remembered
-// here), the film (blank = from the DX code) and the date: one for the roll,
+// Photo details written into the JPEGs and TIFFs: the camera and lens
+// (remembered here), the film, notes (blank = from the DX code) and the date: one for the roll,
 // or one per frame when asked for. Film and dates are kept in the roll's
 // sidecar, saved as they change.
-const details = reactive({ camera: store.get('pakon-camera') ?? '', film: '', date: '', perFrame: false, dates: {} as Record<number, string> });
+const details = reactive({ camera: store.get('pakon-camera') ?? '', lens: store.get('pakon-lens') ?? '', film: '', notes: '', date: '', perFrame: false, dates: {} as Record<number, string> });
 watch(() => details.camera, v => store.set('pakon-camera', v));
+watch(() => details.lens, v => store.set('pakon-lens', v));
 let loading = false;
 watch(() => exported.stamp, () => {
   loading = true;
   const d = exported.details;
   details.film = d?.film ?? '';
+  details.notes = d?.notes ?? '';
   details.date = d?.date ?? '';
   details.perFrame = !!d?.per_frame;
   details.dates = Object.fromEntries(Object.entries(d?.dates ?? {}).map(([k, v]) => [Number(k), v]));
@@ -54,10 +56,10 @@ const frameDates = () => details.perFrame
   ? details.dates
   : (details.date ? Object.fromEntries(exported.frames.map(f => [f.index, details.date])) : {});
 let keepTimer = 0;
-watch(() => [details.film, details.date, details.perFrame, { ...details.dates }], () => {
+watch(() => [details.film, details.notes, details.date, details.perFrame, { ...details.dates }], () => {
   if (loading) return;
   clearTimeout(keepTimer);
-  keepTimer = window.setTimeout(() => postJSON('/api/details', { film: details.film, date: details.date, per_frame: details.perFrame, dates: details.dates }).catch(() => {}), 400);
+  keepTimer = window.setTimeout(() => postJSON('/api/details', { film: details.film, notes: details.notes, date: details.date, per_frame: details.perFrame, dates: details.dates }).catch(() => {}), 400);
 }, { deep: true });
 
 // Date per frame: pick frames as in Adjust; the date field sets them all.
@@ -111,7 +113,7 @@ async function save() {
   result.value = msg();
   savedPath.value = '';
   prog.value = { show: true, value: 0, label: 'Starting…' };
-  const info = { camera: details.camera, film: details.film, dates: frameDates() };
+  const info = { camera: details.camera, lens: details.lens, film: details.film, notes: details.notes, dates: frameDates() };
   let ok = true;
   for (const [k, f] of fmts.entries()) if (!(ok = await saveOne(f, info, k, fmts.length))) break;
   prog.value.show = false;        // the message says it
@@ -159,6 +161,9 @@ async function save() {
           <label class="flex items-center justify-between gap-2">Camera
             <input v-model="details.camera" type="text" class="h-8! w-44" placeholder="Nikon FM2" aria-label="Camera">
           </label>
+          <label class="flex items-center justify-between gap-2">Lens
+            <input v-model="details.lens" type="text" class="h-8! w-44" placeholder="50mm f/1.8" aria-label="Lens">
+          </label>
           <label class="flex items-center justify-between gap-2">Film
             <input v-model="details.film" type="text" class="h-8! w-44" placeholder="From DX" aria-label="Film">
           </label>
@@ -168,6 +173,7 @@ async function save() {
           <label class="flex cursor-pointer items-center gap-2">
             <input v-model="details.perFrame" type="checkbox"> Date per frame
           </label>
+          <textarea v-model="details.notes" rows="3" class="w-full resize-y" placeholder="Notes" aria-label="Notes"></textarea>
         </div>
 
         <div v-if="details.perFrame" class="grid gap-2 border-2 border-ink bg-paper p-3 font-mono text-body font-semibold">
