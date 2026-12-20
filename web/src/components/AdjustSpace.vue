@@ -14,18 +14,39 @@ import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
 import EmptyCard from '../ui/EmptyCard.vue';
 import InfoTip from '../ui/InfoTip.vue';
-import KeyHints from '../ui/KeyHints.vue';
+import KeyOverlay from '../ui/KeyOverlay.vue';
 import LatestImg from '../ui/LatestImg.vue';
 
 const meta = computed(() => roll.meta);
 const MOD = /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl';
-const KEYS = [
-  { keys: ['Click'], what: 'select' },
-  { keys: ['Shift', 'Click'], what: 'a run' },
-  { keys: [MOD, 'Click'], what: 'one more' },
-  { keys: [MOD, 'A'], what: 'all' },
-  { keys: ['←', '→'], what: 'previous / next' },
+const KEY_GROUPS = [
+  { name: 'Frames', hints: [
+    { keys: ['Click'], what: 'Select' },
+    { keys: ['⇧', 'Click'], what: 'A run' },
+    { keys: [MOD, 'Click'], what: 'One more' },
+    { keys: [MOD, 'A'], what: 'All' },
+    { keys: ['←'], what: 'Previous' },
+    { keys: ['→'], what: 'Next' },
+  ] },
+  { name: 'Colour', hints: [
+    { keys: ['Q'], what: 'More cyan' }, { keys: ['W'], what: 'More red' },
+    { keys: ['A'], what: 'More magenta' }, { keys: ['S'], what: 'More green' },
+    { keys: ['Z'], what: 'More yellow' }, { keys: ['X'], what: 'More blue' },
+  ] },
+  { name: 'Tone', hints: [
+    { keys: ['E'], what: 'Lighter' }, { keys: ['R'], what: 'Darker' },
+    { keys: ['D'], what: 'Less contrast' }, { keys: ['F'], what: 'More contrast' },
+    { keys: ['C'], what: 'Less saturation' }, { keys: ['V'], what: 'More saturation' },
+  ] },
+  { name: 'Edit', hints: [
+    { keys: ['['], what: 'Turn left' }, { keys: [']'], what: 'Turn right' },
+    { keys: [MOD, 'C'], what: 'Copy edits' },
+    { keys: [MOD, 'V'], what: 'Paste on selected' },
+    { keys: ['⇧', MOD, 'V'], what: 'Paste on all' },
+    { keys: ['?'], what: 'This list' },
+  ] },
 ];
+const showKeys = ref(false);
 const n = computed(() => roll.crops.length);
 // Colour edits and sharpening need the chosen engine's colour path (the
 // scanner's EEPROM archive and its profile) or a slide; without them only
@@ -262,9 +283,7 @@ function slideMove(r: Row, e: PointerEvent) {
 function slideEnd() { sliding = null; }
 function slideKey(r: Row, e: KeyboardEvent) {
   const k = e.key;
-  if (k === 'ArrowLeft' || k === 'ArrowDown') step(r, -1);
-  else if (k === 'ArrowRight' || k === 'ArrowUp') step(r, 1);
-  else if (k === 'Home') setTo(r, -r.max);
+  if (k === 'Home') setTo(r, -r.max);
   else if (k === 'End') setTo(r, r.max);
   else return;
   e.preventDefault();
@@ -274,16 +293,43 @@ function reset() { for (const i of sel.value) if (roll.crops[i]) roll.crops[i].e
 // One view: hold to see the frame without its colour edits.
 const original = ref(false);
 
-// keyboard: ← → previous / next frame, ⌘/Ctrl-A every frame
+// Copy / paste of a frame's edits (⇧ pastes onto every frame).
+let clip: Edit | null = null;
+function copyEdits() { clip = { ...(roll.crops[cur.value]?.e ?? noEdit()) }; }
+function pasteEdits(all: boolean) {
+  const c = clip;
+  if (!c) return;
+  const targets = all ? roll.crops.map((_, i) => i) : sel.value;
+  for (const i of targets) {
+    const crop = roll.crops[i];
+    if (crop) crop.e = edited(c) ? { ...c } : undefined;
+  }
+}
+// Frontier-style keys: pairs of keys nudge a slider down / up.
+const SLIDER_KEYS: Record<string, [Slider, number]> = {
+  q: ['cr', -1], w: ['cr', 1], a: ['mg', -1], s: ['mg', 1], z: ['yb', -1], x: ['yb', 1],
+  e: ['dn', -1], r: ['dn', 1], d: ['ct', -1], f: ['ct', 1], c: ['sat', -1], v: ['sat', 1],
+};
+
+// keyboard: ← → previous / next frame, ⌘/Ctrl-A every frame, the rest above
 function onKey(e: KeyboardEvent) {
   if (!shown.value || e.defaultPrevented) return;
   const t = e.target as HTMLElement | null;
-  if (t?.closest?.('select, input, textarea, [role="dialog"], [role="slider"]')) return;
-  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'a') selectAll();
+  if (t?.closest?.('select, input, textarea, [role="dialog"]')) return;
+  const key = e.key.toLowerCase();
+  if ((e.metaKey || e.ctrlKey) && key === 'a') selectAll();
+  else if ((e.metaKey || e.ctrlKey) && key === 'c') copyEdits();
+  else if ((e.metaKey || e.ctrlKey) && key === 'v') pasteEdits(e.shiftKey);
   else if (e.metaKey || e.ctrlKey || e.altKey) return;
   else if (e.key === 'ArrowLeft') go(-1);
   else if (e.key === 'ArrowRight') go(1);
-  else return;
+  else if (e.key === '?') showKeys.value = true;
+  else if (e.key === '[') turn(-90);
+  else if (e.key === ']') turn(90);
+  else if (SLIDER_KEYS[key] && adjustable.value) {
+    const [k, d] = SLIDER_KEYS[key];
+    step(ROWS.find(r => r.k === k)!, d);
+  } else return;
   e.preventDefault();
 }
 
@@ -474,7 +520,12 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
 
     <!-- one line for the keys, progress and errors, so nothing moves -->
     <div class="mt-2 flex h-7 items-center gap-3 overflow-hidden font-mono text-small">
-      <KeyHints :hints="KEYS" class="mr-auto" />
+      <Btn variant="ghost" class="mr-auto shrink-0 px-2.5! py-0.5! text-small!" title="Keyboard shortcuts (?)" @click="showKeys = true">
+        <span class="inline-flex items-center gap-1.5">
+          <svg class="size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="1"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M7 14h10"/></svg>
+          Keyboard shortcuts
+        </span>
+      </Btn>
       <template v-if="status.busy">
         <progress v-if="status.value == null" class="w-48"></progress>
         <progress v-else :value="status.value" max="1" class="w-48"></progress>
@@ -482,5 +533,6 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
       <span :class="['truncate', status.error ? 'font-semibold text-danger' : 'text-muted']">{{ status.label }}</span>
       <Btn v-if="prepFailed && !preparing" variant="ghost" class="shrink-0 px-2.5! py-0.5! text-small!" @click="openPreviews">Retry</Btn>
     </div>
+    <KeyOverlay v-if="showKeys" :groups="KEY_GROUPS" @close="showKeys = false" />
   </Card>
 </template>
