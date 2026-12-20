@@ -296,6 +296,7 @@ impl LiveStrip {
         }
 
         let rgb = Array3::from_shape_vec((h, cols, 3), rgb_u16).map_err(|e| e.to_string())?;
+        // a negative is inverted first; both then get the fallback render's levels
         let rendered = if is_negative {
             let base: [f32; 3] = std::array::from_fn(|c| {
                 let mut below: Vec<f32> = rgb.index_axis(Axis(2), c).iter().map(|&v| v as f32).filter(|&v| v < 63000.0).collect();
@@ -305,36 +306,13 @@ impl LiveStrip {
             let pos = fallback::invert_c41(rgb.view(), base, cached_c41_lut());
             fallback::render_jpeg_default(pos.view(), cached_rpd_table())
         } else {
-            let mut out = Array3::<u8>::zeros((h, cols, 3));
-            let inv_gamma = 1.0f32 / 2.2f32;
-            for c in 0..3 {
-                let ch = rgb.index_axis(Axis(2), c);
-                let mut v: Vec<f32> = ch.iter().map(|&p| p as f32).collect();
-                let lo = stats::percentile(&mut v, 0.5);
-                let hi = stats::percentile(&mut v, 99.7);
-                let span = (hi - lo).max(1e-3);
-                for y in 0..h {
-                    for x in 0..cols {
-                        let mut n = ((rgb[(y, x, c)] as f32 - lo) / span).clamp(0.0, 1.0);
-                        if n > 0.0 {
-                            n = n.powf(inv_gamma);
-                        }
-                        out[(y, x, c)] = (n * 255.0).round().clamp(0.0, 255.0) as u8;
-                    }
-                }
-            }
-            out
+            fallback::render_jpeg(rgb.view(), cached_rpd_table(), 2.2, 0.5, 99.7, 0.85)
         };
 
         let u8_img = if grey {
-            let mut luma = Array3::<u8>::zeros((h, cols, 1));
-            for y in 0..h {
-                for x in 0..cols {
-                    let yv = rendered[(y, x, 0)] as f32 * 0.2126 + rendered[(y, x, 1)] as f32 * 0.7152 + rendered[(y, x, 2)] as f32 * 0.0722;
-                    luma[(y, x, 0)] = yv.round().clamp(0.0, 255.0) as u8;
-                }
-            }
-            luma
+            Array3::from_shape_fn((h, cols, 1), |(y, x, _)| {
+                colour::luma(rendered[(y, x, 0)] as f32, rendered[(y, x, 1)] as f32, rendered[(y, x, 2)] as f32).round().clamp(0.0, 255.0) as u8
+            })
         } else {
             rendered
         };

@@ -19,12 +19,9 @@ use pakon_usb::device::Control;
 use crate::calib::IMG_TIMEOUT;
 use crate::cmd;
 use crate::link::Link;
-use crate::scan::{chunk_has_film, chunk_is_white, LiveTap, WHITE_FRAC_PCT, WHITE_THRESH};
+use crate::scan::{chunk_has_film, chunk_is_white, LiveTap, NoopTap, WHITE_FRAC_PCT, WHITE_THRESH};
 use crate::session::Out;
 use crate::ScanError;
-
-struct NoopTap;
-impl LiveTap for NoopTap {}
 
 const TRAIL_WHITE: u32 = 24;
 const MAX_READ: usize = 65536;

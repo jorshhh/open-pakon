@@ -676,12 +676,17 @@ pub fn rpd_field<S: ScpTable + ?Sized>(
     (0..h).into_par_iter().map(|y| unsharp_row(&rpd, y, sharp)).collect()
 }
 
+/// Rec. 709 luma of an RGB triple, in its own units.
+pub fn luma(r: f32, g: f32, b: f32) -> f32 {
+    r * 0.2126f32 + g * 0.7152f32 + b * 0.0722f32
+}
+
 /// (H, W, 3) 16-bit sRGB → (H, W) 16-bit grey, Rec. 709 luma.
 pub fn to_grey(rgb: ArrayView3<u16>) -> Array2<u16> {
     let (h, w, _) = rgb.dim();
     let mut out = Array2::<u16>::zeros((h, w));
     Zip::from(&mut out).and(rgb.lanes(Axis(2))).par_for_each(|o, p| {
-        let y = p[0] as f32 * 0.2126f32 + p[1] as f32 * 0.7152f32 + p[2] as f32 * 0.0722f32;
+        let y = luma(p[0] as f32, p[1] as f32, p[2] as f32);
         *o = (y + 0.5).clamp(0.0, 65535.0) as u16;
     });
     out

@@ -22,14 +22,15 @@ use crate::link::Link;
 use crate::session::{self, panel, Out};
 use crate::ScanError;
 
-/// Scan geometry, film, calibration and scan duties passed to [`LiveTap::configure`].
+/// What [`LiveTap::configure`] gets once calibrated: the row layout, the
+/// film, and the flat field as the sidecar records it.
 pub struct LiveInfo<'a> {
     pub row_samples: usize,
     pub width: usize,
     pub ir: bool,
     pub film: Film,
-    pub cal: &'a calib::Cal,
-    pub scan_duty: [u16; 4],
+    /// The `flat` section's JSON ([`calib::flat_json`]).
+    pub flat: &'a str,
 }
 
 /// Receives the image bytes written to the raw as a scan runs (the live preview).
@@ -38,7 +39,8 @@ pub trait LiveTap: Send {
     fn push(&mut self, _bytes: &[u8]) {}
 }
 
-struct NoopTap;
+/// A tap that takes nothing.
+pub struct NoopTap;
 impl LiveTap for NoopTap {}
 
 /// End-of-roll thresholds of the replayed OEM scans (open gate ~48900).
@@ -552,7 +554,8 @@ fn scan_body(link: &mut dyn Link, s: &crate::session::Session, eeprom_dir: &Path
     let res = calib::scan_calibrate(link, s, t, eeprom_dir, opt.film, opt.recalibrate, out).inspect_err(|_| out("scan-code: calibration failed"))?;
     let density = opt.film.density();
     let scan_duty: [u16; 4] = std::array::from_fn(|c| lc::scan_duty(res.duty[c], density[c], period));
-    record(image, Section::Flat, &calib::flat_json(s.eeprom.serial, offset, opt.base, opt.film, &res, Some(scan_duty)), out).map_err(ScanError::Usb)?;
+    let flat = calib::flat_json(s.eeprom.serial, offset, opt.base, opt.film, &res, Some(scan_duty));
+    record(image, Section::Flat, &flat, out).map_err(ScanError::Usb)?;
     out(&format!("flat field -> {}", sidecar::path(image).display()));
     // The EEPROM keeps a transport speed per base for IR on and off.
     let (b, a) = (s.eeprom.base(eb), s.eeprom.adjust(eb));
@@ -574,7 +577,7 @@ fn scan_body(link: &mut dyn Link, s: &crate::session::Session, eeprom_dir: &Path
     let mut roll = dx::Roll::new();
     let width = res.line_px - res.px0;
     let row_samples = lc::blocks(res.ir) * width;
-    tap.configure(&LiveInfo { row_samples, width, ir: res.ir, film: opt.film, cal: &res, scan_duty });
+    tap.configure(&LiveInfo { row_samples, width, ir: res.ir, film: opt.film, flat: &flat });
     let strips = opt.strips.then_some(StripMode { pitch: pitch_rows(opt.base), trigger: s.mode.trigger });
     let stats = scan_loop_with_tap(link, &st, &mut img, row_samples * 2, opt.timeout, opt.max_bytes, (WHITE_THRESH_CODE, WHITE_FRAC_CODE_PCT), stop, &mut roll, strips, tap, out);
     let _ = img.flush();

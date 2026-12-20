@@ -119,8 +119,8 @@ pub(crate) fn scanner_state() -> (&'static str, Option<String>) {
 struct LivePreviewGuard(Arc<App>);
 
 impl LivePreviewGuard {
-    fn start(app: &Arc<App>, film: &str) -> (Self, Arc<LivePreviewHandle>) {
-        let handle = Arc::new(LivePreviewHandle::new_auto(film != "slide", film == "bw" || film == "bwc41"));
+    fn start(app: &Arc<App>, film: Film) -> (Self, Arc<LivePreviewHandle>) {
+        let handle = Arc::new(LivePreviewHandle::new_auto(film.is_negative(), film.is_grey()));
         app.set_live_preview(handle.clone());
         (LivePreviewGuard(app.clone()), handle)
     }
@@ -428,7 +428,7 @@ async fn scan_stream(app: Arc<App>, mut em: Emitter, film: String, base: u32, st
     em.emit(order_event(&out));
 
     let (image, stop) = (out.clone(), app.stop.clone());
-    let (_preview_guard, preview) = LivePreviewGuard::start(&app, &film);
+    let (_preview_guard, preview) = LivePreviewGuard::start(&app, film.parse().unwrap_or_default());
     // the replayed scan's own lines are not shown, only the image size
     let ok = run_streaming(&app, &mut em, Some(&out), Some(&[]), true, move |print| {
         let lines = match pakon_proto::script::parse_file(&pakscan) {
@@ -467,7 +467,7 @@ async fn scan_code_stream(app: &Arc<App>, em: &mut Emitter, model: Model, eeprom
 
     let (image, stop) = (out.clone(), app.stop.clone());
     let kind: Film = film.parse().unwrap_or_default();
-    let (_preview_guard, preview) = LivePreviewGuard::start(app, &film);
+    let (_preview_guard, preview) = LivePreviewGuard::start(app, kind);
     if ignore_lamp {
         em.log("Lamp check ignored: the scan waits for a steady lamp temperature, not 40 C");
     }

@@ -6,7 +6,6 @@ use std::sync::{Arc, Mutex};
 
 use pakon_image::flat::{self, FlatJson};
 use pakon_image::live::{LiveConfig, LiveStrip};
-use pakon_proto::lightcal::Film;
 use pakon_scan::scan::{LiveInfo, LiveTap};
 
 /// Thread-safe handle to a rolling [`LiveStrip`] updated by the scan loop and
@@ -33,38 +32,22 @@ impl LivePreviewHandle {
         self.seq.load(Ordering::Acquire)
     }
 
-    /// Reconfigure the underlying strip from calibrated scan geometry.
+    /// Reconfigure the strip from the calibrated scan: its row layout, and
+    /// the flat field the scan records in the sidecar.
     pub fn reconfigure(&self, info: &LiveInfo) {
-        let cal = info.cal;
-        let mut flat_dark = Vec::new();
-        let mut flat_gain = Vec::new();
-        if cal.line_px >= info.width
-            && cal.black_px <= cal.line_px
-            && cal.dark.len() >= 3 * cal.line_px
-            && cal.bright.len() >= 3 * cal.line_px
-        {
-            let ff = FlatJson {
-                line_px: cal.line_px,
-                px0: cal.px0,
-                black_px: cal.black_px,
-                dark: (0..3).map(|c| cal.dark[c * cal.line_px..(c + 1) * cal.line_px].to_vec()).collect(),
-                bright: (0..3).map(|c| cal.bright[c * cal.line_px..(c + 1) * cal.line_px].to_vec()).collect(),
-                film: Some(info.film.name().to_string()),
-                duties: Some(cal.duty.iter().map(|&v| v as f64).collect()),
-                scan_duties: Some(info.scan_duty.iter().map(|&v| v as f64).collect()),
-                row_samples: Some(info.row_samples),
-                ir_lane: Some(info.ir),
-            };
-            if let Ok(flat) = flat::load_flat_field(&ff, info.width) {
-                flat_dark = (0..info.width).map(|x| [flat.dark[(x, 0)], flat.dark[(x, 1)], flat.dark[(x, 2)]]).collect();
-                flat_gain = (0..info.width).map(|x| [flat.gain[(x, 0)], flat.gain[(x, 1)], flat.gain[(x, 2)]]).collect();
-            }
-        }
+        let flat = serde_json::from_str::<FlatJson>(info.flat).ok().and_then(|ff| flat::load_flat_field(&ff, info.width).ok());
+        let (flat_dark, flat_gain) = match flat {
+            Some(f) => (
+                (0..info.width).map(|x| [f.dark[(x, 0)], f.dark[(x, 1)], f.dark[(x, 2)]]).collect(),
+                (0..info.width).map(|x| [f.gain[(x, 0)], f.gain[(x, 1)], f.gain[(x, 2)]]).collect(),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
         let cfg = LiveConfig {
             row_samples: info.row_samples,
             ir_lane: info.ir,
-            is_negative: info.film != Film::Slide,
-            grey: matches!(info.film, Film::Bw | Film::BwC41),
+            is_negative: info.film.is_negative(),
+            grey: info.film.is_grey(),
             flat_dark,
             flat_gain,
         };

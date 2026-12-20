@@ -347,6 +347,16 @@ impl Film {
         }
     }
 
+    /// A negative (inverted to show), not a slide.
+    pub fn is_negative(self) -> bool {
+        self != Film::Slide
+    }
+
+    /// Shown in grey: silver and chromogenic B&W.
+    pub fn is_grey(self) -> bool {
+        matches!(self, Film::Bw | Film::BwC41)
+    }
+
     pub fn from_u32(v: u32) -> Option<Film> {
         Film::ALL.get(v as usize).copied()
     }
