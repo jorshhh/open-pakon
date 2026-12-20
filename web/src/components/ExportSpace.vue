@@ -81,24 +81,40 @@ watch(() => [app.space, n.value], () => nextTick(measure));
 onMounted(() => { window.addEventListener('resize', measure); nextTick(measure); });
 onBeforeUnmount(() => window.removeEventListener('resize', measure));
 
-async function save(fmt: string) {
+// The formats ticked (remembered), saved one after another.
+const picked = ref<string[]>((store.get('pakon-save-formats') ?? 'jpeg').split(',').filter(f => formats.some(x => x.fmt === f)));
+watch(picked, v => store.set('pakon-save-formats', v.join(',')));
+
+async function saveOne(fmt: string, info: object, k: number, of: number): Promise<string | null> {
+  let done: string | null = null;
+  await postSSE('/api/save', { fmt, info }, ev => {
+    if (ev.type === 'progress') prog.value = { show: true, value: (k + ev.pct) / of, label: ev.step };
+    else if (ev.type === 'done') done = ev.count === 1 && ev.file ? `the ${ev.what}` : `${ev.count} ${ev.what}`;
+    else if (ev.type === 'error') result.value = msg(ev.message, 'err');
+  });
+  return done;
+}
+
+async function save() {
+  const fmts = formats.map(f => f.fmt).filter(f => picked.value.includes(f));
+  if (!fmts.length) return;
   saving.value = true;
   setBusy('export', true);
   result.value = msg();
   savedPath.value = '';
   prog.value = { show: true, value: 0, label: 'Starting…' };
   const info = { camera: details.camera, film: details.film, dates: details.dates };
-  await postSSE('/api/save', { fmt, info }, ev => {
-    if (ev.type === 'progress') prog.value = { show: true, value: ev.pct, label: ev.step };
-    else if (ev.type === 'done') {
-      prog.value.show = false;        // the message says it
-      savedPath.value = ev.file || ev.folder || '';
-      result.value = msg(ev.count === 1 && ev.file ? `Saved the ${ev.what}` : `Saved ${ev.count} ${ev.what}`, 'ok', savedPath.value);
-    } else if (ev.type === 'error') {
-      prog.value.show = false;
-      result.value = msg(ev.message, 'err');
-    }
-  });
+  const saved: string[] = [];
+  for (const [k, f] of fmts.entries()) {
+    const what = await saveOne(f, info, k, fmts.length);
+    if (!what) break;
+    saved.push(what);
+  }
+  prog.value.show = false;        // the message says it
+  if (saved.length === fmts.length) {
+    savedPath.value = exported.folder;
+    result.value = msg(`Saved ${saved.join(', ')}`, 'ok', exported.folder);
+  }
   saving.value = false;
   setBusy('export', false);
 }
@@ -153,8 +169,10 @@ async function save(fmt: string) {
 
         <div class="grid gap-2 border-2 border-ink bg-paper p-3">
           <h3 class="font-display text-heading font-bold uppercase">Save</h3>
-          <Btn v-for="f in formats" :key="f.fmt" variant="ghost" :disabled="saving"
-               class="justify-start! bg-surface! py-2! text-left enabled:hover:bg-accent!" @click="save(f.fmt)">{{ f.name }}</Btn>
+          <label v-for="f in formats" :key="f.fmt" class="flex cursor-pointer items-center gap-2 font-mono text-body font-semibold">
+            <input v-model="picked" type="checkbox" :value="f.fmt" :disabled="saving"> {{ f.name }}
+          </label>
+          <Btn class="mt-1" :disabled="saving || !picked.length" @click="save">Save</Btn>
           <ProgressBar :show="prog.show" :value="prog.value" :label="prog.label" />
           <MsgLine :msg="result" />
           <!-- only where the service can open a folder here (Mac, Linux desktop) -->
