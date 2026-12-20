@@ -588,8 +588,87 @@ pub async fn api_frames(State(app): State<Arc<App>>) -> Response {
         "folder": roll.scan_path.as_ref().map(|raw| app.settings.export_dir(raw).to_string_lossy().into_owned()),
         "reveal": reveal_label(), // /api/reveal works
         "frames": roll.frames.iter().map(|f| json!({"index": f.index})).collect::<Vec<_>>(),
+        "details": roll.scan_path.as_ref().and_then(|raw| details_for_page(raw)),
     }))
     .into_response()
+}
+
+// Export's dates are kept by where each picture sits on the film (its box's
+// centre row), not by frame number, so adding or removing boxes elsewhere
+// leaves them on their pictures: `"dates": [{"at": <row>, "date": "YYYY-MM-DD"}]`.
+
+/// The boxes of the last export (centre, width), frame n at n - 1.
+fn export_boxes(raw: &Path) -> Vec<(i64, i64)> {
+    let c = sidecar::get(raw, Section::Crops).unwrap_or(Value::Null);
+    let num = |v: &Value| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64));
+    let centres: Vec<i64> = c["centres"].as_array().map(|a| a.iter().filter_map(num).collect()).unwrap_or_default();
+    let widths: Vec<i64> = c["widths"].as_array().map(|a| a.iter().filter_map(num).collect()).unwrap_or_default();
+    centres.iter().enumerate().map(|(i, &ctr)| (ctr, widths.get(i).copied().unwrap_or(0))).collect()
+}
+
+/// The stored dates as (row, date).
+fn placed_dates(details: &Value) -> Vec<(i64, String)> {
+    details["dates"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|d| Some((d["at"].as_i64()?, d["date"].as_str()?.to_string()))).collect())
+        .unwrap_or_default()
+}
+
+/// The frame (1-based) whose box holds `at`, the nearest centre if several.
+fn frame_at(boxes: &[(i64, i64)], at: i64) -> Option<usize> {
+    boxes
+        .iter()
+        .enumerate()
+        .filter(|(_, &(c, w))| (at - c).abs() <= (w / 2).max(1))
+        .min_by_key(|(_, &(c, _))| (at - c).abs())
+        .map(|(i, _)| i + 1)
+}
+
+/// The stored details as the page takes them: dates by frame number.
+fn details_for_page(raw: &Path) -> Option<Value> {
+    let mut d = sidecar::get(raw, Section::Details)?;
+    let boxes = export_boxes(raw);
+    let by_frame: serde_json::Map<String, Value> =
+        placed_dates(&d).into_iter().filter_map(|(at, date)| Some((frame_at(&boxes, at)?.to_string(), Value::from(date)))).collect();
+    d["dates"] = Value::Object(by_frame);
+    Some(d)
+}
+
+/// Keep Export's film and per-frame dates in the roll's sidecar.
+pub async fn api_details(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let f = fields(&body);
+    let Some(raw) = app.roll().scan_path.clone() else { return refuse("No roll open") };
+    let text = text_of;
+    let boxes = export_boxes(&raw);
+    // this export's frames, by where they sit
+    let mut dates: Vec<(i64, String)> = f
+        .get("dates")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some((boxes.get(k.parse::<usize>().ok()?.checked_sub(1)?)?.0, text(Some(v))?)))
+                .collect()
+        })
+        .unwrap_or_default();
+    // and the dates of pictures no box covers now (a box taken away for a while)
+    let old = sidecar::get(&raw, Section::Details).unwrap_or(Value::Null);
+    dates.extend(placed_dates(&old).into_iter().filter(|(at, _)| frame_at(&boxes, *at).is_none()));
+    dates.sort();
+    let mut out = json!({"dates": dates.into_iter().map(|(at, date)| json!({"at": at, "date": date})).collect::<Vec<_>>()});
+    if let Some(film) = text(f.get("film")) {
+        out["film"] = Value::from(film);
+    }
+    // the roll's one date, and whether dates are set per frame instead
+    if let Some(date) = text(f.get("date")) {
+        out["date"] = Value::from(date);
+    }
+    if f.get("per_frame").and_then(Value::as_bool) == Some(true) {
+        out["per_frame"] = Value::from(true);
+    }
+    match sidecar::set(&raw, Section::Details, out) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 pub async fn api_thumb(State(app): State<Arc<App>>, UrlPath(n): UrlPath<usize>) -> Response {
@@ -612,7 +691,25 @@ fn save_format_of(fmt: &str) -> Option<(&'static str, &'static str, &'static str
     }
 }
 
-fn save_frames(env: &pakon_roll::Env, out: &Path, frames: &[FrameFiles], fmt: &str, progress: Progress) -> Result<Value, String> {
+/// `v` as trimmed text, None when missing or blank.
+fn text_of(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+/// The photo details the page sends with a save: `{"camera", "film",
+/// "dates": {"<frame index>": "YYYY-MM-DD"}}`, for one frame.
+fn photo_info(v: &Value, index: usize) -> pakon_image::meta::PhotoInfo {
+    let s = |x: &Value| text_of(Some(x));
+    let camera = s(&v["camera"]);
+    pakon_image::meta::PhotoInfo {
+        date: s(&v["dates"][index.to_string()]),
+        make: camera.as_deref().and_then(|c| c.split_whitespace().next()).map(str::to_string),
+        model: camera,
+        film: s(&v["film"]),
+    }
+}
+
+fn save_frames(env: &pakon_roll::Env, out: &Path, frames: &[FrameFiles], fmt: &str, info: &Value, progress: Progress) -> Result<Value, String> {
     let io = |e: std::io::Error| e.to_string();
     if fmt == "contact" {
         progress("Making the contact sheet", 0.1);
@@ -647,7 +744,12 @@ fn save_frames(env: &pakon_roll::Env, out: &Path, frames: &[FrameFiles], fmt: &s
             "tiff" => &f.tiff,
             _ => &f.raw_tiff,
         };
-        std::fs::copy(from, to).map_err(io)?;
+        let pi = photo_info(info, f.index);
+        if pi.is_empty() || !matches!(fmt, "jpeg" | "tiff") {
+            std::fs::copy(from, to).map_err(io)?;
+        } else {
+            pakon_image::meta::copy_with_info(from, &to, &pi)?;
+        }
     }
     progress("Saved", 1.0);
     Ok(json!({"folder": folder.to_string_lossy(), "count": n, "what": what}))
@@ -673,12 +775,13 @@ pub async fn api_save(State(app): State<Arc<App>>, body: Bytes) -> Response {
     };
     let (env, out) = (app.env(), app.settings.export_dir(&raw));
     let job_fmt = fmt.clone();
+    let info = f.get("info").cloned().unwrap_or(Value::Null);
     run_job(
         app,
         "save",
         "export",
         true,
-        move |progress| save_frames(&env, &out, &frames, &job_fmt, progress),
+        move |progress| save_frames(&env, &out, &frames, &job_fmt, &info, progress),
         move |_, result: Value| {
             let stats = json!({"format": fmt, "frames": result["count"]});
             let mut event = result;
@@ -737,6 +840,17 @@ mod tests {
         assert_eq!(load_crops(&raw, 350, moved.as_ref()), json!({"rows": 350, "centres": [210, 300], "widths": [40, 40]}));
         assert_eq!(load_crops(&raw, 350, None), Value::Null, "not moved: another ribbon");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dates_follow_their_pictures() {
+        let boxes = [(1000, 400), (2000, 400), (3000, 400)];
+        assert_eq!(frame_at(&boxes, 2050), Some(2));
+        assert_eq!(frame_at(&boxes, 1500), None);
+        // a box added before them: the same pictures, new numbers
+        let moved = [(500, 400), (1010, 400), (2000, 400), (3000, 400)];
+        assert_eq!(frame_at(&moved, 1000), Some(2));
+        assert_eq!(frame_at(&moved, 3000), Some(4));
     }
 
     #[test]
@@ -811,16 +925,16 @@ mod tests {
         let env = pakon_roll::Env::from_env(&d, None);
         let steps = std::sync::Mutex::new(vec![]);
         let progress = |s: &str, p: f64| steps.lock().unwrap().push((s.to_string(), p));
-        let r = save_frames(&env, &out, &frames, "tiff", &progress).unwrap();
+        let r = save_frames(&env, &out, &frames, "tiff", &Value::Null, &progress).unwrap();
         assert_eq!(r, json!({"folder": out.join("tiff").to_string_lossy(), "count": 2, "what": "TIFFs"}));
         assert_eq!(std::fs::read_to_string(out.join("tiff").join("frame_02.tif")).unwrap(), "2.tif");
         assert!(!out.join("tiff").join("frame_09.tif").exists());
         assert!(out.join("tiff").join("notes.txt").exists());
-        let r = save_frames(&env, &out, &frames, "raw", &progress).unwrap();
+        let r = save_frames(&env, &out, &frames, "raw", &Value::Null, &progress).unwrap();
         assert_eq!(r["what"], "raw negatives");
         assert_eq!(std::fs::read_to_string(out.join("raw").join("frame_01.tif")).unwrap(), "1_raw.tif");
         assert_eq!(steps.lock().unwrap().last().unwrap(), &("Saved".to_string(), 1.0));
-        assert!(save_frames(&env, &out, &frames, "bmp", &progress).is_err());
+        assert!(save_frames(&env, &out, &frames, "bmp", &Value::Null, &progress).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
