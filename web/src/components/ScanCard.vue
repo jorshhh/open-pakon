@@ -291,10 +291,8 @@ const grid3 = cells + ' min-[761px]:grid-cols-3';
       </ol>
       <InfoTip :tip="stripTip" label="About strips" place="left" />
     </div>
-    <!-- the strip at the box's height, newest film on the right: what runs
-         past the box's width (the oldest) is cut off on the left -->
-    <div v-if="scanning && previewSrc" class="mt-3.5 flex h-48 justify-end overflow-hidden border-2 border-ink bg-ink p-2.5">
-      <LatestImg :src="previewSrc" alt="Live scan preview" class="block h-full w-auto max-w-none shrink-0" />
+    <div v-if="scanning && previewSrc" class="mt-3.5 overflow-hidden border-2 border-ink bg-ink p-2.5">
+      <LatestImg :src="previewSrc" alt="Live scan preview" class="ml-auto block max-h-44 w-auto max-w-full" />
     </div>
     <ProgressBar :show="prog.show" :value="prog.value" :max="prog.max" :label="prog.label" />
     <LogBox :lines="lines" />

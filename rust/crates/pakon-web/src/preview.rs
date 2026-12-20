@@ -50,7 +50,6 @@ impl LivePreviewHandle {
             grey: info.film.is_grey(),
             flat_dark,
             flat_gain,
-            max_cols: 0,
         };
         let mut strip = self.strip.lock().unwrap_or_else(|e| e.into_inner());
         *strip = LiveStrip::new(cfg);

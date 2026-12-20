@@ -204,7 +204,6 @@ async fn test_live_preview_endpoint(app: &std::sync::Arc<App>, router: &axum::Ro
         grey: false,
         flat_dark: Vec::new(),
         flat_gain: Vec::new(),
-        max_cols: 0,
     }));
     app.set_live_preview(handle.clone());
     assert_eq!(app.live_preview_seq(), 0);
