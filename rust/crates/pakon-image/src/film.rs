@@ -118,7 +118,8 @@ pub fn code_for_raw(raw: &Path) -> Option<(i32, i32)> {
     Some((n("product")?, n("generation")?))
 }
 
-fn escape(s: &str) -> String {
+/// `s` with XML's special characters escaped.
+pub(crate) fn escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 

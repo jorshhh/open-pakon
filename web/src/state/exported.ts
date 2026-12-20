@@ -8,7 +8,7 @@ export const exported = reactive({
   reveal: '',          // the service's name for "open the folder" ('' = cannot)
   stamp: 0,
   // Export's film and per-frame dates, as kept in the roll's sidecar
-  details: null as null | { film?: string; dates?: Record<string, string> },
+  details: null as null | { film?: string; date?: string; per_frame?: boolean; dates?: Record<string, string> },
 });
 
 export function resetExport() {

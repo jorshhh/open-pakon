@@ -2,6 +2,7 @@
 //! name, written into a saved JPEG's EXIF or a saved TIFF's tags. The tags
 //! already there (the film's ISO, the XMP packet) are kept.
 
+use crate::film::escape;
 use crate::output::{ifd_entries, ifd_len, push_ifd, Tag};
 use std::path::Path;
 
@@ -63,10 +64,6 @@ fn text(tags: &[Tag], tag: u16) -> Option<String> {
     Some(String::from_utf8_lossy(&t.3).trim_end_matches('\0').to_string())
 }
 
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
-}
-
 /// `info` onto IFD0 and the Exif IFD.
 fn apply(ifd0: &mut Vec<Tag>, exif: &mut Vec<Tag>, info: &PhotoInfo) {
     let some = |v: &Option<String>| v.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
@@ -93,7 +90,7 @@ fn apply(ifd0: &mut Vec<Tag>, exif: &mut Vec<Tag>, info: &PhotoInfo) {
 }
 
 /// One IFD of a little-endian TIFF at `at`, its values read out.
-fn read_ifd(b: &[u8], at: usize) -> Option<Vec<Tag>> {
+pub(crate) fn read_ifd(b: &[u8], at: usize) -> Option<Vec<Tag>> {
     let u16_at = |i: usize| b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
     let u32_at = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
     let n = u16_at(at)? as usize;

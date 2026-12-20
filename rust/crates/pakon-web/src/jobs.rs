@@ -638,7 +638,7 @@ fn details_for_page(raw: &Path) -> Option<Value> {
 pub async fn api_details(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let f = fields(&body);
     let Some(raw) = app.roll().scan_path.clone() else { return refuse("No roll open") };
-    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let text = text_of;
     let boxes = export_boxes(&raw);
     // this export's frames, by where they sit
     let mut dates: Vec<(i64, String)> = f
@@ -657,6 +657,13 @@ pub async fn api_details(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let mut out = json!({"dates": dates.into_iter().map(|(at, date)| json!({"at": at, "date": date})).collect::<Vec<_>>()});
     if let Some(film) = text(f.get("film")) {
         out["film"] = Value::from(film);
+    }
+    // the roll's one date, and whether dates are set per frame instead
+    if let Some(date) = text(f.get("date")) {
+        out["date"] = Value::from(date);
+    }
+    if f.get("per_frame").and_then(Value::as_bool) == Some(true) {
+        out["per_frame"] = Value::from(true);
     }
     match sidecar::set(&raw, Section::Details, out) {
         Ok(()) => Json(json!({"ok": true})).into_response(),
@@ -684,10 +691,15 @@ fn save_format_of(fmt: &str) -> Option<(&'static str, &'static str, &'static str
     }
 }
 
+/// `v` as trimmed text, None when missing or blank.
+fn text_of(v: Option<&Value>) -> Option<String> {
+    v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
 /// The photo details the page sends with a save: `{"camera", "film",
 /// "dates": {"<frame index>": "YYYY-MM-DD"}}`, for one frame.
 fn photo_info(v: &Value, index: usize) -> pakon_image::meta::PhotoInfo {
-    let s = |x: &Value| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let s = |x: &Value| text_of(Some(x));
     let camera = s(&v["camera"]);
     pakon_image::meta::PhotoInfo {
         date: s(&v["dates"][index.to_string()]),

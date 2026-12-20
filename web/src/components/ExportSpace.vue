@@ -6,6 +6,7 @@ import { app, msg, setBusy } from '../state/app';
 import { exported } from '../state/exported';
 import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
+import { fitHeight, useSelection } from '../ui/frames';
 import EmptyCard from '../ui/EmptyCard.vue';
 import InfoTip from '../ui/InfoTip.vue';
 import MsgLine from '../ui/MsgLine.vue';
@@ -33,63 +34,57 @@ watch(() => exported.stamp, () => {
 });
 
 // Photo details written into the JPEGs and TIFFs: the camera (remembered
-// here), the film (blank = from the DX code) and a date per frame (both
-// kept in the roll's sidecar, saved as they change).
-const details = reactive({ camera: store.get('pakon-camera') ?? '', film: '', dates: {} as Record<number, string> });
+// here), the film (blank = from the DX code) and the date: one for the roll,
+// or one per frame when asked for. Film and dates are kept in the roll's
+// sidecar, saved as they change.
+const details = reactive({ camera: store.get('pakon-camera') ?? '', film: '', date: '', perFrame: false, dates: {} as Record<number, string> });
 watch(() => details.camera, v => store.set('pakon-camera', v));
 let loading = false;
 watch(() => exported.stamp, () => {
   loading = true;
-  details.film = exported.details?.film ?? '';
-  details.dates = Object.fromEntries(Object.entries(exported.details?.dates ?? {}).map(([k, v]) => [Number(k), v]));
+  const d = exported.details;
+  details.film = d?.film ?? '';
+  details.date = d?.date ?? '';
+  details.perFrame = !!d?.per_frame;
+  details.dates = Object.fromEntries(Object.entries(d?.dates ?? {}).map(([k, v]) => [Number(k), v]));
   nextTick(() => { loading = false; });
 }, { immediate: true });
+// each frame's date as saved: its own, or the roll's
+const frameDates = () => details.perFrame
+  ? details.dates
+  : (details.date ? Object.fromEntries(exported.frames.map(f => [f.index, details.date])) : {});
 let keepTimer = 0;
-watch(() => [details.film, { ...details.dates }], () => {
+watch(() => [details.film, details.date, details.perFrame, { ...details.dates }], () => {
   if (loading) return;
   clearTimeout(keepTimer);
-  keepTimer = window.setTimeout(() => postJSON('/api/details', { film: details.film, dates: details.dates }).catch(() => {}), 400);
+  keepTimer = window.setTimeout(() => postJSON('/api/details', { film: details.film, date: details.date, per_frame: details.perFrame, dates: details.dates }).catch(() => {}), 400);
 }, { deep: true });
 
-// Selection, as in Adjust: click one, Shift a run, ⌘/Ctrl one more. The
-// date field sets every selected frame's date.
-const sel = ref<number[]>([]);
-let anchor = 0;
-watch(() => exported.stamp, () => { sel.value = exported.frames.length ? [exported.frames[0].index] : []; anchor = 0; }, { immediate: true });
-function pick(k: number, e: MouseEvent) {
-  const idx = exported.frames[k].index;
-  if (e.shiftKey) {
-    const lo = Math.min(anchor, k), hi = Math.max(anchor, k);
-    sel.value = exported.frames.slice(lo, hi + 1).map(f => f.index);
-    return;
-  }
-  if (e.metaKey || e.ctrlKey) sel.value = sel.value.includes(idx) ? sel.value.filter(s => s !== idx) : [...sel.value, idx];
-  else sel.value = [idx];
-  anchor = k;
-}
-function selectAll() { sel.value = exported.frames.map(f => f.index); }
-const selTitle = computed(() => (sel.value.length === 1 ? `Frame ${sel.value[0]}` : `${sel.value.length} frames`));
+// Date per frame: pick frames as in Adjust; the date field sets them all.
+const cur = ref(0);
+const { sel, pick, selectAll } = useSelection(() => n.value, cur);
+watch(() => exported.stamp, () => { cur.value = 0; sel.value = n.value ? [0] : []; }, { immediate: true });
+const selIdx = computed(() => sel.value.map(k => exported.frames[k]?.index).filter((i): i is number => i != null));
+const selTitle = computed(() => (selIdx.value.length === 1 ? `Frame ${selIdx.value[0]}` : `${selIdx.value.length} frames`));
 const selDate = computed<string>({
   get: () => {
-    const ds = sel.value.map(i => details.dates[i] ?? '');
+    const ds = selIdx.value.map(i => details.dates[i] ?? '');
     return ds.length && ds.every(d => d === ds[0]) ? ds[0] : '';
   },
-  set: v => { for (const i of sel.value) details.dates[i] = v; },
+  set: v => { for (const i of selIdx.value) details.dates[i] = v; },
 });
 // every frame takes the selection's date
 function syncDates() { const d = selDate.value; for (const f of exported.frames) details.dates[f.index] = d; }
+// turning per-frame dates on starts every frame at the roll's date
+watch(() => details.perFrame, on => {
+  if (on && !loading && details.date) for (const f of exported.frames) details.dates[f.index] ??= details.date;
+});
 const short = (d?: string) => (d ? d.replace(/^(\d{4})-(\d\d)-(\d\d)$/, '$3.$2.$1').slice(0, 10) : '');
 
 // The page fits the window, as Adjust does: frames and panel down to the bar.
 const body = ref<HTMLElement | null>(null);
 const boxH = ref(480);
-function measure() {
-  const el = body.value;
-  if (!el) return;
-  const top = el.getBoundingClientRect().top + window.scrollY;
-  const below = parseFloat(getComputedStyle(document.body).paddingBottom) || 0;
-  boxH.value = Math.max(320, Math.floor(window.innerHeight - top - below - 28));
-}
+const measure = () => { if (body.value) boxH.value = fitHeight(body.value); };
 watch(() => [app.space, n.value], () => nextTick(measure));
 onMounted(() => { window.addEventListener('resize', measure); nextTick(measure); });
 onBeforeUnmount(() => window.removeEventListener('resize', measure));
@@ -116,7 +111,7 @@ async function save() {
   result.value = msg();
   savedPath.value = '';
   prog.value = { show: true, value: 0, label: 'Starting…' };
-  const info = { camera: details.camera, film: details.film, dates: details.dates };
+  const info = { camera: details.camera, film: details.film, dates: frameDates() };
   let ok = true;
   for (const [k, f] of fmts.entries()) if (!(ok = await saveOne(f, info, k, fmts.length))) break;
   prog.value.show = false;        // the message says it
@@ -136,7 +131,7 @@ async function save() {
     <template #tools>
       <div class="flex items-center gap-3 text-body">
         <span class="max-w-[40vw] truncate font-mono text-small font-semibold text-muted" :title="exported.folder">{{ exported.folder || 'the work folder' }}</span>
-        <Btn variant="ghost" @click="selectAll">Select all</Btn>
+        <Btn v-if="details.perFrame" variant="ghost" @click="selectAll">Select all</Btn>
       </div>
     </template>
 
@@ -144,18 +139,18 @@ async function save() {
       <!-- the frames -->
       <div class="h-full min-w-0 flex-1 overflow-y-auto border-2 border-ink bg-ink p-2.5 [scrollbar-color:var(--color-muted)_transparent] [scrollbar-width:thin]">
         <div class="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-2">
-          <button v-for="(f, k) in exported.frames" :key="f.index" type="button" :aria-label="`Frame ${f.index}`" :aria-pressed="sel.includes(f.index)"
-                  @click="pick(k, $event)"
-                  :class="['relative aspect-[3/2] cursor-pointer overflow-hidden bg-black p-0', sel.includes(f.index) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
+          <button v-for="(f, k) in exported.frames" :key="f.index" type="button" :aria-label="`Frame ${f.index}`" :aria-pressed="details.perFrame && sel.includes(k)"
+                  :disabled="!details.perFrame" @click="pick(k, $event)"
+                  :class="['relative aspect-[3/2] overflow-hidden bg-black p-0', details.perFrame && 'cursor-pointer', details.perFrame && sel.includes(k) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
             <img :src="`/api/frames/${f.index}/thumb?t=${exported.stamp}`" :alt="`Frame ${f.index}`" loading="lazy" class="size-full object-contain">
-            <span :class="['absolute top-1 left-1 border border-black px-1.5 font-mono text-tiny font-bold', sel.includes(f.index) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ f.index }}</span>
-            <span v-if="details.dates[f.index]" class="absolute right-1 bottom-1 border border-black bg-surface px-1 font-mono text-tiny font-bold text-ink">{{ short(details.dates[f.index]) }}</span>
+            <span :class="['absolute top-1 left-1 border border-black px-1.5 font-mono text-tiny font-bold', details.perFrame && sel.includes(k) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ f.index }}</span>
+            <span v-if="details.perFrame && details.dates[f.index]" class="absolute right-1 bottom-1 border border-black bg-surface px-1 font-mono text-tiny font-bold text-ink">{{ short(details.dates[f.index]) }}</span>
           </button>
         </div>
       </div>
 
       <!-- the right column: the roll's details, the selection's date, saving -->
-      <div class="flex h-full w-80 shrink-0 flex-col gap-3 overflow-y-auto">
+      <div class="flex h-full w-80 shrink-0 flex-col gap-3">
         <div class="grid gap-2 border-2 border-ink bg-paper p-3 font-mono text-body font-semibold">
           <div class="flex items-center justify-between">
             <h3 class="font-display text-heading font-bold uppercase">Details</h3>
@@ -167,9 +162,15 @@ async function save() {
           <label class="flex items-center justify-between gap-2">Film
             <input v-model="details.film" type="text" class="h-8! w-44" placeholder="From DX" aria-label="Film">
           </label>
+          <label v-if="!details.perFrame" class="flex items-center justify-between gap-2">Date
+            <input v-model="details.date" type="date" class="h-8! w-44" aria-label="Date of the roll">
+          </label>
+          <label class="flex cursor-pointer items-center gap-2">
+            <input v-model="details.perFrame" type="checkbox"> Date per frame
+          </label>
         </div>
 
-        <div class="grid gap-2 border-2 border-ink bg-paper p-3 font-mono text-body font-semibold">
+        <div v-if="details.perFrame" class="grid gap-2 border-2 border-ink bg-paper p-3 font-mono text-body font-semibold">
           <h3 class="font-display text-heading font-bold uppercase">{{ selTitle }}</h3>
           <label class="flex items-center justify-between gap-2">Date
             <input v-model="selDate" type="date" class="h-8! w-44" :disabled="!sel.length" aria-label="Date of the selected frames">
