@@ -4,7 +4,6 @@ import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } 
 import { postJSON, postSSE, store } from '../api';
 import { app, msg, setBusy } from '../state/app';
 import { exported } from '../state/exported';
-import { roll } from '../state/roll';
 import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
 import EmptyCard from '../ui/EmptyCard.vue';
@@ -33,12 +32,24 @@ watch(() => exported.stamp, () => {
   prog.value = { show: false, value: 0, label: '' };
 });
 
-// Photo details written into the JPEGs and TIFFs: the camera (remembered),
-// the film (blank = from the DX code) and a date per frame (a new roll
-// starts them over).
+// Photo details written into the JPEGs and TIFFs: the camera (remembered
+// here), the film (blank = from the DX code) and a date per frame (both
+// kept in the roll's sidecar, saved as they change).
 const details = reactive({ camera: store.get('pakon-camera') ?? '', film: '', dates: {} as Record<number, string> });
 watch(() => details.camera, v => store.set('pakon-camera', v));
-watch(() => roll.meta, () => { details.film = ''; details.dates = {}; });
+let loading = false;
+watch(() => exported.stamp, () => {
+  loading = true;
+  details.film = exported.details?.film ?? '';
+  details.dates = Object.fromEntries(Object.entries(exported.details?.dates ?? {}).map(([k, v]) => [Number(k), v]));
+  nextTick(() => { loading = false; });
+}, { immediate: true });
+let keepTimer = 0;
+watch(() => [details.film, { ...details.dates }], () => {
+  if (loading) return;
+  clearTimeout(keepTimer);
+  keepTimer = window.setTimeout(() => postJSON('/api/details', { film: details.film, dates: details.dates }).catch(() => {}), 400);
+}, { deep: true });
 
 // Selection, as in Adjust: click one, Shift a run, ⌘/Ctrl one more. The
 // date field sets every selected frame's date.

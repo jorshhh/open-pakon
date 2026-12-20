@@ -46,10 +46,12 @@ pub enum Section {
     Strips,
     /// The confirmed boxes and their Adjust edits, written at export.
     Crops,
+    /// Photo details set in Export: `{"film", "dates": {"<frame>": "YYYY-MM-DD"}}`.
+    Details,
 }
 
 impl Section {
-    pub const ALL: [Section; 6] = [Section::Film, Section::Format, Section::Flat, Section::Dx, Section::Strips, Section::Crops];
+    pub const ALL: [Section; 7] = [Section::Film, Section::Format, Section::Flat, Section::Dx, Section::Strips, Section::Crops, Section::Details];
 
     /// The section's key in the sidecar.
     pub fn key(self) -> &'static str {
@@ -60,6 +62,7 @@ impl Section {
             Section::Dx => "dx",
             Section::Strips => "strips",
             Section::Crops => "crops",
+            Section::Details => "details",
         }
     }
 
@@ -72,6 +75,7 @@ impl Section {
             Section::Dx => ".dx.json",
             Section::Strips => ".strips.json",
             Section::Crops => ".crops.json",
+            Section::Details => ".details.json", // never written: new with the sidecar
         }
     }
 

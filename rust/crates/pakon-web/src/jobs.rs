@@ -588,8 +588,29 @@ pub async fn api_frames(State(app): State<Arc<App>>) -> Response {
         "folder": roll.scan_path.as_ref().map(|raw| app.settings.export_dir(raw).to_string_lossy().into_owned()),
         "reveal": reveal_label(), // /api/reveal works
         "frames": roll.frames.iter().map(|f| json!({"index": f.index})).collect::<Vec<_>>(),
+        "details": roll.scan_path.as_ref().and_then(|raw| sidecar::get(raw, Section::Details)),
     }))
     .into_response()
+}
+
+/// Keep Export's film and per-frame dates in the roll's sidecar.
+pub async fn api_details(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let f = fields(&body);
+    let Some(raw) = app.roll().scan_path.clone() else { return refuse("No roll open") };
+    let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let dates: serde_json::Map<String, Value> = f
+        .get("dates")
+        .and_then(Value::as_object)
+        .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), Value::from(text(Some(v))?)))).collect())
+        .unwrap_or_default();
+    let mut out = json!({"dates": dates});
+    if let Some(film) = text(f.get("film")) {
+        out["film"] = Value::from(film);
+    }
+    match sidecar::set(&raw, Section::Details, out) {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 pub async fn api_thumb(State(app): State<Arc<App>>, UrlPath(n): UrlPath<usize>) -> Response {
@@ -830,16 +851,16 @@ mod tests {
         let env = pakon_roll::Env::from_env(&d, None);
         let steps = std::sync::Mutex::new(vec![]);
         let progress = |s: &str, p: f64| steps.lock().unwrap().push((s.to_string(), p));
-        let r = save_frames(&env, &out, &frames, "tiff", &progress).unwrap();
+        let r = save_frames(&env, &out, &frames, "tiff", &Value::Null, &progress).unwrap();
         assert_eq!(r, json!({"folder": out.join("tiff").to_string_lossy(), "count": 2, "what": "TIFFs"}));
         assert_eq!(std::fs::read_to_string(out.join("tiff").join("frame_02.tif")).unwrap(), "2.tif");
         assert!(!out.join("tiff").join("frame_09.tif").exists());
         assert!(out.join("tiff").join("notes.txt").exists());
-        let r = save_frames(&env, &out, &frames, "raw", &progress).unwrap();
+        let r = save_frames(&env, &out, &frames, "raw", &Value::Null, &progress).unwrap();
         assert_eq!(r["what"], "raw negatives");
         assert_eq!(std::fs::read_to_string(out.join("raw").join("frame_01.tif")).unwrap(), "1_raw.tif");
         assert_eq!(steps.lock().unwrap().last().unwrap(), &("Saved".to_string(), 1.0));
-        assert!(save_frames(&env, &out, &frames, "bmp", &progress).is_err());
+        assert!(save_frames(&env, &out, &frames, "bmp", &Value::Null, &progress).is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
