@@ -7,6 +7,7 @@ import { app, showSpace } from '../state/app';
 import { roll } from '../state/roll';
 import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
+import InfoTip from '../ui/InfoTip.vue';
 import KeyHints from '../ui/KeyHints.vue';
 import ProgressBar from '../ui/ProgressBar.vue';
 
@@ -58,7 +59,31 @@ const stripH = computed(() => (meta.value ? Math.round(meta.value.preview_h * zo
 // Box width (full-res rows) for the format selected. The service sizes each
 // format for the scan's resolution (box_w; at Base 16 full 3000, half 1500,
 // panoramic 5530).
-const boxSize = () => meta.value?.box_w?.[format.value] || meta.value?.frame_w || 0;
+// A size set by hand (Width, or All from the selected box) wins until the
+// format is picked again.
+const customW = ref(0);
+const boxSize = () => customW.value || meta.value?.box_w?.[format.value] || meta.value?.frame_w || 0;
+
+// Widths in mm on the film: a full-frame box is 36 mm wide.
+const rowsPerMm = () => (meta.value?.box_w?.full || meta.value?.frame_w || 1) / 36;
+const widthMm = computed(() => {
+  const cp = roll.crops[roll.cur];
+  return cp ? Math.round((cp.w / rowsPerMm()) * 10) / 10 : null;
+});
+function setWidthMm(ev: Event) {
+  const el = ev.target as HTMLInputElement, mm = Number(el.value), cp = roll.crops[roll.cur];
+  if (!cp || !(mm > 0)) { el.value = String(widthMm.value ?? ''); return; }
+  cp.w = Math.max(minWidth(), Math.min(meta.value?.rows ?? Infinity, Math.round(mm * rowsPerMm())));
+  el.value = String(widthMm.value ?? '');
+}
+// Every box (and each new one) takes the selected box's width, centres kept.
+function sizeAll() {
+  const cp = roll.crops[roll.cur];
+  if (!cp) return;
+  customW.value = cp.w;
+  for (const b of roll.crops) b.w = cp.w;
+  wrap.value?.focus({ preventScroll: true });
+}
 
 // The film before the first picture found (unexposed leader) is not shown:
 // the strip starts a quarter pitch ahead of it, or at the leftmost box if
@@ -117,6 +142,7 @@ function delFrame() {
 }
 // Changing the format resizes the selected box.
 function formatChanged() {
+  customW.value = 0;
   const cp = roll.crops[roll.cur];
   if (cp) cp.w = boxSize();
   wrap.value?.focus({ preventScroll: true });
@@ -239,6 +265,14 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); window.rem
             <option value="pano">Panoramic</option>
           </select>
         </label>
+        <label class="flex items-center gap-2 font-mono text-body font-semibold">Width
+          <input type="number" min="1" step="0.1" class="w-20" aria-label="Box width in mm"
+                 :value="widthMm ?? ''" :disabled="widthMm == null" @change="setWidthMm" @keydown.enter="($event.target as HTMLInputElement).blur()">
+          <span class="text-muted">mm</span>
+        </label>
+        <Btn variant="ghost" title="Every box this width" :disabled="!roll.crops.length" @click="sizeAll">Size all</Btn>
+        <InfoTip label="About width" tip="Full frame is 36 mm. Size all gives every box, and new ones, the selected box's width. Picking a format resets it." />
+        <span class="h-7 w-0.5 bg-ink" aria-hidden="true"></span>
         <Btn variant="ghost" title="Put a box on every frame" :disabled="autoBusy" @click="autoFrame">Auto-frame</Btn>
         <span class="h-7 w-0.5 bg-ink" aria-hidden="true"></span>
         <Btn variant="ghost" title="Add a box (Enter)" @click="addFrame">+ Add</Btn>
