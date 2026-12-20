@@ -1047,6 +1047,8 @@ pub fn adjust_from_json(v: &serde_json::Value) -> Option<Adjust> {
         sharpness: r("sharpness", 1000.0),
         saturation: r("saturation", 5.0),
         tone,
+        black: r("black", colour::LEVELS_MAX as f64),
+        white: r("white", colour::LEVELS_MAX as f64),
     };
     a.clean()
 }
@@ -1450,6 +1452,22 @@ impl Renderer {
 
     /// [`Renderer::render`], with the engine's decisions taken from `decisions` when given (and it has them).
     fn render_with(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>, decisions: Option<&pakon_image::ebp::HqParams>) -> Result<(Picture16Owned, Array3<u8>), String> {
+        let colour_adj = adj.and_then(|a| a.without_levels());
+        let (mut pos, mut u8s) = self.render_colour(i, part, colour_adj.as_ref(), decisions)?;
+        if let Some(f) = adj.and_then(|a| a.levels()) {
+            let t16: Vec<u16> = (0..=65535u32).map(|v| (f(v as f32 / 65535.0) * 65535.0).round() as u16).collect();
+            let t8: Vec<u8> = (0..=255u32).map(|v| (f(v as f32 / 255.0) * 255.0).round() as u8).collect();
+            match &mut pos {
+                Picture16Owned::Rgb(a) => a.mapv_inplace(|v| t16[v as usize]),
+                Picture16Owned::Grey(a) => a.mapv_inplace(|v| t16[v as usize]),
+            }
+            u8s.mapv_inplace(|v| t8[v as usize]);
+        }
+        Ok((pos, u8s))
+    }
+
+    /// [`Self::render_with`] before the levels.
+    fn render_colour(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>, decisions: Option<&pakon_image::ebp::HqParams>) -> Result<(Picture16Owned, Array3<u8>), String> {
         let grey = self.grey;
         if let Some(sp) = &self.slide {
             let p = match adj {

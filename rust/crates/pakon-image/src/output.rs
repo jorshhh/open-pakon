@@ -155,28 +155,21 @@ pub fn write_tiff16(path: &Path, pic: &Picture16, film: Option<&Film>) -> Result
 pub fn read_tiff16_rgb(path: &Path) -> Result<Array3<u16>, String> {
     let b = std::fs::read(path).map_err(io_err(path))?;
     let bad = || format!("{}: not a 16-bit RGB TIFF written by this app", path.display());
-    let u16_at = |i: usize| b.get(i..i + 2).map(|s| u16::from_le_bytes([s[0], s[1]]));
     let u32_at = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
     if b.get(..4) != Some(b"II*\0") {
         return Err(bad());
     }
     let ifd = u32_at(4).ok_or_else(bad)? as usize;
-    let n = u16_at(ifd).ok_or_else(bad)? as usize;
-    let (mut w, mut h, mut spp, mut strip, mut compression) = (0usize, 0usize, 0usize, 0usize, 1u16);
-    for k in 0..n {
-        let e = ifd + 2 + 12 * k;
-        let (tag, kind) = (u16_at(e).ok_or_else(bad)?, u16_at(e + 2).ok_or_else(bad)?);
-        // a SHORT value sits in the entry's first two bytes, a LONG in all four
-        let value = if kind == 3 { u16_at(e + 8).map(u32::from) } else { u32_at(e + 8) }.ok_or_else(bad)? as usize;
-        match tag {
-            256 => w = value,
-            257 => h = value,
-            259 => compression = value as u16,
-            273 => strip = value,
-            277 => spp = value,
-            _ => {}
-        }
-    }
+    let tags = crate::meta::read_ifd(&b, ifd).ok_or_else(bad)?;
+    // a SHORT or LONG value
+    let value = |tag: u16| -> usize {
+        tags.iter().find(|t| t.0 == tag).map_or(0, |t| match t.1 {
+            3 => t.3.get(..2).map_or(0, |v| u16::from_le_bytes([v[0], v[1]]) as usize),
+            _ => t.3.get(..4).map_or(0, |v| u32::from_le_bytes([v[0], v[1], v[2], v[3]]) as usize),
+        })
+    };
+    let (w, h, spp, strip) = (value(256), value(257), value(277), value(273));
+    let compression = if tags.iter().any(|t| t.0 == 259) { value(259) as u16 } else { 1 };
     if spp != 3 || compression != 1 || w == 0 || h == 0 || b.len() < strip + w * h * 6 {
         return Err(bad());
     }

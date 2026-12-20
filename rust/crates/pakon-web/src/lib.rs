@@ -324,6 +324,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/frames", get(jobs::api_frames))
         .route("/api/frames/{n}/thumb", get(jobs::api_thumb))
         .route("/api/save", post(jobs::api_save))
+        .route("/api/details", post(jobs::api_details))
         .route("/api/reveal", post(files::api_reveal))
         .route("/api/app/focus", post(files::api_app_focus))
         .route("/api/pick", post(files::api_pick))

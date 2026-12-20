@@ -253,7 +253,7 @@ missing required field answers 422.
 |---|---|---|
 | `/api/status` | GET | Scanner state, the current raw and its size, frame count, processing state, work folder and next order, the EEPROM archive in use, whether the HEX firmware is present, a newer release |
 | `/api/firmware` | POST, stream | Loads the firmware (HEX files, else `f135.pakfw`) |
-| `/api/scan` | POST, stream | Scans into a new order folder; `film` (`c41`, `bw`, `bwc41`, `slide`), `base` (4, 8, 16), `strips` (true = cut strips into one roll; sends `strip` events: `strip` number, `state` scanning, done, feed, or long = longer than 6 frames, likely two strips with no gap), `ignore_lamp` (true = go on with a cold lamp that reports a fault; a lamp failure ends with an `error` event carrying `lamp: true`), optional `order` (the folder name, e.g. a lab's order number; `-2`, `-3`, ... when taken; blank or the next ID itself = the counter) |
+| `/api/scan` | POST, stream | Scans into a new order folder; `film` (`c41`, `bw`, `bwc41`, `slide`), `base` (4, 8, 16), `strips` (true = cut strips into one roll; sends `strip` events: `strip` number, `state` scanning, done, feed, or long = longer than 6 frames, likely two strips with no gap), `ignore_lamp` (true = go on with a cold lamp that reports a fault; a lamp failure ends with an `error` event carrying `lamp: true`), optional `order` (the folder name, e.g. a lab's order number; `-2`, `-3`, ... when taken; blank or the next ID itself = the counter). The raw is `<order>/<order>.raw` |
 | `/api/scan/live-preview` | GET | While a scan runs, a JPEG of the newest film scanned (built in memory from the bytes written to the raw; 404 when idle). `progress` events carry `preview`, a number that changes when it does |
 | `/api/scan/stop` | POST | Ends a running scan as at the end of the roll (teardown still runs) |
 | `/api/eject` | POST, stream | Ejects the strip (F-135, code-built) |
@@ -268,9 +268,10 @@ missing required field answers 422.
 | `/api/adjust/open` | POST, stream | Adjust: renders the boxes small and works out the roll's scene balance, for the previews; `color_engine` (an engine's `id`: `psi3` (default), `psi3premium`, `psi24`) |
 | `/api/adjust/{n}` | GET | Frame `n`'s preview (JPEG), its long side at `px` or under, with the edits in the query: `red`, `green`, `blue`, `brightness`, `contrast`, `saturation` (TLX units), `rotate` (degrees clockwise), `flip_h`, `flip_v`, and the roll's `sharpen` (`off`, `low`, `medium`, `high`; the page sends none: its previews are for colour) |
 | `/api/export_frames` | POST, stream | Exports the confirmed crops at full resolution, each with its edits (`edits`, one object per box, the preview's keys), the roll's `sharpen` and `ice`, and `color_engine` |
-| `/api/frames` | GET | The exported frames |
+| `/api/frames` | GET | The exported frames, and `details` (the sidecar's, dates by frame number) |
+| `/api/details` | POST | Keeps Export's `film`, `date`, `per_frame` and `dates` (by frame number) in the sidecar |
 | `/api/frames/{n}/thumb` | GET | One frame's thumbnail |
-| `/api/save` | POST, stream | Saves a format (raw negative TIFF, TIFF, JPEG, contact sheet) into the order folder |
+| `/api/save` | POST, stream | Saves a format (raw negative TIFF, TIFF, JPEG, Pakon RAW, contact sheet) into the order folder; optional `info` (`camera`, `film`, `dates` by frame number) is written into the JPEGs' EXIF and the TIFFs' tags (`pakon_image::meta`) |
 | `/api/reveal` | POST | Shows a file in the system file manager |
 | `/api/app/focus` | POST | Brings the window to the front (a second launch calls it) |
 | `/api/update/open` | POST | Installs the newer release in place (Sparkle on macOS, WinSparkle on Windows, when the release has the platform's feed), else opens its page |
@@ -364,6 +365,7 @@ one section per kind (`pakon-sidecar`):
 | `dx` | Film product code read during the scan | at the scan |
 | `strips` | Strip mode: each strip's rows and DX codes | at the scan |
 | `crops` | Confirmed crops, their Adjust edits, the colour engine | at export |
+| `details` | Export's photo details: `film`, the roll's `date`, `per_frame`, and `dates` as `[{"at": <box centre row>, "date": "YYYY-MM-DD"}]` (kept by where the picture sits, so adding or removing boxes leaves them on their pictures) | as they are edited in Export |
 
 Rules:
 

@@ -29,7 +29,9 @@ const st = computed(() => app.status);
 const next = computed(() => st.value?.next_order ?? '');
 
 // Where the order is saved: its folder in the work folder.
-const orderName = computed(() => order.custom || next.value);
+// while a scan runs, the order it is going into (not the counter's next)
+const scanningOrder = ref('');
+const orderName = computed(() => scanningOrder.value || order.custom || next.value);
 const savedTo = computed(() => {
   const dir = st.value?.work_dir;
   if (!dir) return '…';
@@ -113,6 +115,7 @@ async function scan(ignoreLamp = false) {
   await postSSE('/api/scan', { film: scanFilm, base: b, strips: stripMode.value, ignore_lamp: ignoreLamp, order: wanted }, ev => {
     if (ev.type === 'order') {
       log(`Order ${ev.order}: ${ev.path}`);
+      scanningOrder.value = ev.order ?? '';
       order.custom = '';
       if (wanted && ev.order !== wanted) log(`Order ${wanted} already has a folder; this scan is ${ev.order}`);
     } else if (ev.type === 'log') {
@@ -146,6 +149,7 @@ async function scan(ignoreLamp = false) {
   nextStrip.value = 0;
   previewSrc.value = '';
   scanning.value = false;
+  scanningOrder.value = '';
   setBusy('scan', false);
 }
 

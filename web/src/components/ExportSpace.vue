@@ -1,12 +1,14 @@
 <script setup lang="ts">
 // Export: the exported frames, and saving them into the work folder.
-import { computed, ref, watch } from 'vue';
-import { postJSON, postSSE } from '../api';
-import { msg, setBusy } from '../state/app';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { postJSON, postSSE, store } from '../api';
+import { app, msg, setBusy } from '../state/app';
 import { exported } from '../state/exported';
 import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
+import { fitHeight, useSelection } from '../ui/frames';
 import EmptyCard from '../ui/EmptyCard.vue';
+import InfoTip from '../ui/InfoTip.vue';
 import MsgLine from '../ui/MsgLine.vue';
 import ProgressBar from '../ui/ProgressBar.vue';
 
@@ -31,23 +33,92 @@ watch(() => exported.stamp, () => {
   prog.value = { show: false, value: 0, label: '' };
 });
 
-async function save(fmt: string) {
+// Photo details written into the JPEGs and TIFFs: the camera (remembered
+// here), the film (blank = from the DX code) and the date: one for the roll,
+// or one per frame when asked for. Film and dates are kept in the roll's
+// sidecar, saved as they change.
+const details = reactive({ camera: store.get('pakon-camera') ?? '', film: '', date: '', perFrame: false, dates: {} as Record<number, string> });
+watch(() => details.camera, v => store.set('pakon-camera', v));
+let loading = false;
+watch(() => exported.stamp, () => {
+  loading = true;
+  const d = exported.details;
+  details.film = d?.film ?? '';
+  details.date = d?.date ?? '';
+  details.perFrame = !!d?.per_frame;
+  details.dates = Object.fromEntries(Object.entries(d?.dates ?? {}).map(([k, v]) => [Number(k), v]));
+  nextTick(() => { loading = false; });
+}, { immediate: true });
+// each frame's date as saved: its own, or the roll's
+const frameDates = () => details.perFrame
+  ? details.dates
+  : (details.date ? Object.fromEntries(exported.frames.map(f => [f.index, details.date])) : {});
+let keepTimer = 0;
+watch(() => [details.film, details.date, details.perFrame, { ...details.dates }], () => {
+  if (loading) return;
+  clearTimeout(keepTimer);
+  keepTimer = window.setTimeout(() => postJSON('/api/details', { film: details.film, date: details.date, per_frame: details.perFrame, dates: details.dates }).catch(() => {}), 400);
+}, { deep: true });
+
+// Date per frame: pick frames as in Adjust; the date field sets them all.
+const cur = ref(0);
+const { sel, pick, selectAll } = useSelection(() => n.value, cur);
+watch(() => exported.stamp, () => { cur.value = 0; sel.value = n.value ? [0] : []; }, { immediate: true });
+const selIdx = computed(() => sel.value.map(k => exported.frames[k]?.index).filter((i): i is number => i != null));
+const selTitle = computed(() => (selIdx.value.length === 1 ? `Frame ${selIdx.value[0]}` : `${selIdx.value.length} frames`));
+const selDate = computed<string>({
+  get: () => {
+    const ds = selIdx.value.map(i => details.dates[i] ?? '');
+    return ds.length && ds.every(d => d === ds[0]) ? ds[0] : '';
+  },
+  set: v => { for (const i of selIdx.value) details.dates[i] = v; },
+});
+// every frame takes the selection's date
+function syncDates() { const d = selDate.value; for (const f of exported.frames) details.dates[f.index] = d; }
+// turning per-frame dates on starts every frame at the roll's date
+watch(() => details.perFrame, on => {
+  if (on && !loading && details.date) for (const f of exported.frames) details.dates[f.index] ??= details.date;
+});
+const short = (d?: string) => (d ? d.replace(/^(\d{4})-(\d\d)-(\d\d)$/, '$3.$2.$1').slice(0, 10) : '');
+
+// The page fits the window, as Adjust does: frames and panel down to the bar.
+const body = ref<HTMLElement | null>(null);
+const boxH = ref(480);
+const measure = () => { if (body.value) boxH.value = fitHeight(body.value); };
+watch(() => [app.space, n.value], () => nextTick(measure));
+onMounted(() => { window.addEventListener('resize', measure); nextTick(measure); });
+onBeforeUnmount(() => window.removeEventListener('resize', measure));
+
+// The formats ticked (remembered), saved one after another.
+const picked = ref<string[]>((store.get('pakon-save-formats') ?? 'jpeg').split(',').filter(f => formats.some(x => x.fmt === f)));
+watch(picked, v => store.set('pakon-save-formats', v.join(',')));
+
+async function saveOne(fmt: string, info: object, k: number, of: number): Promise<boolean> {
+  let done = false;
+  await postSSE('/api/save', { fmt, info }, ev => {
+    if (ev.type === 'progress') prog.value = { show: true, value: (k + ev.pct) / of, label: ev.step };
+    else if (ev.type === 'done') done = true;
+    else if (ev.type === 'error') result.value = msg(ev.message, 'err');
+  });
+  return done;
+}
+
+async function save() {
+  const fmts = formats.map(f => f.fmt).filter(f => picked.value.includes(f));
+  if (!fmts.length) return;
   saving.value = true;
   setBusy('export', true);
   result.value = msg();
   savedPath.value = '';
   prog.value = { show: true, value: 0, label: 'Starting…' };
-  await postSSE('/api/save', { fmt }, ev => {
-    if (ev.type === 'progress') prog.value = { show: true, value: ev.pct, label: ev.step };
-    else if (ev.type === 'done') {
-      prog.value.show = false;        // the message says it
-      savedPath.value = ev.file || ev.folder || '';
-      result.value = msg(ev.count === 1 && ev.file ? `Saved the ${ev.what}` : `Saved ${ev.count} ${ev.what}`, 'ok', savedPath.value);
-    } else if (ev.type === 'error') {
-      prog.value.show = false;
-      result.value = msg(ev.message, 'err');
-    }
-  });
+  const info = { camera: details.camera, film: details.film, dates: frameDates() };
+  let ok = true;
+  for (const [k, f] of fmts.entries()) if (!(ok = await saveOne(f, info, k, fmts.length))) break;
+  prog.value.show = false;        // the message says it
+  if (ok) {
+    savedPath.value = exported.folder;
+    result.value = msg('Saved', 'ok', exported.folder);
+  }
   saving.value = false;
   setBusy('export', false);
 }
@@ -55,31 +126,70 @@ async function save(fmt: string) {
 
 <template>
   <EmptyCard v-if="!n" title="Nothing exported yet">Export from <b>Adjust</b>.</EmptyCard>
-  <template v-else>
-    <Card :title="`Save ${n} frame${n === 1 ? '' : 's'}`" ruled>
-      <div class="mb-3.5 font-mono text-body font-semibold" :title="exported.folder">{{ exported.folder || 'the work folder' }}</div>
-      <div class="grid grid-cols-[repeat(auto-fit,minmax(200px,1fr))] gap-3">
-        <Btn v-for="f in formats" :key="f.fmt" variant="ghost" :disabled="saving"
-             class="bg-surface-2! px-4! py-3.5! text-left normal-case enabled:hover:bg-accent!" @click="save(f.fmt)">
-          <span class="font-display text-heading font-bold uppercase">{{ f.name }}</span>
-        </Btn>
+  <Card v-else ruled class="mb-0!">
+    <template #title>Save {{ n }} frame{{ n === 1 ? '' : 's' }}</template>
+    <template #tools>
+      <div class="flex items-center gap-3 text-body">
+        <span class="max-w-[40vw] truncate font-mono text-small font-semibold text-muted" :title="exported.folder">{{ exported.folder || 'the work folder' }}</span>
+        <Btn v-if="details.perFrame" variant="ghost" @click="selectAll">Select all</Btn>
       </div>
-      <ProgressBar :show="prog.show" :value="prog.value" :label="prog.label" />
-      <div class="mt-3 flex flex-wrap items-center gap-3">
-        <MsgLine :msg="result" />
-        <!-- only where the service can open a folder here (Mac, Linux desktop) -->
-        <Btn v-if="savedPath && exported.reveal" variant="ghost" @click="postJSON('/api/reveal', { path: savedPath })">{{ exported.reveal }}</Btn>
-      </div>
-    </Card>
+    </template>
 
-    <Card :title="`Frames (${n})`" ruled class="mt-1">
-      <div class="grid grid-cols-[repeat(auto-fill,minmax(190px,1fr))] gap-4">
-        <div v-for="f in exported.frames" :key="f.index" class="overflow-hidden border-2 border-ink bg-surface shadow-hard-sm">
-          <img :src="`/api/frames/${f.index}/thumb?t=${exported.stamp}`" :alt="`Frame ${f.index}`" loading="lazy"
-               class="block h-32.5 w-full border-b-2 border-ink bg-ink object-contain">
-          <div class="bg-paper px-2.5 py-2 font-mono text-small font-semibold">Frame {{ f.index }}</div>
+    <div ref="body" class="flex items-start gap-4" :style="{ height: boxH + 'px' }">
+      <!-- the frames -->
+      <div class="h-full min-w-0 flex-1 overflow-y-auto border-2 border-ink bg-ink p-2.5 [scrollbar-color:var(--color-muted)_transparent] [scrollbar-width:thin]">
+        <div class="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-2">
+          <button v-for="(f, k) in exported.frames" :key="f.index" type="button" :aria-label="`Frame ${f.index}`" :aria-pressed="details.perFrame && sel.includes(k)"
+                  :disabled="!details.perFrame" @click="pick(k, $event)"
+                  :class="['relative aspect-[3/2] overflow-hidden bg-black p-0', details.perFrame && 'cursor-pointer', details.perFrame && sel.includes(k) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
+            <img :src="`/api/frames/${f.index}/thumb?t=${exported.stamp}`" :alt="`Frame ${f.index}`" loading="lazy" class="size-full object-contain">
+            <span :class="['absolute top-1 left-1 border border-black px-1.5 font-mono text-tiny font-bold', details.perFrame && sel.includes(k) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ f.index }}</span>
+            <span v-if="details.perFrame && details.dates[f.index]" class="absolute right-1 bottom-1 border border-black bg-surface px-1 font-mono text-tiny font-bold text-ink">{{ short(details.dates[f.index]) }}</span>
+          </button>
         </div>
       </div>
-    </Card>
-  </template>
+
+      <!-- the right column: the roll's details, the selection's date, saving -->
+      <div class="flex h-full w-80 shrink-0 flex-col gap-3">
+        <div class="grid gap-2 border-2 border-ink bg-paper p-3 font-mono text-body font-semibold">
+          <div class="flex items-center justify-between">
+            <h3 class="font-display text-heading font-bold uppercase">Details</h3>
+            <InfoTip label="About details" tip="Written into JPEGs and TIFFs." place="left" />
+          </div>
+          <label class="flex items-center justify-between gap-2">Camera
+            <input v-model="details.camera" type="text" class="h-8! w-44" placeholder="Nikon FM2" aria-label="Camera">
+          </label>
+          <label class="flex items-center justify-between gap-2">Film
+            <input v-model="details.film" type="text" class="h-8! w-44" placeholder="From DX" aria-label="Film">
+          </label>
+          <label v-if="!details.perFrame" class="flex items-center justify-between gap-2">Date
+            <input v-model="details.date" type="date" class="h-8! w-44" aria-label="Date of the roll">
+          </label>
+          <label class="flex cursor-pointer items-center gap-2">
+            <input v-model="details.perFrame" type="checkbox"> Date per frame
+          </label>
+        </div>
+
+        <div v-if="details.perFrame" class="grid gap-2 border-2 border-ink bg-paper p-3 font-mono text-body font-semibold">
+          <h3 class="font-display text-heading font-bold uppercase">{{ selTitle }}</h3>
+          <label class="flex items-center justify-between gap-2">Date
+            <input v-model="selDate" type="date" class="h-8! w-44" :disabled="!sel.length" aria-label="Date of the selected frames">
+          </label>
+          <Btn variant="ghost" class="py-1!" :disabled="!selDate" title="This date on every frame" @click="syncDates">Same date on all</Btn>
+        </div>
+
+        <div class="grid gap-2 border-2 border-ink bg-paper p-3">
+          <h3 class="font-display text-heading font-bold uppercase">Save</h3>
+          <label v-for="f in formats" :key="f.fmt" class="flex cursor-pointer items-center gap-2 font-mono text-body font-semibold">
+            <input v-model="picked" type="checkbox" :value="f.fmt" :disabled="saving"> {{ f.name }}
+          </label>
+          <Btn class="mt-1" :disabled="saving || !picked.length" @click="save">Save</Btn>
+          <ProgressBar :show="prog.show" :value="prog.value" :label="prog.label" />
+          <MsgLine :msg="result" />
+          <!-- only where the service can open a folder here (Mac, Linux desktop) -->
+          <Btn v-if="savedPath && exported.reveal" variant="ghost" @click="postJSON('/api/reveal', { path: savedPath })">{{ exported.reveal }}</Btn>
+        </div>
+      </div>
+    </div>
+  </Card>
 </template>

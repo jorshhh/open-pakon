@@ -4,7 +4,7 @@
 // with live previews; then the export at full resolution. Edits stay on
 // the boxes (roll.crops[i].e) and are saved with them at export. The page
 // fits the window: the frames shrink to fit, it never scrolls.
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, toRef, watch } from 'vue';
 import { postSSE, store } from '../api';
 import { app, rememberedRef, setBusy, showSpace } from '../state/app';
 import { edited, editJSON, noEdit, type Edit, type Slider } from '../state/edits';
@@ -12,6 +12,7 @@ import { loadFrames, resetExport } from '../state/exported';
 import { roll, type ColorEngine } from '../state/roll';
 import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
+import { fitHeight, useSelection } from '../ui/frames';
 import EmptyCard from '../ui/EmptyCard.vue';
 import InfoTip from '../ui/InfoTip.vue';
 import KeyOverlay from '../ui/KeyOverlay.vue';
@@ -37,6 +38,8 @@ const KEY_GROUPS = [
     { keys: ['E'], what: 'Lighter' }, { keys: ['R'], what: 'Darker' },
     { keys: ['D'], what: 'Less contrast' }, { keys: ['F'], what: 'More contrast' },
     { keys: ['C'], what: 'Less saturation' }, { keys: ['V'], what: 'More saturation' },
+    { keys: ['T'], what: 'Lift blacks' }, { keys: ['Y'], what: 'Deeper blacks' },
+    { keys: ['G'], what: 'Dim whites' }, { keys: ['H'], what: 'Brighter whites' },
   ] },
   { name: 'Edit', hints: [
     { keys: ['['], what: 'Turn left' }, { keys: [']'], what: 'Turn right' },
@@ -87,11 +90,8 @@ const GAP = 8, PAD = 10, STRIP = 72, ARROW = 54, STATUS = 36;
 function measure() {
   const el = area.value;
   if (!el || !shown.value) return;
-  const top = el.getBoundingClientRect().top + window.scrollY;
-  const below = parseFloat(getComputedStyle(document.body).paddingBottom) || 0;
-  // card padding + border, the status line under the frames
-  const h = Math.max(320, Math.floor(window.innerHeight - top - below - 28 - STATUS));
-  box.value = { w: el.clientWidth, h };
+  // the status line goes under the frames
+  box.value = { w: el.clientWidth, h: fitHeight(el, STATUS) };
 }
 let ro: ResizeObserver | null = null;
 onMounted(() => {
@@ -201,24 +201,11 @@ function src(i: number, size: number, colour = true) {
 }
 
 // ── Selection: click one, Shift a run, ⌘/Ctrl one more, ⌘/Ctrl-A all ───
-const sel = ref<number[]>([0]);
+const { sel, pick, selectAll } = useSelection(() => n.value, toRef(roll, 'cur'));
 // a selection is of positions: boxes added, removed or moved in Frames
 // start it over at the current frame
 watch(boxKey, () => { sel.value = [cur.value]; });
-function pick(i: number, e?: MouseEvent) {
-  if (e?.shiftKey && sel.value.length) {
-    const lo = Math.min(roll.cur, i), hi = Math.max(roll.cur, i);
-    sel.value = Array.from({ length: hi - lo + 1 }, (_, k) => lo + k);
-  } else if (e && (e.metaKey || e.ctrlKey)) {
-    sel.value = sel.value.includes(i) ? sel.value.filter(s => s !== i) : [...sel.value, i];
-    if (!sel.value.length) sel.value = [i];
-  } else {
-    sel.value = [i];
-  }
-  roll.cur = i;
-}
 function go(d: number) { pick(Math.max(0, Math.min(n.value - 1, cur.value + d))); }
-function selectAll() { sel.value = roll.crops.map((_, i) => i); }
 const panelTitle = computed(() => (sel.value.length === 1 ? `Frame ${sel.value[0] + 1}` : `${sel.value.length} frames`));
 
 // the strip under the page views keeps the current frame in sight
@@ -234,6 +221,8 @@ const ROWS: { k: Slider; name: string; lo?: string; hi?: string; less: string; m
   { k: 'dn', name: 'Density', less: 'Lighter', more: 'Darker', max: 20 },
   { k: 'ct', name: 'Contrast', less: 'Less contrast', more: 'More contrast', max: 20 },
   { k: 'sat', name: 'Saturation', less: 'Less saturation', more: 'More saturation', max: 5 },
+  { k: 'bk', name: 'Black', less: 'Lift blacks', more: 'Deeper blacks', max: 20 },
+  { k: 'wt', name: 'White', less: 'Dim whites', more: 'Brighter whites', max: 20 },
 ];
 // the selection's value, or null when the frames differ
 function value(k: Slider): number | null {
@@ -309,6 +298,7 @@ function pasteEdits(all: boolean) {
 const SLIDER_KEYS: Record<string, [Slider, number]> = {
   q: ['cr', -1], w: ['cr', 1], a: ['mg', -1], s: ['mg', 1], z: ['yb', -1], x: ['yb', 1],
   e: ['dn', -1], r: ['dn', 1], d: ['ct', -1], f: ['ct', 1], c: ['sat', -1], v: ['sat', 1],
+  t: ['bk', -1], y: ['bk', 1], g: ['wt', -1], h: ['wt', 1],
 };
 
 // keyboard: ← → previous / next frame, ⌘/Ctrl-A every frame, the rest above
@@ -469,7 +459,7 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
           </label>
         </div>
       <aside aria-label="Adjustments" class="grid min-h-0 flex-1 content-start border-2 border-ink bg-paper p-3"
-             :style="{ gridTemplateRows: 'auto repeat(6, minmax(1.25rem, 2.25rem)) auto', rowGap: 'clamp(3px, 1.2vh, 12px)' }">
+             :style="{ gridTemplateRows: 'auto repeat(8, minmax(1.25rem, 2.25rem)) auto', rowGap: 'clamp(3px, 1.2vh, 12px)' }">
         <div class="flex items-center justify-between">
           <span class="flex items-center gap-2">
             <h3 class="font-display text-heading font-bold uppercase">{{ panelTitle }}</h3>
