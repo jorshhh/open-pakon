@@ -199,7 +199,8 @@ function dragEnd() {
   dragging.value = null;
 }
 
-// Auto-frame: the OEM framing in the selected format replaces the boxes.
+// Auto-frame: the OEM framing in the selected format replaces the boxes
+// (their centres; a width applied to all boxes is kept).
 const autoBusy = ref(false);
 async function autoFrame() {
   const m = meta.value;
@@ -211,7 +212,8 @@ async function autoFrame() {
     if (error) throw new Error(error);
     m.format = d.format;
     m.pitch = d.pitch;
-    roll.crops = d.centres.map((c: number) => ({ c, w: d.frame_w }));
+    // a width set by hand stays; otherwise the format's
+    roll.crops = d.centres.map((c: number) => ({ c, w: customW.value || d.frame_w }));
     roll.cur = 0;
     if (!roll.crops.length) roll.framesError = 'No frames found in this format — place them by hand';
   } catch (err) {
