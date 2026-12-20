@@ -142,11 +142,10 @@ impl Settings {
     }
 
     /// Create the order folder in the work folder and return (id, raw
-    /// path): `custom` (from [`custom_order`]) as given, with `-2`, `-3`, ...
+    /// path, `<order>/<order>.raw`): `custom` (from [`custom_order`]) as given, with `-2`, `-3`, ...
     /// when taken; else, or when `custom` is the next ID itself (the page
     /// prefills it), the next ID, used up.
     pub fn new_order(&self, custom: Option<&str>) -> Result<(String, PathBuf), String> {
-        let stamp = chrono::Local::now().format("%Y-%m-%d-%H-%M");
         let _g = self.guard();
         let mut data = self.load();
         let base = Self::work_dir_of(&data);
@@ -157,7 +156,7 @@ impl Settings {
                 let order = if k == 1 { name.to_string() } else { format!("{name}-{k}") };
                 let folder = base.join(&order);
                 match std::fs::create_dir(&folder) {
-                    Ok(()) => return Ok((order, folder.join(format!("{stamp}-scan.raw")))),
+                    Ok(()) => { let raw = folder.join(format!("{order}.raw")); return Ok((order, raw)); }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(io(e)),
                 }
@@ -169,7 +168,8 @@ impl Settings {
         std::fs::create_dir(&folder).map_err(io)?;
         data.insert("next_order".into(), Value::from(n + 1));
         self.save(&data)?;
-        Ok((order, folder.join(format!("{stamp}-scan.raw"))))
+        let raw = folder.join(format!("{order}.raw"));
+        Ok((order, raw))
     }
 
     /// Another module's value in settings.json (the telemetry choice).
@@ -209,7 +209,7 @@ mod tests {
         let (id, raw) = s.new_order(None).unwrap();
         assert_eq!(id, "000008");
         assert_eq!(raw.parent().unwrap(), work.join("000008"));
-        assert!(raw.file_name().unwrap().to_string_lossy().ends_with("-scan.raw"));
+        assert_eq!(raw, work.join("000008").join("000008.raw"));
         assert!(work.join("000008").is_dir());
         assert_eq!(s.next_order(), "000009");
         // the stored counter wins when it is ahead of the folders
