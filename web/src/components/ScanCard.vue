@@ -292,7 +292,7 @@ const grid3 = cells + ' min-[761px]:grid-cols-3';
       <InfoTip :tip="stripTip" label="About strips" place="left" />
     </div>
     <div v-if="scanning && previewSrc" class="mt-3.5 overflow-hidden border-2 border-ink bg-ink p-2.5">
-      <LatestImg :src="previewSrc" alt="Live scan preview" class="ml-auto block max-h-44 w-auto max-w-full" />
+      <LatestImg :src="previewSrc" alt="Live scan preview" class="mx-auto block max-h-44 w-auto max-w-full" />
     </div>
     <ProgressBar :show="prog.show" :value="prog.value" :max="prog.max" :label="prog.label" />
     <LogBox :lines="lines" />
