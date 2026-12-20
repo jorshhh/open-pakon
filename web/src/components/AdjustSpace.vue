@@ -37,6 +37,8 @@ const KEY_GROUPS = [
     { keys: ['E'], what: 'Lighter' }, { keys: ['R'], what: 'Darker' },
     { keys: ['D'], what: 'Less contrast' }, { keys: ['F'], what: 'More contrast' },
     { keys: ['C'], what: 'Less saturation' }, { keys: ['V'], what: 'More saturation' },
+    { keys: ['T'], what: 'Lift blacks' }, { keys: ['Y'], what: 'Deeper blacks' },
+    { keys: ['G'], what: 'Dim whites' }, { keys: ['H'], what: 'Brighter whites' },
   ] },
   { name: 'Edit', hints: [
     { keys: ['['], what: 'Turn left' }, { keys: [']'], what: 'Turn right' },
@@ -234,6 +236,8 @@ const ROWS: { k: Slider; name: string; lo?: string; hi?: string; less: string; m
   { k: 'dn', name: 'Density', less: 'Lighter', more: 'Darker', max: 20 },
   { k: 'ct', name: 'Contrast', less: 'Less contrast', more: 'More contrast', max: 20 },
   { k: 'sat', name: 'Saturation', less: 'Less saturation', more: 'More saturation', max: 5 },
+  { k: 'bk', name: 'Black', less: 'Lift blacks', more: 'Deeper blacks', max: 20 },
+  { k: 'wt', name: 'White', less: 'Dim whites', more: 'Brighter whites', max: 20 },
 ];
 // the selection's value, or null when the frames differ
 function value(k: Slider): number | null {
@@ -309,6 +313,7 @@ function pasteEdits(all: boolean) {
 const SLIDER_KEYS: Record<string, [Slider, number]> = {
   q: ['cr', -1], w: ['cr', 1], a: ['mg', -1], s: ['mg', 1], z: ['yb', -1], x: ['yb', 1],
   e: ['dn', -1], r: ['dn', 1], d: ['ct', -1], f: ['ct', 1], c: ['sat', -1], v: ['sat', 1],
+  t: ['bk', -1], y: ['bk', 1], g: ['wt', -1], h: ['wt', 1],
 };
 
 // keyboard: ← → previous / next frame, ⌘/Ctrl-A every frame, the rest above
@@ -469,7 +474,7 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
           </label>
         </div>
       <aside aria-label="Adjustments" class="grid min-h-0 flex-1 content-start border-2 border-ink bg-paper p-3"
-             :style="{ gridTemplateRows: 'auto repeat(6, minmax(1.25rem, 2.25rem)) auto', rowGap: 'clamp(3px, 1.2vh, 12px)' }">
+             :style="{ gridTemplateRows: 'auto repeat(8, minmax(1.25rem, 2.25rem)) auto', rowGap: 'clamp(3px, 1.2vh, 12px)' }">
         <div class="flex items-center justify-between">
           <span class="flex items-center gap-2">
             <h3 class="font-display text-heading font-bold uppercase">{{ panelTitle }}</h3>

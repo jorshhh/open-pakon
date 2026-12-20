@@ -202,6 +202,11 @@ pub struct Adjust {
     pub sharpness: i32,
     pub saturation: i32,
     pub tone: Tone,
+    /// Levels after the render, in clicks of 1 % (−20..20): black + clips
+    /// the shadows to black, − lifts black to grey; white + clips the
+    /// highlights to white, − dims white.
+    pub black: i32,
+    pub white: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Deserialize, serde::Serialize)]
@@ -226,6 +231,9 @@ impl Tone {
     }
 }
 
+/// The levels' range in clicks either way.
+pub const LEVELS_MAX: i32 = 20;
+
 impl Adjust {
     /// Clamp to the slider ranges; `None` when nothing changes
     /// (`clean_adjust`).
@@ -240,8 +248,26 @@ impl Adjust {
             sharpness: c(self.sharpness),
             saturation: self.saturation.clamp(-5, 5),
             tone: self.tone,
+            black: self.black.clamp(-LEVELS_MAX, LEVELS_MAX),
+            white: self.white.clamp(-LEVELS_MAX, LEVELS_MAX),
         };
         (a != Adjust::default()).then_some(a)
+    }
+
+    /// The same without the levels (what the colour engines see).
+    pub fn without_levels(self) -> Option<Adjust> {
+        Adjust { black: 0, white: 0, ..self }.clean()
+    }
+
+    /// The levels as an sRGB-encoded mapping, `v -> out` on 0..1; None for none.
+    pub fn levels(&self) -> Option<impl Fn(f32) -> f32> {
+        if self.black == 0 && self.white == 0 {
+            return None;
+        }
+        let pc = |k: i32| k.clamp(-LEVELS_MAX, LEVELS_MAX) as f32 * 0.01;
+        let (ib, ob) = if self.black > 0 { (pc(self.black), 0.0) } else { (0.0, -pc(self.black)) };
+        let (iw, ow) = if self.white > 0 { (1.0 - pc(self.white), 1.0) } else { (1.0, 1.0 + pc(self.white)) };
+        Some(move |v: f32| ob + ((v - ib) / (iw - ib)).clamp(0.0, 1.0) * (ow - ob))
     }
 
     /// Contrast slope, the C's `1000 + contrast / 2`, 0 for none.
@@ -689,6 +715,17 @@ pub fn to_grey(rgb: ArrayView3<u16>) -> Array2<u16> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn levels() {
+        assert!(Adjust::default().levels().is_none());
+        let f = Adjust { black: 10, white: 10, ..Default::default() }.levels().unwrap();
+        assert_eq!((f(0.1), f(0.9), f(0.5)), (0.0, 1.0, 0.5));
+        let f = Adjust { black: -10, white: -10, ..Default::default() }.levels().unwrap();
+        assert!((f(0.0) - 0.1).abs() < 1e-6 && (f(1.0) - 0.9).abs() < 1e-6);
+        assert_eq!(Adjust { black: 5, ..Default::default() }.without_levels(), None);
+    }
+
     use super::*;
 
     #[test]

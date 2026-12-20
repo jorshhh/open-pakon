@@ -4,14 +4,14 @@
 // In slider clicks (0 = none): colour pairs (+ = red / green / blue),
 // density (+ = darker, a minilab's D), contrast, saturation; rot = degrees
 // clockwise, then the flips. Sharpening is the roll's (Adjust's menu).
-export interface Edit { cr: number; mg: number; yb: number; dn: number; ct: number; sat: number; rot: number; fh: boolean; fv: boolean }
-export const noEdit = (): Edit => ({ cr: 0, mg: 0, yb: 0, dn: 0, ct: 0, sat: 0, rot: 0, fh: false, fv: false });
+export interface Edit { cr: number; mg: number; yb: number; dn: number; ct: number; sat: number; bk: number; wt: number; rot: number; fh: boolean; fv: boolean }
+export const noEdit = (): Edit => ({ cr: 0, mg: 0, yb: 0, dn: 0, ct: 0, sat: 0, bk: 0, wt: 0, rot: 0, fh: false, fv: false });
 
 // TLX units per click (Config/ColorCorrection/defaults.ini): 25 for the
 // colour offsets, brightness and contrast, saturation in its own −5..5
-// steps. Density is TLX brightness the other way round.
-const UNIT = { cr: 25, mg: 25, yb: 25, dn: -25, ct: 25, sat: 1 } as const;
-const KEY = { cr: 'red', mg: 'green', yb: 'blue', dn: 'brightness', ct: 'contrast', sat: 'saturation' } as const;
+// steps, black and white points in 1 % steps. Density is TLX brightness the other way round.
+const UNIT = { cr: 25, mg: 25, yb: 25, dn: -25, ct: 25, sat: 1, bk: 1, wt: 1 } as const;
+const KEY = { cr: 'red', mg: 'green', yb: 'blue', dn: 'brightness', ct: 'contrast', sat: 'saturation', bk: 'black', wt: 'white' } as const;
 export type Slider = keyof typeof UNIT;
 const SLIDERS = Object.keys(UNIT) as Slider[];
 
