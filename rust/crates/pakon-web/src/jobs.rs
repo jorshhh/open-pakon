@@ -612,7 +612,20 @@ fn save_format_of(fmt: &str) -> Option<(&'static str, &'static str, &'static str
     }
 }
 
-fn save_frames(env: &pakon_roll::Env, out: &Path, frames: &[FrameFiles], fmt: &str, progress: Progress) -> Result<Value, String> {
+/// The photo details the page sends with a save: `{"camera", "film",
+/// "dates": {"<frame index>": "YYYY-MM-DD"}}`, for one frame.
+fn photo_info(v: &Value, index: usize) -> pakon_image::meta::PhotoInfo {
+    let s = |x: &Value| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let camera = s(&v["camera"]);
+    pakon_image::meta::PhotoInfo {
+        date: s(&v["dates"][index.to_string()]),
+        make: camera.as_deref().and_then(|c| c.split_whitespace().next()).map(str::to_string),
+        model: camera,
+        film: s(&v["film"]),
+    }
+}
+
+fn save_frames(env: &pakon_roll::Env, out: &Path, frames: &[FrameFiles], fmt: &str, info: &Value, progress: Progress) -> Result<Value, String> {
     let io = |e: std::io::Error| e.to_string();
     if fmt == "contact" {
         progress("Making the contact sheet", 0.1);
@@ -647,7 +660,12 @@ fn save_frames(env: &pakon_roll::Env, out: &Path, frames: &[FrameFiles], fmt: &s
             "tiff" => &f.tiff,
             _ => &f.raw_tiff,
         };
-        std::fs::copy(from, to).map_err(io)?;
+        let pi = photo_info(info, f.index);
+        if pi.is_empty() || !matches!(fmt, "jpeg" | "tiff") {
+            std::fs::copy(from, to).map_err(io)?;
+        } else {
+            pakon_image::meta::copy_with_info(from, &to, &pi)?;
+        }
     }
     progress("Saved", 1.0);
     Ok(json!({"folder": folder.to_string_lossy(), "count": n, "what": what}))
@@ -673,12 +691,13 @@ pub async fn api_save(State(app): State<Arc<App>>, body: Bytes) -> Response {
     };
     let (env, out) = (app.env(), app.settings.export_dir(&raw));
     let job_fmt = fmt.clone();
+    let info = f.get("info").cloned().unwrap_or(Value::Null);
     run_job(
         app,
         "save",
         "export",
         true,
-        move |progress| save_frames(&env, &out, &frames, &job_fmt, progress),
+        move |progress| save_frames(&env, &out, &frames, &job_fmt, &info, progress),
         move |_, result: Value| {
             let stats = json!({"format": fmt, "frames": result["count"]});
             let mut event = result;

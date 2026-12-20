@@ -20,6 +20,7 @@ pub mod film;
 pub mod flat;
 pub mod framing;
 pub mod nra;
+pub mod meta;
 pub mod output;
 pub mod psi24;
 pub mod ice;
