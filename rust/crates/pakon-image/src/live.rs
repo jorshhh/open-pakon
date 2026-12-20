@@ -4,7 +4,7 @@
 //! over the first 16 rows, extracts downsampled pixels (`LIVE_TARGET_H`),
 //! co-registers R/G/B with `decode::trilinear_leads`, applies per-column
 //! flat-fielding on the sampled pixels only, and keeps the newest
-//! `LIVE_MAX_COLS` columns in a ring buffer for fast snapshot JPEG rendering.
+//! [`LIVE_MAX_COLS`] columns (or the config's `max_cols`) in a ring buffer for fast snapshot JPEG rendering.
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
@@ -17,8 +17,9 @@ use crate::{decode, fallback, output, stats, RAW_BLACK};
 /// Target vertical height (in pixels) of the horizontal live preview strip.
 pub const LIVE_TARGET_H: usize = 200;
 
-/// Maximum number of columns retained in the rolling ring buffer.
-pub const LIVE_MAX_COLS: usize = 900;
+/// Columns kept in the rolling ring buffer: 12 times the strip's height, so
+/// it fills a wide window's preview box (the page trims the oldest on the left).
+pub const LIVE_MAX_COLS: usize = 12 * LIVE_TARGET_H;
 
 /// Minimum bytes buffered before attempting layout auto-detection.
 const AUTO_DETECT_MIN_BYTES: usize = 400 * 1024;
@@ -32,6 +33,8 @@ pub struct LiveConfig {
     pub grey: bool,
     pub flat_dark: Vec<[f32; 3]>,
     pub flat_gain: Vec<[f32; 3]>,
+    /// Columns kept; 0 = [`LIVE_MAX_COLS`].
+    pub max_cols: usize,
 }
 
 fn cached_c41_lut() -> &'static [f32] {
@@ -61,6 +64,7 @@ pub struct LiveStrip {
     spare_row: Option<Vec<u16>>,
     reg_row_idx: usize,
     ring: Vec<u16>,
+    max_cols: usize,
     head: usize,
     filled: usize,
     seq: u64,
@@ -85,6 +89,7 @@ impl LiveStrip {
             spare_row: None,
             reg_row_idx: 0,
             ring: Vec::new(),
+            max_cols: LIVE_MAX_COLS,
             head: 0,
             filled: 0,
             seq: 0,
@@ -124,7 +129,8 @@ impl LiveStrip {
         self.lag = lag;
         self.max_lag = max_lag;
         self.row_history = VecDeque::with_capacity(max_lag + 1);
-        self.ring = vec![0u16; LIVE_MAX_COLS * h * 3];
+        self.max_cols = if self.cfg.max_cols > 0 { self.cfg.max_cols } else { LIVE_MAX_COLS };
+        self.ring = vec![0u16; self.max_cols * h * 3];
         self.head = 0;
         self.filled = 0;
         self.reg_row_idx = 0;
@@ -248,8 +254,8 @@ impl LiveStrip {
                             self.ring[slot_off + px_y * 3 + c] = v;
                         }
                     }
-                    self.head = (self.head + 1) % LIVE_MAX_COLS;
-                    if self.filled < LIVE_MAX_COLS {
+                    self.head = (self.head + 1) % self.max_cols;
+                    if self.filled < self.max_cols {
                         self.filled += 1;
                     }
                     self.seq += 1;
@@ -271,11 +277,11 @@ impl LiveStrip {
         let h = self.h;
         let n_cols = self.filled;
         let stride_px = h * 3;
-        let start = if self.filled < LIVE_MAX_COLS { 0 } else { self.head };
+        let start = if self.filled < self.max_cols { 0 } else { self.head };
         let mut out = vec![0u16; h * n_cols * 3];
 
         for x in 0..n_cols {
-            let slot = (start + x) % LIVE_MAX_COLS;
+            let slot = (start + x) % self.max_cols;
             let col = &self.ring[slot * stride_px..(slot + 1) * stride_px];
             for y in 0..h {
                 let px_y = h - 1 - y;
@@ -364,6 +370,7 @@ mod tests {
             grey: false,
             flat_dark,
             flat_gain,
+            max_cols: 0,
         });
         assert_eq!(strip.ds, 10);
         assert_eq!(strip.h, 200);
@@ -434,6 +441,7 @@ mod tests {
             grey: false,
             flat_dark: Vec::new(),
             flat_gain: Vec::new(),
+            max_cols: 900,
         });
 
         let mut raw_row = vec![0u16; row_samples];
@@ -467,7 +475,7 @@ mod tests {
         // Registered rows = 9060 - 16 = 9044 (indices 0..=9043). Step 10 gives 905 cols (0, 10, ..., 9040).
         assert_eq!(strip.seq(), 905);
         let (h, cols, data) = strip.snapshot_u16().unwrap();
-        assert_eq!((h, cols), (200, LIVE_MAX_COLS));
+        assert_eq!((h, cols), (200, 900));
         assert_eq!(width / strip.ds, h);
 
         // Oldest column (x = 0) should be col 5 (reg_row 50 -> raw row 50 -> val = 100),
