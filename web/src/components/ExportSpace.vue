@@ -65,6 +65,8 @@ const selDate = computed<string>({
   },
   set: v => { for (const i of sel.value) details.dates[i] = v; },
 });
+// every frame takes the selection's date
+function syncDates() { const d = selDate.value; for (const f of exported.frames) details.dates[f.index] = d; }
 const short = (d?: string) => (d ? d.replace(/^(\d{4})-(\d\d)-(\d\d)$/, '$3.$2.$1').slice(0, 10) : '');
 
 // The page fits the window, as Adjust does: frames and panel down to the bar.
@@ -85,11 +87,11 @@ onBeforeUnmount(() => window.removeEventListener('resize', measure));
 const picked = ref<string[]>((store.get('pakon-save-formats') ?? 'jpeg').split(',').filter(f => formats.some(x => x.fmt === f)));
 watch(picked, v => store.set('pakon-save-formats', v.join(',')));
 
-async function saveOne(fmt: string, info: object, k: number, of: number): Promise<string | null> {
-  let done: string | null = null;
+async function saveOne(fmt: string, info: object, k: number, of: number): Promise<boolean> {
+  let done = false;
   await postSSE('/api/save', { fmt, info }, ev => {
     if (ev.type === 'progress') prog.value = { show: true, value: (k + ev.pct) / of, label: ev.step };
-    else if (ev.type === 'done') done = ev.count === 1 && ev.file ? `the ${ev.what}` : `${ev.count} ${ev.what}`;
+    else if (ev.type === 'done') done = true;
     else if (ev.type === 'error') result.value = msg(ev.message, 'err');
   });
   return done;
@@ -104,16 +106,12 @@ async function save() {
   savedPath.value = '';
   prog.value = { show: true, value: 0, label: 'Starting…' };
   const info = { camera: details.camera, film: details.film, dates: details.dates };
-  const saved: string[] = [];
-  for (const [k, f] of fmts.entries()) {
-    const what = await saveOne(f, info, k, fmts.length);
-    if (!what) break;
-    saved.push(what);
-  }
+  let ok = true;
+  for (const [k, f] of fmts.entries()) if (!(ok = await saveOne(f, info, k, fmts.length))) break;
   prog.value.show = false;        // the message says it
-  if (saved.length === fmts.length) {
+  if (ok) {
     savedPath.value = exported.folder;
-    result.value = msg(`Saved ${saved.join(', ')}`, 'ok', exported.folder);
+    result.value = msg('Saved', 'ok', exported.folder);
   }
   saving.value = false;
   setBusy('export', false);
@@ -165,6 +163,7 @@ async function save() {
           <label class="flex items-center justify-between gap-2">Date
             <input v-model="selDate" type="date" class="h-8! w-44" :disabled="!sel.length" aria-label="Date of the selected frames">
           </label>
+          <Btn variant="ghost" class="py-1!" :disabled="!selDate" title="This date on every frame" @click="syncDates">Same date on all</Btn>
         </div>
 
         <div class="grid gap-2 border-2 border-ink bg-paper p-3">
