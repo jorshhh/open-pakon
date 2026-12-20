@@ -362,3 +362,71 @@ fn ignored_lamp_fault_waits_for_a_steady_cold_lamp() {
     assert_eq!(seen.len(), 3 + cmd::LAMP_STEADY_READS, "goes on only after the steady reads");
     assert!(sim.replies[&(1, 0x20)].is_empty());
 }
+
+#[test]
+fn live_tap_skips_held_open_gate_and_receives_lead_plus_film_in_order() {
+    use pakon_proto::script::Line;
+    use pakon_scan::{replay, scan::{self, LiveTap, WHITE_FRAC_CODE_PCT, WHITE_THRESH_CODE}};
+    use std::sync::{atomic::AtomicBool, Arc};
+
+    struct RecordTap {
+        bytes: Vec<u8>,
+        pushes: usize,
+    }
+    impl LiveTap for RecordTap {
+        fn push(&mut self, b: &[u8]) {
+            self.bytes.extend_from_slice(b);
+            self.pushes += 1;
+        }
+    }
+
+    let chunk = pakon_scan::calib::CHUNK;
+    let row = chunk / 5; // 5 rows/chunk; LEAD_ROWS = 200 -> 40 chunks
+
+    // 1. Only open-gate chunks before stop: LiveTap receives zero bytes.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut sim = Sim { stop_when_empty: Some(stop.clone()), ..Default::default() };
+    sim.images.extend((0..100).map(|_| image_chunk(60000)));
+    let mut tap = RecordTap { bytes: Vec::new(), pushes: 0 };
+    let mut img = Vec::new();
+    let s = scan::scan_loop_with_tap(&mut sim, &f135_state(), &mut img, row, T, 0, (WHITE_THRESH_CODE, WHITE_FRAC_CODE_PCT), &stop, &mut pakon_proto::dx::Roll::new(), None, &mut tap, &mut |_| {});
+    assert!(!s.film_seen);
+    assert_eq!(tap.pushes, 0);
+    assert!(tap.bytes.is_empty());
+
+    // 2. Open gate (300 chunks) followed by distinct film chunks and tail:
+    //    LiveTap receives Lead (40 chunks of 60000) + leader + film + tail in exact order.
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut sim = Sim { stop_when_empty: Some(stop.clone()), ..Default::default() };
+    sim.images.extend((0..300).map(|_| image_chunk(60000)));
+    let film_seq: Vec<Vec<u8>> = (0..5).map(|i| image_chunk(12000 + i * 500)).collect();
+    sim.images.extend(film_seq.iter().cloned());
+    sim.images.extend((0..24).map(|_| image_chunk(60000)));
+    let mut tap = RecordTap { bytes: Vec::new(), pushes: 0 };
+    let mut img = Vec::new();
+    let s = scan::scan_loop_with_tap(&mut sim, &f135_state(), &mut img, row, T, 0, (WHITE_THRESH_CODE, WHITE_FRAC_CODE_PCT), &stop, &mut pakon_proto::dx::Roll::new(), None, &mut tap, &mut |_| {});
+    assert!(s.film_seen);
+    assert_eq!(tap.bytes, img, "tap bytes must exactly match written Lead + film + tail bytes");
+    assert_eq!(tap.bytes.len(), (40 + 5 + 24) * chunk);
+
+    // 3. replay_scan_with_tap: ignores reads before motor start, forwards armed + drain reads.
+    let mut sim = Sim::default();
+    let cal_chunk = image_chunk(11111);
+    let film_chunk = image_chunk(22222);
+    let drain_chunk = image_chunk(33333);
+    sim.images.push_back(cal_chunk.clone());
+    sim.images.push_back(film_chunk.clone());
+    sim.images.push_back(drain_chunk.clone());
+    let lines = vec![
+        Line::Image(chunk),                    // calibration read before motor start
+        Line::Out(vec![4, 3, 0x24, 0, 0xA0]),  // motor start
+        Line::Image(chunk),                    // armed read
+    ];
+    let mut tap = RecordTap { bytes: Vec::new(), pushes: 0 };
+    let mut img = Vec::new();
+    replay::replay_scan_with_tap(&mut sim, &lines, &mut img, T, false, true, &AtomicBool::new(false), &mut tap, &mut |_| {}).unwrap();
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&film_chunk);
+    expected.extend_from_slice(&drain_chunk);
+    assert_eq!(tap.bytes, expected);
+}

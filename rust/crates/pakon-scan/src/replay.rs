@@ -19,9 +19,12 @@ use pakon_usb::device::Control;
 use crate::calib::IMG_TIMEOUT;
 use crate::cmd;
 use crate::link::Link;
-use crate::scan::{chunk_has_film, chunk_is_white, WHITE_FRAC_PCT, WHITE_THRESH};
+use crate::scan::{chunk_has_film, chunk_is_white, LiveTap, WHITE_FRAC_PCT, WHITE_THRESH};
 use crate::session::Out;
 use crate::ScanError;
+
+struct NoopTap;
+impl LiveTap for NoopTap {}
 
 const TRAIL_WHITE: u32 = 24;
 const MAX_READ: usize = 65536;
@@ -110,6 +113,22 @@ pub fn replay_teardown(link: &mut dyn Link, lines: &[Line], timeout: Duration, s
 /// Replay `lines` (checked first), writing image reads to `img`.
 #[allow(clippy::too_many_arguments)]
 pub fn replay_scan(link: &mut dyn Link, lines: &[Line], img: &mut dyn Write, timeout: Duration, autostop: bool, drain: bool, stop: &AtomicBool, out: Out) -> Result<ReplayStats, ScanError> {
+    replay_scan_with_tap(link, lines, img, timeout, autostop, drain, stop, &mut NoopTap, out)
+}
+
+/// [`replay_scan`] forwarding post-motor-start and drained image bytes to `tap`.
+#[allow(clippy::too_many_arguments)]
+pub fn replay_scan_with_tap(
+    link: &mut dyn Link,
+    lines: &[Line],
+    img: &mut dyn Write,
+    timeout: Duration,
+    autostop: bool,
+    drain: bool,
+    stop: &AtomicBool,
+    tap: &mut dyn LiveTap,
+    out: Out,
+) -> Result<ReplayStats, ScanError> {
     check_script(lines)?;
     let mut st = ReplayStats::default();
     let mut buf = vec![0u8; MAX_READ];
@@ -126,9 +145,11 @@ pub fn replay_scan(link: &mut dyn Link, lines: &[Line], img: &mut dyn Write, tim
         }
         match l {
             Line::Out(b) => {
-                if autostop && !armed && is_motor_start(b) {
+                if !armed && is_motor_start(b) {
                     armed = true;
-                    out(&format!("  [autostop] motor started at read {} -> arming end-of-roll", st.reads));
+                    if autostop {
+                        out(&format!("  [autostop] motor started at read {} -> arming end-of-roll", st.reads));
+                    }
                 }
                 if send_raw(link, b, timeout).is_err() {
                     st.errors += 1;
@@ -144,6 +165,9 @@ pub fn replay_scan(link: &mut dyn Link, lines: &[Line], img: &mut dyn Write, tim
                         st.errors += 1;
                     }
                     st.bytes += got as u64;
+                    if armed {
+                        tap.push(&buf[..got]);
+                    }
                 }
                 if !matches!(r, Ok(_) | Err(ScanError::Timeout)) {
                     st.errors += 1;
@@ -199,6 +223,7 @@ pub fn replay_scan(link: &mut dyn Link, lines: &[Line], img: &mut dyn Write, tim
             if got > 0 {
                 let _ = img.write_all(&chunk[..got]);
                 st.bytes += got as u64;
+                tap.push(&chunk[..got]);
             }
             st.reads += 1;
             if got == 0 {
