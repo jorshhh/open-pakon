@@ -304,7 +304,7 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); window.rem
       <div class="grid gap-2 border-2 border-ink bg-paper p-3 font-mono text-body font-semibold">
         <div class="flex items-center justify-between">
           <h3 class="font-display text-heading font-bold uppercase">Box</h3>
-          <InfoTip label="About width" tip="Full frame is 36 mm. Size all gives every box, and new ones, the selected box's width. Picking a format resets it." place="left" />
+          <InfoTip label="About width" tip="Full frame is 36 mm. Apply gives every box, and new ones, the selected box's width. Picking a format resets it." place="left" />
         </div>
         <label class="flex items-center justify-between gap-2">Format
           <select v-model="format" class="w-36" aria-label="Picture format" @change="formatChanged">
@@ -320,7 +320,7 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); window.rem
             <span class="text-muted">mm</span>
           </span>
         </label>
-        <Btn variant="ghost" class="py-1!" title="Every box this width" :disabled="!roll.crops.length" @click="sizeAll">Size all</Btn>
+        <Btn variant="ghost" class="py-1!" title="Every box this width" :disabled="!roll.crops.length" @click="sizeAll">Apply size to all boxes</Btn>
       </div>
 
       <div class="grid gap-2 border-2 border-ink bg-paper p-3">
