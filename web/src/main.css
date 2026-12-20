@@ -41,11 +41,11 @@
   html { scrollbar-gutter: stable; }
   body { @apply min-h-screen bg-paper px-6 pt-4 pb-28 font-sans text-body text-ink; }
 
-  select, input[type="text"], input[type="number"], input[type="datetime-local"] {
+  select, input[type="text"], input[type="number"], input[type="date"] {
     @apply border-2 border-ink bg-surface px-2 py-1.5 font-mono text-body text-ink;
   }
   /* as tall as a button beside it; a chunky arrow instead of the system's */
-  select, input[type="text"], input[type="number"], input[type="datetime-local"] { @apply h-10; }
+  select, input[type="text"], input[type="number"], input[type="date"] { @apply h-10; }
   select {
     @apply cursor-pointer appearance-none pr-9;
     background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%231a1918' stroke-width='3.5' stroke-linecap='square'%3E%3Cpath d='m5 9 7 7 7-7'/%3E%3C/svg%3E");
