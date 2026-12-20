@@ -269,9 +269,9 @@ missing required field answers 422.
 | `/api/adjust/{n}` | GET | Frame `n`'s preview (JPEG), its long side at `px` or under, with the edits in the query: `red`, `green`, `blue`, `brightness`, `contrast`, `saturation` (TLX units), `rotate` (degrees clockwise), `flip_h`, `flip_v`, and the roll's `sharpen` (`off`, `low`, `medium`, `high`; the page sends none: its previews are for colour) |
 | `/api/export_frames` | POST, stream | Exports the confirmed crops at full resolution, each with its edits (`edits`, one object per box, the preview's keys), the roll's `sharpen` and `ice`, and `color_engine` |
 | `/api/frames` | GET | The exported frames, and `details` (the sidecar's, dates by frame number) |
-| `/api/details` | POST | Keeps Export's `film`, `date`, `per_frame` and `dates` (by frame number) in the sidecar |
+| `/api/details` | POST | Keeps Export's `film`, `notes`, `date`, `per_frame` and `dates` (by frame number) in the sidecar |
 | `/api/frames/{n}/thumb` | GET | One frame's thumbnail |
-| `/api/save` | POST, stream | Saves a format (raw negative TIFF, TIFF, JPEG, Pakon RAW, contact sheet) into the order folder; optional `info` (`camera`, `film`, `dates` by frame number) is written into the JPEGs' EXIF and the TIFFs' tags (`pakon_image::meta`) |
+| `/api/save` | POST, stream | Saves a format (raw negative TIFF, TIFF, JPEG, Pakon RAW, contact sheet) into the order folder; optional `info` (`camera`, `lens`, `film`, `notes`, `dates` by frame number) is written into the JPEGs' EXIF and the TIFFs' tags (`pakon_image::meta`) |
 | `/api/reveal` | POST | Shows a file in the system file manager |
 | `/api/app/focus` | POST | Brings the window to the front (a second launch calls it) |
 | `/api/update/open` | POST | Installs the newer release in place (Sparkle on macOS, WinSparkle on Windows, when the release has the platform's feed), else opens its page |
@@ -365,7 +365,7 @@ one section per kind (`pakon-sidecar`):
 | `dx` | Film product code read during the scan | at the scan |
 | `strips` | Strip mode: each strip's rows and DX codes | at the scan |
 | `crops` | Confirmed crops, their Adjust edits, the colour engine | at export |
-| `details` | Export's photo details: `film`, the roll's `date`, `per_frame`, and `dates` as `[{"at": <box centre row>, "date": "YYYY-MM-DD"}]` (kept by where the picture sits, so adding or removing boxes leaves them on their pictures) | as they are edited in Export |
+| `details` | Export's photo details: `film`, `notes`, the roll's `date`, `per_frame`, and `dates` as `[{"at": <box centre row>, "date": "YYYY-MM-DD"}]` (kept by where the picture sits, so adding or removing boxes leaves them on their pictures) | as they are edited in Export |
 
 Rules:
 

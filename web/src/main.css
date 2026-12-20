@@ -41,7 +41,7 @@
   html { scrollbar-gutter: stable; }
   body { @apply min-h-screen bg-paper px-6 pt-4 pb-28 font-sans text-body text-ink; }
 
-  select, input[type="text"], input[type="number"], input[type="date"] {
+  select, input[type="text"], input[type="number"], input[type="date"], textarea {
     @apply border-2 border-ink bg-surface px-2 py-1.5 font-mono text-body text-ink;
   }
   /* as tall as a button beside it; a chunky arrow instead of the system's */

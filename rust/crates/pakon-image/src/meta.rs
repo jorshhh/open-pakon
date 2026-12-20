@@ -1,5 +1,5 @@
-//! Photo details set at save time: the date taken, the camera and the film's
-//! name, written into a saved JPEG's EXIF or a saved TIFF's tags. The tags
+//! Photo details set at save time: the date taken, the camera, the lens, the
+//! film's name and notes, written into a saved JPEG's EXIF or a saved TIFF's tags. The tags
 //! already there (the film's ISO, the XMP packet) are kept.
 
 use crate::film::escape;
@@ -15,16 +15,21 @@ pub struct PhotoInfo {
     pub model: Option<String>,
     /// The film's name, in place of the one read from the DX code.
     pub film: Option<String>,
+    pub lens: Option<String>,
+    /// Free text, as EXIF's UserComment.
+    pub notes: Option<String>,
 }
 
 impl PhotoInfo {
     pub fn is_empty(&self) -> bool {
-        [&self.date, &self.make, &self.model, &self.film].iter().all(|v| v.as_deref().is_none_or(|s| s.trim().is_empty()))
+        [&self.date, &self.make, &self.model, &self.film, &self.lens, &self.notes].iter().all(|v| v.as_deref().is_none_or(|s| s.trim().is_empty()))
     }
 }
 
 const EXIF_IFD: u16 = 0x8769;
 const XMP: u16 = 700;
+const LENS_MODEL: u16 = 0xA434;
+const USER_COMMENT: u16 = 0x9286;
 
 /// The page's date as EXIF's `YYYY:MM:DD HH:MM:SS`, or None if it is not one.
 pub fn exif_date(s: &str) -> Option<String> {
@@ -55,7 +60,8 @@ fn ascii(s: &str) -> Vec<u8> {
 
 fn set(tags: &mut Vec<Tag>, tag: u16, ty: u16, v: Vec<u8>) {
     tags.retain(|t| t.0 != tag);
-    let count = if ty == 2 { v.len() as u32 } else { 1 };
+    // ASCII and UNDEFINED count bytes
+    let count = if ty == 2 || ty == 7 { v.len() as u32 } else { 1 };
     tags.push((tag, ty, count, v));
 }
 
@@ -86,6 +92,15 @@ fn apply(ifd0: &mut Vec<Tag>, exif: &mut Vec<Tag>, info: &PhotoInfo) {
         set(ifd0, 306, 2, ascii(&d));
         set(exif, 0x9003, 2, ascii(&d));
         set(exif, 0x9004, 2, ascii(&d));
+    }
+    if let Some(l) = some(&info.lens) {
+        set(exif, LENS_MODEL, 2, ascii(&l));
+    }
+    if let Some(n) = some(&info.notes) {
+        // UTF-16 in the file's (little-endian) byte order, so any text fits
+        let mut v = b"UNICODE\0".to_vec();
+        v.extend(n.encode_utf16().flat_map(u16::to_le_bytes));
+        set(exif, USER_COMMENT, 7, v);
     }
 }
 
@@ -233,7 +248,7 @@ mod tests {
         Film { name: Some("Kodak Gold 200".into()), iso: 200, product: 1, generation: 1 }
     }
     fn info() -> PhotoInfo {
-        PhotoInfo { date: Some("1998-07-04".into()), make: Some("Nikon".into()), model: Some("FM2".into()), film: None }
+        PhotoInfo { date: Some("1998-07-04".into()), make: Some("Nikon".into()), model: Some("FM2".into()), film: None, lens: Some("Nikkor 50mm f/1.4".into()), notes: Some("Día de playa".into()) }
     }
 
     #[test]
@@ -254,6 +269,10 @@ mod tests {
         assert_eq!(text(&ifd0, 271).as_deref(), Some("Nikon"));
         assert_eq!(text(&ifd0, 272).as_deref(), Some("FM2"));
         assert_eq!(text(&exif, 0x9003).as_deref(), Some("1998:07:04 00:00:00"));
+        assert_eq!(text(&exif, LENS_MODEL).as_deref(), Some("Nikkor 50mm f/1.4"));
+        let c = &exif.iter().find(|t| t.0 == USER_COMMENT).unwrap().3;
+        let u: Vec<u16> = c[8..].chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        assert_eq!((&c[..8], String::from_utf16(&u).unwrap().as_str()), (&b"UNICODE\0"[..], "Día de playa"));
         assert_eq!(exif.iter().find(|t| t.0 == 0x8827).map(|t| t.3.clone()), Some(200u16.to_le_bytes().to_vec()));
         assert_eq!(out.windows(6).filter(|w| *w == b"Exif\0\0").count(), 1, "the old EXIF is replaced");
         assert_eq!(&out[out.len() - 2..], &[0xFF, 0xD9]);
