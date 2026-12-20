@@ -48,7 +48,8 @@ async fn routes_without_a_scanner() {
         std::env::set_var("PAKON_UPDATE_CHECK", "0");
         std::env::set_var("PAKON_TELEMETRY", "0");
     }
-    let r = pakon_web::router(App::new(repo()));
+    let app = App::new(repo());
+    let r = pakon_web::router(app.clone());
 
     let (s, st) = call(&r, "GET", "/api/status", None).await;
     assert_eq!(s, StatusCode::OK);
@@ -176,6 +177,80 @@ async fn routes_without_a_scanner() {
         assert!(html.contains("npm run build"));
     }
 
+    test_live_preview_endpoint(&app, &r).await;
+
     let _ = std::fs::remove_dir_all(&work);
     let _ = std::fs::remove_dir_all(&data);
+}
+
+async fn test_live_preview_endpoint(app: &std::sync::Arc<App>, router: &axum::Router) {
+    use std::sync::Arc;
+    use pakon_image::live::LiveConfig;
+    use pakon_web::preview::LivePreviewHandle;
+
+    // 1. Idle: 404
+    let resp = router
+        .clone()
+        .oneshot(Request::builder().method("GET").uri("/api/scan/live-preview").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 2. Active handle with < 2 columns: 404
+    let handle = Arc::new(LivePreviewHandle::new_configured(LiveConfig {
+        row_samples: 8000,
+        ir_lane: true,
+        is_negative: true,
+        grey: false,
+        flat_dark: Vec::new(),
+        flat_gain: Vec::new(),
+    }));
+    app.set_live_preview(handle.clone());
+    assert_eq!(app.live_preview_seq(), 0);
+
+    let resp = router
+        .clone()
+        .oneshot(Request::builder().method("GET").uri("/api/scan/live-preview").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 3. Populate with >= 2 columns of synthetic 8000-sample Base 16 + IR film bytes (30 rows -> 2 cols)
+    let row_samples = 8000usize;
+    let mut row = vec![0u16; row_samples];
+    let mut raw = Vec::with_capacity(30 * row_samples * 2);
+    for r in 0..30usize {
+        for (i, slot) in row.iter_mut().enumerate() {
+            *slot = (((r * 13 + i * 7) % 40000) as u16) & !1;
+        }
+        row[1] |= 1;
+        for &w in &row {
+            raw.extend_from_slice(&w.to_le_bytes());
+        }
+    }
+    for chunk in raw.chunks(20480) {
+        handle.push_bytes(chunk);
+    }
+    assert!(app.live_preview_seq() >= 2);
+
+    let resp = router
+        .clone()
+        .oneshot(Request::builder().method("GET").uri("/api/scan/live-preview").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(resp.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("image/jpeg"));
+    assert_eq!(resp.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(body.len() > 3 && &body[..3] == &[0xFF, 0xD8, 0xFF], "expected JPEG SOI magic");
+
+    // 4. Clearing handle returns to 404
+    app.clear_live_preview();
+    assert_eq!(app.live_preview_seq(), 0);
+    let resp = router
+        .clone()
+        .oneshot(Request::builder().method("GET").uri("/api/scan/live-preview").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

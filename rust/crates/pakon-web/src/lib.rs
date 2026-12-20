@@ -33,6 +33,7 @@ mod jobs;
 mod loads;
 pub mod orders;
 pub mod paths;
+pub mod preview;
 mod scanner;
 mod sse;
 pub mod telemetry;
@@ -147,6 +148,7 @@ pub struct App {
     /// place (POST /api/update/open).
     updater: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     update_seen: Mutex<HashSet<String>>,
+    live_preview: Mutex<Option<Arc<preview::LivePreviewHandle>>>,
 }
 
 impl App {
@@ -170,6 +172,7 @@ impl App {
             picker: Mutex::new(None),
             updater: Mutex::new(None),
             update_seen: Mutex::new(HashSet::new()),
+            live_preview: Mutex::new(None),
         })
     }
 
@@ -223,6 +226,22 @@ impl App {
 
     pub(crate) fn picker(&self) -> Option<Arc<Picker>> {
         self.picker.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_live_preview(&self, handle: Arc<preview::LivePreviewHandle>) {
+        *self.live_preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+    }
+
+    pub fn clear_live_preview(&self) {
+        *self.live_preview.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    pub fn live_preview(&self) -> Option<Arc<preview::LivePreviewHandle>> {
+        self.live_preview.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn live_preview_seq(&self) -> u64 {
+        self.live_preview().map_or(0, |h| h.seq())
     }
 
     /// Once, before serving: clear the temp files of an earlier run (the
@@ -288,6 +307,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/status", get(files::api_status))
         .route("/api/firmware", post(scanner::api_firmware))
         .route("/api/scan", post(scanner::api_scan))
+        .route("/api/scan/live-preview", get(scanner::api_live_preview))
         .route("/api/scan/stop", post(scanner::api_scan_stop))
         .route("/api/eject", post(scanner::api_eject))
         .route("/api/workdir", post(files::api_workdir))

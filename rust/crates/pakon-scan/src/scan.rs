@@ -22,6 +22,27 @@ use crate::link::Link;
 use crate::session::{self, panel, Out};
 use crate::ScanError;
 
+/// What [`LiveTap::configure`] gets once calibrated: the row layout, the
+/// film, and the flat field as the sidecar records it.
+pub struct LiveInfo<'a> {
+    pub row_samples: usize,
+    pub width: usize,
+    pub ir: bool,
+    pub film: Film,
+    /// The `flat` section's JSON ([`calib::flat_json`]).
+    pub flat: &'a str,
+}
+
+/// Receives the image bytes written to the raw as a scan runs (the live preview).
+pub trait LiveTap: Send {
+    fn configure(&mut self, _info: &LiveInfo) {}
+    fn push(&mut self, _bytes: &[u8]) {}
+}
+
+/// A tap that takes nothing.
+pub struct NoopTap;
+impl LiveTap for NoopTap {}
+
 /// End-of-roll thresholds of the replayed OEM scans (open gate ~48900).
 pub const WHITE_THRESH: u16 = 40000;
 pub const WHITE_FRAC_PCT: usize = 60;
@@ -175,13 +196,16 @@ impl Lead {
         let excess = self.buf.len().saturating_sub(self.cap);
         self.buf.drain(..excess - excess % self.row);
     }
-    /// Write what is kept into the raw.
-    fn flush(&mut self, img: &mut dyn Write, s: &mut LoopStats) {
+    /// Write what is kept into the raw, and to `tap` if given.
+    fn flush(&mut self, img: &mut dyn Write, s: &mut LoopStats, tap: Option<&mut dyn LiveTap>) {
         self.trim();
         if img.write_all(&self.buf).is_err() {
             s.errors += 1;
         }
         s.written += self.buf.len() as u64;
+        if let Some(t) = tap {
+            t.push(&self.buf);
+        }
         self.buf.clear();
     }
 }
@@ -211,6 +235,25 @@ pub fn scan_loop(
     stop: &AtomicBool,
     roll: &mut dx::Roll,
     strips: Option<StripMode>,
+    out: Out,
+) -> LoopStats {
+    scan_loop_with_tap(link, st, img, row_bytes, timeout, max_bytes, white, stop, roll, strips, &mut NoopTap, out)
+}
+
+/// [`scan_loop`], the bytes written to the raw also going to `tap`.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_loop_with_tap(
+    link: &mut dyn Link,
+    st: &SetupState,
+    img: &mut dyn Write,
+    row_bytes: usize,
+    timeout: Duration,
+    max_bytes: u64,
+    white: (u16, usize),
+    stop: &AtomicBool,
+    roll: &mut dx::Roll,
+    strips: Option<StripMode>,
+    tap: &mut dyn LiveTap,
     out: Out,
 ) -> LoopStats {
     let mut s = LoopStats::default();
@@ -268,7 +311,7 @@ pub fn scan_loop(
                 if next_strip {
                     strip_start = rows_written(&s);
                 }
-                lead.flush(img, &mut s);
+                lead.flush(img, &mut s, Some(&mut *tap));
                 if next_strip {
                     panel(link, st, PANEL_FEED, timeout, out);
                 }
@@ -281,6 +324,7 @@ pub fn scan_loop(
                     s.errors += 1;
                 }
                 s.written += got as u64;
+                tap.push(chunk);
             }
             // the OEM polls every 1 ms while scanning
             match cmd::service_events(link, st.low, st.scn, timeout, Some(roll)) {
@@ -394,7 +438,7 @@ pub fn scan_loop(
     }
     // no film came: the open gate's tail, so the raw is not empty
     if !s.film_seen {
-        lead.flush(img, &mut s);
+        lead.flush(img, &mut s, None);
     }
     // a strip cut short by Stop, the cap or the stream: keep what came
     if strips.is_some() && in_strip {
@@ -475,10 +519,16 @@ impl Default for ScanOptions {
 /// scan start, the image loop, teardown. Returns whether film
 /// was seen.
 pub fn scan_code(link: &mut dyn Link, eeprom: Eeprom, eeprom_dir: &Path, image: &Path, opt: &ScanOptions, stop: &AtomicBool, out: Out) -> Result<LoopStats, ScanError> {
+    scan_code_with_tap(link, eeprom, eeprom_dir, image, opt, stop, &mut NoopTap, out)
+}
+
+/// [`scan_code`], the calibration and the bytes written to the raw also going to `tap`.
+#[allow(clippy::too_many_arguments)]
+pub fn scan_code_with_tap(link: &mut dyn Link, eeprom: Eeprom, eeprom_dir: &Path, image: &Path, opt: &ScanOptions, stop: &AtomicBool, tap: &mut dyn LiveTap, out: Out) -> Result<LoopStats, ScanError> {
     let s = session::setup_session(link, eeprom, opt.base, opt.ir, opt.timeout, out)?;
     let t = opt.timeout.max(Duration::from_millis(2000));
     let td = Teardown::new(&mut *link, s.st, t);
-    let r = scan_body(&mut *td.link, &s, eeprom_dir, image, opt, stop, out);
+    let r = scan_body(&mut *td.link, &s, eeprom_dir, image, opt, stop, tap, out);
     let fin = td.finish();
     out(&format!("teardown (code-built): {}", if fin.is_ok() { "OK" } else { "FAILED" }));
     panel(link, &s.st, PANEL_IDLE, t, out);
@@ -486,7 +536,8 @@ pub fn scan_code(link: &mut dyn Link, eeprom: Eeprom, eeprom_dir: &Path, image: 
     if stats.film_seen { Ok(stats) } else { Err(ScanError::Proto("no film seen".into())) }
 }
 
-fn scan_body(link: &mut dyn Link, s: &crate::session::Session, eeprom_dir: &Path, image: &Path, opt: &ScanOptions, stop: &AtomicBool, out: Out) -> Result<LoopStats, ScanError> {
+#[allow(clippy::too_many_arguments)]
+fn scan_body(link: &mut dyn Link, s: &crate::session::Session, eeprom_dir: &Path, image: &Path, opt: &ScanOptions, stop: &AtomicBool, tap: &mut dyn LiveTap, out: Out) -> Result<LoopStats, ScanError> {
     let t = opt.timeout.max(Duration::from_millis(2000));
     let (period, offset) = (s.led_period(), s.offset());
     let eb = Base::from_base(opt.base).expect("checked by the session");
@@ -503,7 +554,8 @@ fn scan_body(link: &mut dyn Link, s: &crate::session::Session, eeprom_dir: &Path
     let res = calib::scan_calibrate(link, s, t, eeprom_dir, opt.film, opt.recalibrate, out).inspect_err(|_| out("scan-code: calibration failed"))?;
     let density = opt.film.density();
     let scan_duty: [u16; 4] = std::array::from_fn(|c| lc::scan_duty(res.duty[c], density[c], period));
-    record(image, Section::Flat, &calib::flat_json(s.eeprom.serial, offset, opt.base, opt.film, &res, Some(scan_duty)), out).map_err(ScanError::Usb)?;
+    let flat = calib::flat_json(s.eeprom.serial, offset, opt.base, opt.film, &res, Some(scan_duty));
+    record(image, Section::Flat, &flat, out).map_err(ScanError::Usb)?;
     out(&format!("flat field -> {}", sidecar::path(image).display()));
     // The EEPROM keeps a transport speed per base for IR on and off.
     let (b, a) = (s.eeprom.base(eb), s.eeprom.adjust(eb));
@@ -523,9 +575,11 @@ fn scan_body(link: &mut dyn Link, s: &crate::session::Session, eeprom_dir: &Path
     panel(link, &st, PANEL_FEED, t, out); // right LED green: feed now
     out("  [sm] motor start (a0) sent -- feed the film now");
     let mut roll = dx::Roll::new();
-    let row_samples = lc::blocks(res.ir) * (res.line_px - res.px0);
+    let width = res.line_px - res.px0;
+    let row_samples = lc::blocks(res.ir) * width;
+    tap.configure(&LiveInfo { row_samples, width, ir: res.ir, film: opt.film, flat: &flat });
     let strips = opt.strips.then_some(StripMode { pitch: pitch_rows(opt.base), trigger: s.mode.trigger });
-    let stats = scan_loop(link, &st, &mut img, row_samples * 2, opt.timeout, opt.max_bytes, (WHITE_THRESH_CODE, WHITE_FRAC_CODE_PCT), stop, &mut roll, strips, out);
+    let stats = scan_loop_with_tap(link, &st, &mut img, row_samples * 2, opt.timeout, opt.max_bytes, (WHITE_THRESH_CODE, WHITE_FRAC_CODE_PCT), stop, &mut roll, strips, tap, out);
     let _ = img.flush();
     if strips.is_some() {
         let _ = record(image, Section::Strips, &strips_json(row_samples, &stats.strips), out);

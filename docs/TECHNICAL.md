@@ -254,6 +254,7 @@ missing required field answers 422.
 | `/api/status` | GET | Scanner state, the current raw and its size, frame count, processing state, work folder and next order, the EEPROM archive in use, whether the HEX firmware is present, a newer release |
 | `/api/firmware` | POST, stream | Loads the firmware (HEX files, else `f135.pakfw`) |
 | `/api/scan` | POST, stream | Scans into a new order folder; `film` (`c41`, `bw`, `bwc41`, `slide`), `base` (4, 8, 16), `strips` (true = cut strips into one roll; sends `strip` events: `strip` number, `state` scanning, done, feed, or long = longer than 6 frames, likely two strips with no gap), `ignore_lamp` (true = go on with a cold lamp that reports a fault; a lamp failure ends with an `error` event carrying `lamp: true`), optional `order` (the folder name, e.g. a lab's order number; `-2`, `-3`, ... when taken; blank or the next ID itself = the counter). The raw is `<order>/<order>.raw` |
+| `/api/scan/live-preview` | GET | While a scan runs, a JPEG of the newest film scanned (built in memory from the bytes written to the raw; 404 when idle). `progress` events carry `preview`, a number that changes when it does |
 | `/api/scan/stop` | POST | Ends a running scan as at the end of the roll (teardown still runs) |
 | `/api/eject` | POST, stream | Ejects the strip (F-135, code-built) |
 | `/api/workdir` | POST | Sets the work folder |

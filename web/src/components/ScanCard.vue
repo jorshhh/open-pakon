@@ -10,6 +10,7 @@ import { FILMS, pick, processRaw, showRaw, type Film } from '../state/roll';
 import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
 import InfoTip from '../ui/InfoTip.vue';
+import LatestImg from '../ui/LatestImg.vue';
 import LogBox from '../ui/LogBox.vue';
 import MsgLine from '../ui/MsgLine.vue';
 import ProgressBar from '../ui/ProgressBar.vue';
@@ -71,6 +72,8 @@ function onStrip(n: number, state: string) {
 const lampFailed = ref(false);
 const lampTip = 'The lamp should reach 40 °C before calibrating. Scan anyway waits until its temperature stops changing, then calibrates there. Colours may vary a little. If this happens every time, the lamp module may need repair.';
 const prog = ref({ show: false, value: 0, max: 2200, label: '' });
+// the live preview: the newest film scanned, while the scan runs
+const previewSrc = ref('');
 const log = (s: string) => lines.value.push(s);
 
 // ── The order number (#95): the next number, or one the operator sets ──
@@ -101,6 +104,7 @@ async function scan(ignoreLamp = false) {
   strips.value = [];
   nextStrip.value = 0;
   runStrips.value = stripMode.value;
+  previewSrc.value = '';
   // A roll's raw shrinks with the pixel count: 56% at Base 8, 25% at Base 4,
   // and by a quarter for silver B&W, which scans without the IR channel.
   const b = Number(base.value) as 16 | 8 | 4;
@@ -125,6 +129,7 @@ async function scan(ignoreLamp = false) {
     } else if (ev.type === 'progress') {
       prog.value.value = ev.mb;
       prog.value.label = `${ev.mb} MB`;
+      if (ev.preview) previewSrc.value = `/api/scan/live-preview?s=${ev.preview}`;
       app.scanMsg = msg();
     } else if (ev.type === 'done') {
       prog.value.show = false;       // the message says it
@@ -142,6 +147,7 @@ async function scan(ignoreLamp = false) {
   });
   feed.value = '';
   nextStrip.value = 0;
+  previewSrc.value = '';
   scanning.value = false;
   scanningOrder.value = '';
   setBusy('scan', false);
@@ -288,6 +294,9 @@ const grid3 = cells + ' min-[761px]:grid-cols-3';
         <li v-if="nextStrip > strips.length" class="border-2 border-dashed border-ink bg-surface px-2 py-0.5 font-mono text-small font-bold">{{ nextStrip }}</li>
       </ol>
       <InfoTip :tip="stripTip" label="About strips" place="left" />
+    </div>
+    <div v-if="scanning && previewSrc" class="mt-3.5 overflow-hidden border-2 border-ink bg-ink p-2.5">
+      <LatestImg :src="previewSrc" alt="Live scan preview" class="mx-auto block max-h-44 w-auto max-w-full" />
     </div>
     <ProgressBar :show="prog.show" :value="prog.value" :max="prog.max" :label="prog.label" />
     <LogBox :lines="lines" />
