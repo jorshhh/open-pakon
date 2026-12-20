@@ -46,7 +46,7 @@ pub enum Section {
     Strips,
     /// The confirmed boxes and their Adjust edits, written at export.
     Crops,
-    /// Photo details set in Export: `{"film", "dates": {"<frame>": "YYYY-MM-DD"}}`.
+    /// Photo details set in Export: `{"film", "dates": [{"at": <box centre row>, "date": "YYYY-MM-DD"}]}`.
     Details,
 }
 

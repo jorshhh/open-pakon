@@ -588,9 +588,50 @@ pub async fn api_frames(State(app): State<Arc<App>>) -> Response {
         "folder": roll.scan_path.as_ref().map(|raw| app.settings.export_dir(raw).to_string_lossy().into_owned()),
         "reveal": reveal_label(), // /api/reveal works
         "frames": roll.frames.iter().map(|f| json!({"index": f.index})).collect::<Vec<_>>(),
-        "details": roll.scan_path.as_ref().and_then(|raw| sidecar::get(raw, Section::Details)),
+        "details": roll.scan_path.as_ref().and_then(|raw| details_for_page(raw)),
     }))
     .into_response()
+}
+
+// Export's dates are kept by where each picture sits on the film (its box's
+// centre row), not by frame number, so adding or removing boxes elsewhere
+// leaves them on their pictures: `"dates": [{"at": <row>, "date": "YYYY-MM-DD"}]`.
+
+/// The boxes of the last export (centre, width), frame n at n - 1.
+fn export_boxes(raw: &Path) -> Vec<(i64, i64)> {
+    let c = sidecar::get(raw, Section::Crops).unwrap_or(Value::Null);
+    let num = |v: &Value| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64));
+    let centres: Vec<i64> = c["centres"].as_array().map(|a| a.iter().filter_map(num).collect()).unwrap_or_default();
+    let widths: Vec<i64> = c["widths"].as_array().map(|a| a.iter().filter_map(num).collect()).unwrap_or_default();
+    centres.iter().enumerate().map(|(i, &ctr)| (ctr, widths.get(i).copied().unwrap_or(0))).collect()
+}
+
+/// The stored dates as (row, date).
+fn placed_dates(details: &Value) -> Vec<(i64, String)> {
+    details["dates"]
+        .as_array()
+        .map(|a| a.iter().filter_map(|d| Some((d["at"].as_i64()?, d["date"].as_str()?.to_string()))).collect())
+        .unwrap_or_default()
+}
+
+/// The frame (1-based) whose box holds `at`, the nearest centre if several.
+fn frame_at(boxes: &[(i64, i64)], at: i64) -> Option<usize> {
+    boxes
+        .iter()
+        .enumerate()
+        .filter(|(_, &(c, w))| (at - c).abs() <= (w / 2).max(1))
+        .min_by_key(|(_, &(c, _))| (at - c).abs())
+        .map(|(i, _)| i + 1)
+}
+
+/// The stored details as the page takes them: dates by frame number.
+fn details_for_page(raw: &Path) -> Option<Value> {
+    let mut d = sidecar::get(raw, Section::Details)?;
+    let boxes = export_boxes(raw);
+    let by_frame: serde_json::Map<String, Value> =
+        placed_dates(&d).into_iter().filter_map(|(at, date)| Some((frame_at(&boxes, at)?.to_string(), Value::from(date)))).collect();
+    d["dates"] = Value::Object(by_frame);
+    Some(d)
 }
 
 /// Keep Export's film and per-frame dates in the roll's sidecar.
@@ -598,12 +639,22 @@ pub async fn api_details(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let f = fields(&body);
     let Some(raw) = app.roll().scan_path.clone() else { return refuse("No roll open") };
     let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
-    let dates: serde_json::Map<String, Value> = f
+    let boxes = export_boxes(&raw);
+    // this export's frames, by where they sit
+    let mut dates: Vec<(i64, String)> = f
         .get("dates")
         .and_then(Value::as_object)
-        .map(|m| m.iter().filter_map(|(k, v)| Some((k.clone(), Value::from(text(Some(v))?)))).collect())
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some((boxes.get(k.parse::<usize>().ok()?.checked_sub(1)?)?.0, text(Some(v))?)))
+                .collect()
+        })
         .unwrap_or_default();
-    let mut out = json!({"dates": dates});
+    // and the dates of pictures no box covers now (a box taken away for a while)
+    let old = sidecar::get(&raw, Section::Details).unwrap_or(Value::Null);
+    dates.extend(placed_dates(&old).into_iter().filter(|(at, _)| frame_at(&boxes, *at).is_none()));
+    dates.sort();
+    let mut out = json!({"dates": dates.into_iter().map(|(at, date)| json!({"at": at, "date": date})).collect::<Vec<_>>()});
     if let Some(film) = text(f.get("film")) {
         out["film"] = Value::from(film);
     }
@@ -777,6 +828,17 @@ mod tests {
         assert_eq!(load_crops(&raw, 350, moved.as_ref()), json!({"rows": 350, "centres": [210, 300], "widths": [40, 40]}));
         assert_eq!(load_crops(&raw, 350, None), Value::Null, "not moved: another ribbon");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn dates_follow_their_pictures() {
+        let boxes = [(1000, 400), (2000, 400), (3000, 400)];
+        assert_eq!(frame_at(&boxes, 2050), Some(2));
+        assert_eq!(frame_at(&boxes, 1500), None);
+        // a box added before them: the same pictures, new numbers
+        let moved = [(500, 400), (1010, 400), (2000, 400), (3000, 400)];
+        assert_eq!(frame_at(&moved, 1000), Some(2));
+        assert_eq!(frame_at(&moved, 3000), Some(4));
     }
 
     #[test]
