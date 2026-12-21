@@ -76,10 +76,13 @@ impl Engine for Psi24 {
         }
         // the float render is `round(f * 257)`: round back with `(v + 128) / 257` (`>> 8` would shift up to
         // half a level)
-        let u8s: Array3<u8> = {
-            use rayon::prelude::*;
-            let data: Vec<u8> = img.as_slice().expect("contiguous").par_iter().map(|&v| ((v as u32 + 128) / 257) as u8).collect();
-            Array3::from_shape_vec(img.dim(), data).expect("shape matches")
+        let u8s: Array3<u8> = match img.as_slice() {
+            Some(sl) => {
+                use rayon::prelude::*;
+                let data: Vec<u8> = sl.par_iter().map(|&v| ((v as u32 + 128) / 257) as u8).collect();
+                Array3::from_shape_vec(img.dim(), data).expect("shape matches")
+            }
+            None => img.mapv(|v| ((v as u32 + 128) / 257) as u8),
         };
         Ok((Picture16Owned::Rgb(img), u8s))
     }

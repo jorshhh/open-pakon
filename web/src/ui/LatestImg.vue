@@ -54,7 +54,8 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div ref="host" class="size-full">
+  <div v-if="lazy" ref="host" class="size-full">
     <img v-if="shown" v-bind="$attrs" :src="shown" :alt="alt ?? ''" draggable="false">
   </div>
+  <img v-else-if="shown" v-bind="$attrs" :src="shown" :alt="alt ?? ''" draggable="false">
 </template>

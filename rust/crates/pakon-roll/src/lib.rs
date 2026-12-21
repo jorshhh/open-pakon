@@ -347,6 +347,11 @@ pub fn find_eeprom_dir(repo: &Path, connected_serial: Option<u64>) -> Option<Pat
 impl Env {
     /// The Python app's configuration from the environment.
     pub fn from_env(repo: &Path, connected_serial: Option<u64>) -> Env {
+        Self::from_env_with_eeprom(repo, find_eeprom_dir(repo, connected_serial))
+    }
+
+    /// Like [`Self::from_env`], reusing a caller-supplied (e.g. cached) `eeprom_dir`.
+    pub fn from_env_with_eeprom(repo: &Path, eeprom_dir: Option<PathBuf>) -> Env {
         let var = |k: &str| std::env::var(k).ok();
         let layout = var("PAKON_LINEWIDTH").and_then(|v| v.parse::<usize>().ok()).map(|lw| Layout {
             row_samples: lw,
@@ -358,7 +363,7 @@ impl Env {
         Env {
             repo: repo.to_path_buf(),
             work_dir: default_work_dir(),
-            eeprom_dir: find_eeprom_dir(repo, connected_serial),
+            eeprom_dir,
             layout,
             no_flat: var("PAKON_FLAT").as_deref() == Some("0"),
             sba: var("PAKON_OEM_SBA").as_deref() != Some("0"),
@@ -1717,10 +1722,19 @@ impl Renderer {
             let t16: Vec<u16> = (0..=65535u32).map(|v| (f(v as f32 / 65535.0) * 65535.0).round() as u16).collect();
             let t8: Vec<u8> = (0..=255u32).map(|v| (f(v as f32 / 255.0) * 255.0).round() as u8).collect();
             match &mut pos {
-                Picture16Owned::Rgb(a) => a.as_slice_mut().expect("contiguous").par_iter_mut().for_each(|v| *v = t16[*v as usize]),
-                Picture16Owned::Grey(a) => a.as_slice_mut().expect("contiguous").par_iter_mut().for_each(|v| *v = t16[*v as usize]),
+                Picture16Owned::Rgb(a) => match a.as_slice_memory_order_mut() {
+                    Some(sl) => sl.par_iter_mut().for_each(|v| *v = t16[*v as usize]),
+                    None => a.mapv_inplace(|v| t16[v as usize]),
+                },
+                Picture16Owned::Grey(a) => match a.as_slice_memory_order_mut() {
+                    Some(sl) => sl.par_iter_mut().for_each(|v| *v = t16[*v as usize]),
+                    None => a.mapv_inplace(|v| t16[v as usize]),
+                },
             }
-            u8s.as_slice_mut().expect("contiguous").par_iter_mut().for_each(|v| *v = t8[*v as usize]);
+            match u8s.as_slice_memory_order_mut() {
+                Some(sl) => sl.par_iter_mut().for_each(|v| *v = t8[*v as usize]),
+                None => u8s.mapv_inplace(|v| t8[v as usize]),
+            }
         }
         Ok((pos, u8s))
     }
@@ -1842,13 +1856,17 @@ pub fn export_frames_with<T: Send>(
     let roll = req.roll_rows(rgb.len_of(Axis(0))).map(|r| row_views(rgb, &r));
     let renderer = Renderer::new(env, req, &crops, roll.as_deref(), progress)?;
 
-    // frame `i` with its dust removed (when there is an IR plane), None without
-    let clean = |i: usize, part: ArrayView3<u16>| -> Result<Option<Array3<u16>>, String> {
+    // frame `i` with its dust removed (when there is an IR plane), None without.
+    // When `use_dice`, the caller supplies its worker-local owned `Dice` VM so it drops cleanly on exit.
+    let clean = |i: usize, part: ArrayView3<u16>, dice_vm: &mut Option<dice::Dice>| -> Result<Option<Array3<u16>>, String> {
         let Some(ir_rib) = &ir_rib else { return Ok(None) };
         let (a, b) = frame_rows[i];
         let ir = ir_rib.slice(s![a..b, ..]);
         let (out, mask) = if use_dice {
-            dice::with_thread_dice(&env.dice_dll, |d| dice::clean_frame(d, part, ir, req.film != FilmKind::Slide))?
+            if dice_vm.is_none() {
+                *dice_vm = Some(dice::Dice::new(&env.dice_dll)?);
+            }
+            dice::clean_frame(dice_vm.as_mut().unwrap(), part, ir, req.film != FilmKind::Slide)?
         } else {
             ice::clean_frame(part, ir, &ir_noise, dpi)
         };
@@ -1857,10 +1875,10 @@ pub fn export_frames_with<T: Send>(
         Ok(Some(out))
     };
 
-    let render = |i: usize| -> Result<T, String> {
+    let render = |i: usize, dice_vm: &mut Option<dice::Dice>| -> Result<T, String> {
         let orient = req.orient.as_ref().and_then(|o| o.get(i).copied()).unwrap_or_default();
         // one copy of the frame: turned straight from the ribbon (or from the cleaned frame)
-        let part = match clean(i, crops[i])? {
+        let part = match clean(i, crops[i], dice_vm)? {
             Some(cleaned) => orient.apply(cleaned.view(), base_k).as_standard_layout().into_owned(),
             None => orient.apply(crops[i], base_k).as_standard_layout().into_owned(),
         };
@@ -1882,23 +1900,26 @@ pub fn export_frames_with<T: Send>(
     emit(progress, &format!("Exporting {n} frames{what}"), 0.0);
     let done = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<Result<T, String>> = {
-        // Scoped worker threads guarantee every thread (and its thread-local `Dice` VM when ICE is on)
-        // is synchronously joined and freed back to the OS before `export_frames_with` returns.
+        // Each scoped worker owns its `Dice` VM as a local variable so every Unicorn instance
+        // is guaranteed to drop before `export_frames_with` returns.
         // Without DICE, inner image ops already use Rayon, so cap in-flight frames to <= 4 to limit RAM.
         let in_flight = if use_dice { workers } else { workers.min(4) }.max(1);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let slots: Vec<Mutex<Option<Result<T, String>>>> = (0..n).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|s| {
             for _ in 0..in_flight {
-                s.spawn(|| loop {
-                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if i >= n {
-                        break;
+                s.spawn(|| {
+                    let mut dice_vm: Option<dice::Dice> = None;
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let r = render(i, &mut dice_vm);
+                        *lock(&slots[i]) = Some(r);
+                        let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        emit(progress, &format!("Exported frame {d}/{n}{what}"), d as f64 / n.max(1) as f64);
                     }
-                    let r = render(i);
-                    *lock(&slots[i]) = Some(r);
-                    let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    emit(progress, &format!("Exported frame {d}/{n}{what}"), d as f64 / n.max(1) as f64);
                 });
             }
         });

@@ -4,7 +4,6 @@
 //! Ansel scene balance, `sba.rs`, and PSI 2.4's KCDFS, `kcdfs.rs`): its
 //! memory layout, bump heap and C runtime stubs.
 
-use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -111,25 +110,6 @@ pub(crate) fn map_image<D>(uc: &mut Unicorn<D>, pe: &Pe) -> Result<(), String> {
         uc.mem_write(base + *va as u64, data).map_err(uc_err)?;
     }
     Ok(())
-}
-
-/// Point every import at a 16-byte stub at `stub_base + 0x10 n` holding
-/// `code(name)`. Returns stub address -> import name.
-#[allow(dead_code)]
-pub(crate) fn bind_imports<D>(
-    uc: &mut Unicorn<D>,
-    pe: &Pe,
-    stub_base: u32,
-    code: impl Fn(&str) -> Vec<u8>,
-) -> Result<HashMap<u32, String>, String> {
-    let mut stubs = HashMap::new();
-    for (n, (name, iat)) in pe.imports.iter().enumerate() {
-        let addr = stub_base + 0x10 * n as u32;
-        uc.mem_write(*iat as u64, &addr.to_le_bytes()).map_err(uc_err)?;
-        uc.mem_write(addr as u64, &code(name)).map_err(uc_err)?;
-        stubs.insert(addr, name.clone());
-    }
-    Ok(stubs)
 }
 
 pub(crate) fn read<D>(uc: &Unicorn<D>, addr: u32, n: usize) -> Vec<u8> {
@@ -435,7 +415,9 @@ pub(crate) fn crt_stub<D: AnselHost>(uc: &mut Unicorn<D>, name: &str, who: &str)
             let (d, s, n) = (arg(uc, 0), arg(uc, 1), arg(uc, 2) as usize);
             let mut buf = std::mem::take(&mut uc.get_data_mut().ansel_mut().scratch);
             buf.resize(n, 0);
-            let _ = uc.mem_read(s as u64, &mut buf[..n]);
+            if uc.mem_read(s as u64, &mut buf[..n]).is_err() {
+                buf[..n].fill(0);
+            }
             let _ = uc.mem_write(d as u64, &buf[..n]);
             uc.get_data_mut().ansel_mut().scratch = buf;
             d
@@ -490,6 +472,9 @@ pub(crate) struct Machine<D: 'static> {
 impl<D: AnselHost> Machine<D> {
     pub(crate) fn new(dll: &Path, data: D, stub: fn(&mut Unicorn<D>, u32)) -> Result<Machine<D>, String> {
         let pe = Pe::read_cached(dll)?;
+        if pe.imports.len() * 0x10 > (SCRATCH - STUB_BASE) as usize {
+            return Err(format!("too many imports ({}) for stub table", pe.imports.len()));
+        }
         let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, data).map_err(uc_err)?;
         set_tcg_buffer_size(&mut uc, TCG_BUFFER_SIZE)?;
         map_image(&mut uc, &pe)?;

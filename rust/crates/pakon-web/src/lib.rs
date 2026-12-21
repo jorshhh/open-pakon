@@ -294,8 +294,9 @@ impl App {
             if let Some(p) = &roll.previews {
                 p.release_kept();
             }
-            // Drop extra inactive colour-engine preview sets immediately to free RAM.
-            roll.previews_kept.truncate(1);
+            // Drop extra inactive colour-engine preview sets immediately, keeping only the active one.
+            let active_id = roll.previews_id;
+            roll.previews_kept.retain(|(_, id, _)| *id == active_id);
         }
         Ok(self.low_memory())
     }
@@ -307,8 +308,7 @@ impl App {
     /// The image pipeline's configuration, with the connected scanner's
     /// EEPROM archive.
     pub(crate) fn env(&self) -> pakon_roll::Env {
-        let mut env = pakon_roll::Env::from_env(&self.paths.root, self.eeprom.connected_serial());
-        env.eeprom_dir = self.eeprom_dir();
+        let mut env = pakon_roll::Env::from_env_with_eeprom(&self.paths.root, self.eeprom_dir());
         env.low_memory = env.low_memory || self.settings.low_memory();
         env
     }

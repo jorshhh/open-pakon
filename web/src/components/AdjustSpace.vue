@@ -168,7 +168,7 @@ const prepFailed = ref(false);
 // the boxes the service's previews are of: while a new engine's previews are made, the last ones stay
 // on screen (under the overlay) as long as the boxes have not moved
 const openedBoxes = ref('');
-const showImgs = computed(() => shown.value && !!opened.value && openedBoxes.value === boxKey());
+const showImgs = computed(() => !!opened.value && openedBoxes.value === boxKey());
 
 async function openPreviews() {
   const key = prepKey();

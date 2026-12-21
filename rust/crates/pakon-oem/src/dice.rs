@@ -32,7 +32,7 @@ const F_PROCESS: u32 = 0x1002_B6F0;
 const F_COUNT: u32 = 0x1002_B780;
 
 const STACK_TOP: u32 = 0x0F00_0000;
-const STACK_SIZE: u32 = 0x0020_0000; // 2 MiB (2x Windows' default 1 MiB thread stack)
+const STACK_SIZE: u32 = 0x0040_0000; // 4 MiB (headroom for WaitForSingleObject running threads on the same stack)
 const TEB: u32 = 0x0F10_0000;
 const GDT: u32 = 0x0F11_0000;
 const STUB_BASE: u32 = 0x0E00_0000;
