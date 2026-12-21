@@ -26,8 +26,8 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
     let polled = tokio::task::spawn_blocking(move || {
         let (state, state_error, warm) = scanner_probe();
         let foreign_firmware = if state == "warm" { me.loads.foreign_for(warm.as_ref()) } else { None };
-        let work_dir = me.settings.work_dir().to_string_lossy().into_owned();
-        let next_order = me.settings.next_order();
+        let (work_dir_path, next_order) = me.settings.work_dir_and_next_order();
+        let work_dir = work_dir_path.to_string_lossy().into_owned();
         let eeprom = me.eeprom_dir().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
         let firmware_hex = me.paths.fw_hex_available();
         let telemetry = me.telemetry.consent();
@@ -183,44 +183,59 @@ pub struct BrowseQuery {
     raws: Option<String>,
 }
 
-fn sorted_names(base: &Path, keep: impl Fn(&Path, &str) -> bool) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(base)
-        .map(|rd| rd.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| keep(&base.join(n), n)).collect())
-        .unwrap_or_default();
-    names.sort_by_key(|n| n.to_lowercase());
-    names
-}
-
 /// List the subfolders of a host folder, for picking the work folder (and
 /// its .raw files with raws=true, for opening one). With full paths
 /// (dir_paths, file_paths) to browse to; "virtual" for a list that is not a
 /// folder (Windows' drives).
 pub async fn api_browse(Query(q): Query<BrowseQuery>) -> Response {
     let raws = matches!(q.raws.as_deref(), Some("true" | "1" | "True" | "yes" | "on"));
-    if cfg!(windows) && q.path.as_deref() == Some(DRIVES) {
-        let drives: Vec<String> = ('A'..='Z').map(|d| format!("{d}:\\")).filter(|d| Path::new(d).is_dir()).collect();
-        return Json(json!({"path": DRIVES, "parent": null, "virtual": true, "dirs": drives, "dir_paths": drives, "files": [], "file_paths": []}))
-            .into_response();
-    }
-    let start = q.path.as_deref().filter(|p| !p.is_empty()).map(expand_user).unwrap_or_else(home);
-    let base = Some(resolve(&start)).filter(|b| b.is_dir()).unwrap_or_else(|| resolve(&home()));
-    let dirs = sorted_names(&base, |p, n| p.is_dir() && !n.starts_with('.'));
-    let files = if raws {
-        sorted_names(&base, |p, n| p.is_file() && Path::new(n).extension().is_some_and(|e| e.eq_ignore_ascii_case("raw")))
-    } else {
-        vec![]
+    let path_param = q.path;
+    let Ok(val) = tokio::task::spawn_blocking(move || {
+        if cfg!(windows) && path_param.as_deref() == Some(DRIVES) {
+            let drives: Vec<String> = ('A'..='Z').map(|d| format!("{d}:\\")).filter(|d| Path::new(d).is_dir()).collect();
+            return json!({"path": DRIVES, "parent": null, "virtual": true, "dirs": drives, "dir_paths": drives, "files": [], "file_paths": []});
+        }
+        let start = path_param.as_deref().filter(|p| !p.is_empty()).map(expand_user).unwrap_or_else(home);
+        let base = Some(resolve(&start)).filter(|b| b.is_dir()).unwrap_or_else(|| resolve(&home()));
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&base) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let (is_dir, is_file) = match e.file_type() {
+                    Ok(ft) if ft.is_dir() => (true, false),
+                    Ok(ft) if ft.is_file() => (false, true),
+                    Ok(ft) if ft.is_symlink() => {
+                        let p = e.path();
+                        (p.is_dir(), p.is_file())
+                    }
+                    _ => (false, false),
+                };
+                if is_dir && !name.starts_with('.') {
+                    dirs.push(name);
+                } else if raws && is_file && Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("raw")) {
+                    files.push(name);
+                }
+            }
+        }
+        dirs.sort_by_key(|n| n.to_lowercase());
+        files.sort_by_key(|n| n.to_lowercase());
+        let parent: Value = match base.parent() {
+            Some(p) if p != base => json!(p.to_string_lossy()),
+            _ if cfg!(windows) => json!(DRIVES),
+            _ => Value::Null,
+        };
+        let full = |names: &[String]| names.iter().map(|n| base.join(n).to_string_lossy().into_owned()).collect::<Vec<_>>();
+        json!({
+            "path": base.to_string_lossy(), "parent": parent, "virtual": false,
+            "dirs": dirs, "dir_paths": full(&dirs), "files": files, "file_paths": full(&files),
+        })
+    })
+    .await
+    else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "browse failed");
     };
-    let parent: Value = match base.parent() {
-        Some(p) if p != base => json!(p.to_string_lossy()),
-        _ if cfg!(windows) => json!(DRIVES),
-        _ => Value::Null,
-    };
-    let full = |names: &[String]| names.iter().map(|n| base.join(n).to_string_lossy().into_owned()).collect::<Vec<_>>();
-    Json(json!({
-        "path": base.to_string_lossy(), "parent": parent, "virtual": false,
-        "dirs": dirs, "dir_paths": full(&dirs), "files": files, "file_paths": full(&files),
-    }))
-    .into_response()
+    Json(val).into_response()
 }
 
 /// Create a new subfolder under `path` on the host.
@@ -250,15 +265,18 @@ pub async fn api_mkdir(body: Bytes) -> Response {
 /// desktop session here (a headless service would open the folder on the
 /// wrong machine).
 pub(crate) fn reveal_label() -> Option<&'static str> {
-    if cfg!(target_os = "macos") {
-        return Some("Show in Finder");
-    }
-    if cfg!(windows) {
-        return Some("Show in Explorer");
-    }
-    let desktop = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let xdg = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("xdg-open").is_file()));
-    (cfg!(target_os = "linux") && desktop && xdg).then_some("Open folder")
+    static LABEL: std::sync::OnceLock<Option<&'static str>> = std::sync::OnceLock::new();
+    *LABEL.get_or_init(|| {
+        if cfg!(target_os = "macos") {
+            return Some("Show in Finder");
+        }
+        if cfg!(windows) {
+            return Some("Show in Explorer");
+        }
+        let desktop = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+        let xdg = std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join("xdg-open").is_file()));
+        (cfg!(target_os = "linux") && desktop && xdg).then_some("Open folder")
+    })
 }
 
 /// Show a saved export in the file manager. Only inside the work folder.

@@ -2,7 +2,7 @@
 // messages, the order and the folder browser, and what the browser
 // remembers.
 import { reactive, ref, watch, type Ref } from 'vue';
-import { getJSON, post, report, store } from '../api';
+import { post, report, store } from '../api';
 
 export type Space = 'home' | 'scan' | 'process' | 'frames' | 'adjust' | 'export' | 'settings';
 
@@ -54,11 +54,18 @@ watch(() => app.space, (name, prev) => { if (name !== prev) report('page', { pag
 
 // ── Status, every 2 s ────────────────────────────────────────────────────
 let polling = false;
+let lastStatusText = '';
 async function pollStatus() {
   if (polling || document.hidden) return;
   polling = true;
   try {
-    app.status = await getJSON<Status>('/api/status');
+    const r = await fetch('/api/status');
+    if (!r.ok) throw new Error(String(r.status));
+    const text = await r.text();
+    if (text !== lastStatusText) {
+      lastStatusText = text;
+      app.status = JSON.parse(text) as Status;
+    }
     app.statusFailed = false;
   } catch {
     app.statusFailed = true;
@@ -77,6 +84,7 @@ export function startPolling() {
 export async function useWorkDir(path: string): Promise<string | null> {
   const { data: d, error } = await post('/api/workdir', { path }, 'could not set the work folder');
   if (error) return error;
+  lastStatusText = '';
   if (app.status) Object.assign(app.status, { work_dir: d.work_dir, next_order: d.next_order });
   return null;
 }

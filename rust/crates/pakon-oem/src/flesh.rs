@@ -26,8 +26,6 @@ const F_ERROR_TEXT: u32 = 0x102B_BD80;
 #[derive(Default)]
 pub(crate) struct FleshState {
     ansel: AnselState,
-    /// Imports seen, with how often (for the log of a failed run).
-    pub(crate) seen: HashMap<String, u32>,
     /// Static initializers that failed and were skipped, with why.
     pub(crate) skipped: Vec<(u32, String)>,
 }
@@ -428,7 +426,6 @@ const FIXED_TIME: u32 = 1_100_000_000;
 
 fn stub(uc: &mut Uc, addr: u32) {
     let Some(name) = emu::stub_name(uc, addr) else { return };
-    *uc.get_data_mut().seen.entry(name.clone()).or_default() += 1;
     match emu::crt_stub(uc, &name, "OEM flesh") {
         Crt::Eax(r) => return set_eax(uc, r),
         Crt::Done => return,
@@ -754,8 +751,12 @@ impl Flesh {
         // Each picture starts from the same heap (the analysis allocates and never frees here).
         self.e.uc.get_data_mut().ansel_mut().set_heap(self.heap_mark);
         let e = &mut self.e;
-        let px: Vec<i16> = img.iter().copied().collect();
-        e.write(self.data, &emu::le_i16s(&px))?;
+        if let Some(sl) = img.as_slice() {
+            e.write_i16s(self.data, sl)?;
+        } else {
+            let px: Vec<i16> = img.iter().copied().collect();
+            e.write_i16s(self.data, &px)?;
+        }
         // AnsImageData: +4 interleaved (0), +0xC width, +0x10 height, +0x14 bands, +0x1C row
         // padding, +0x20 the pixels.
         let mut d = vec![0u32; 16];

@@ -82,7 +82,9 @@ pub fn rpd_image(rgb: ArrayView3<u16>, m: &Matrix, lut: &[f32]) -> Array3<f32> {
     let mut out = Array3::<f32>::zeros(rgb.dim());
     Zip::from(out.lanes_mut(Axis(2))).and(rgb.lanes(Axis(2))).par_for_each(|mut o, p| {
         let v = rpd([p[0] as f32, p[1] as f32, p[2] as f32], m, lut, false);
-        o.assign(&ndarray::arr1(&v));
+        o[0] = v[0];
+        o[1] = v[1];
+        o[2] = v[2];
     });
     out
 }
@@ -128,16 +130,21 @@ impl Table {
             w[0][c] = 1.0 - w[1][c];
         }
         let base = 3 * ((i[0] * n + i[1]) * n + i[2]);
+        let s0 = 3 * n * n;
+        let s1 = 3 * n;
+        let cell = &self.data[base..base + s0 + s1 + 6];
         let mut acc = [0f64; 3];
         for dr in 0..2 {
+            let o0 = dr * s0;
             for dg in 0..2 {
                 let wrg = w[dr][0] * w[dg][1];
+                let o1 = o0 + dg * s1;
                 for db in 0..2 {
                     let ww = wrg * w[db][2];
-                    let e = base + 3 * ((dr * n + dg) * n + db);
-                    for c in 0..3 {
-                        acc[c] += ww * self.data[e + c] as f64;
-                    }
+                    let e = o1 + db * 3;
+                    acc[0] += ww * cell[e] as f64;
+                    acc[1] += ww * cell[e + 1] as f64;
+                    acc[2] += ww * cell[e + 2] as f64;
                 }
             }
         }
@@ -399,6 +406,7 @@ fn rpd_adjusted<S: ScpTable + ?Sized>(
 }
 
 /// The RPD picture of one negative pixel: density, then the NegMatrix, clamped to 12 bits.
+#[inline]
 fn rpd_base(px: &[u16], m: &Matrix, lut: &[f32]) -> [f32; 3] {
     let d: [f32; 3] = std::array::from_fn(|c| density_lut(px[c] as f32, lut));
     std::array::from_fn(|c| poly(&m[c], d[0], d[1], d[2]).clamp(0.0, 4095.0))
@@ -406,6 +414,7 @@ fn rpd_base(px: &[u16], m: &Matrix, lut: &[f32]) -> [f32; 3] {
 
 /// What follows the RPD picture in [`rpd_adjusted`]: SCP LUT, balance, falloff, tone, contrast, offsets.
 /// `fall` is the falloff offset at the pixel and the falloff file's ceiling (`max`).
+#[inline]
 fn rpd_after<S: ScpTable + ?Sized>(
     rpd: [f32; 3],
     contrast: f32,
@@ -440,6 +449,7 @@ fn rpd_after<S: ScpTable + ?Sized>(
 }
 
 /// The user's contrast and colour offsets, the last step of [`rpd_after`].
+#[inline]
 fn rpd_user(o: [f32; 3], contrast: f32, off: Option<&[f32; 3]>) -> [f32; 3] {
     std::array::from_fn(|c| {
         let mut o = o[c];
@@ -479,7 +489,7 @@ fn pfd_tone(rpd: &mut [Vec<f32>], w: usize, t: &[f32; 4096]) {
         return;
     }
     let lut: [i16; 4096] = std::array::from_fn(|i| (t[i] + 0.5).floor().clamp(0.0, 4095.0) as i16);
-    let mut px: Vec<i32> = rpd.iter().flat_map(|row| row.iter().map(|&v| (v + 0.5).clamp(0.0, 4095.0) as i32)).collect();
+    let mut px: Vec<i32> = rpd.par_iter().flat_map_iter(|row| row.iter().map(|&v| (v + 0.5).clamp(0.0, 4095.0) as i32)).collect();
     crate::pfd::Pfd::default().apply(&mut px, w, h, &lut);
     rpd.par_iter_mut().zip(px.par_chunks(3 * w)).for_each(|(row, p)| {
         for (v, &o) in row.iter_mut().zip(p) {
@@ -510,8 +520,8 @@ fn citras_tone(rpd: &mut [Vec<f32>], w: usize, t: &[f32; 4096]) {
         return;
     }
     let n: Vec<i16> = rpd
-        .iter()
-        .flat_map(|row| row.chunks_exact(3).map(|p| ((p.iter().map(|&v| (v + 0.5) as i32).sum::<i32>() + 1) / 3) as i16))
+        .par_iter()
+        .flat_map_iter(|row| row.chunks_exact(3).map(|p| ((p.iter().map(|&v| (v + 0.5) as i32).sum::<i32>() + 1) / 3) as i16))
         .collect();
     let lut: [i16; 4096] = std::array::from_fn(|i| (t[i] + 0.5).floor().clamp(0.0, 4095.0) as i16);
     let d = crate::citras::Citras::default().delta(&n, w, h, &lut);
@@ -572,6 +582,46 @@ pub fn render_oem_scp(
         return out;
     }
     let rgb = rgb.as_standard_layout();
+
+    // Fast path: when no spatial pass (NRA, Citras/AST/PFD, unsharp) runs, every row is
+    // independent. A per-thread scratch row (24 KB, L1-resident) keeps the density-LUT and
+    // 3D-table loops separate for register allocation and cache locality without allocating
+    // a full-frame RPD buffer.
+    if nra.is_none() && sharp == 0.0 && matches!(tone, None | Some(ToneScale::Point(_))) {
+        let point_tone = match tone {
+            Some(ToneScale::Point(t)) => Some(t),
+            _ => None,
+        };
+        let src = rgb.as_slice().expect("standard layout");
+        let dst = out.as_slice_mut().expect("contiguous");
+        dst.par_chunks_exact_mut(3 * w)
+            .zip(src.par_chunks_exact(3 * w))
+            .enumerate()
+            .for_each_init(
+                || vec![0f32; 3 * w],
+                |row_rpd, (y, (orow, srow))| {
+                    for (x, (rpx, spx)) in row_rpd.chunks_exact_mut(3).zip(srow.chunks_exact(3)).enumerate() {
+                        let base = rpd_base(spx, m, lut);
+                        let fv = fall.map_or((0.0, 4095.0), |f| (f.at(x, y), f.max));
+                        let mut p = rpd_after(base, contrast, scp_luts, bal, fv, point_tone, off.as_ref());
+                        if grey {
+                            let mean = (p[0] + p[1] + p[2]) / 3.0f32;
+                            p = [mean; 3];
+                        }
+                        rpx[0] = p[0];
+                        rpx[1] = p[1];
+                        rpx[2] = p[2];
+                    }
+                    for (opx, rpx) in orow.chunks_exact_mut(3).zip(row_rpd.chunks_exact(3)) {
+                        let s = table.lookup([rpx[0] / 4095.0f32, rpx[1] / 4095.0f32, rpx[2] / 4095.0f32]);
+                        opx[0] = to_u16(s[0]);
+                        opx[1] = to_u16(s[1]);
+                        opx[2] = to_u16(s[2]);
+                    }
+                },
+            );
+        return out;
+    }
 
     // PSI 3's NRA runs on the RPD picture (12-bit integers) before everything else.
     let filtered = nra.map(|n| {

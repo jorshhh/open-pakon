@@ -132,7 +132,7 @@ async function scan(ignoreLamp = false) {
         prog.value.value = ev.mb;
         prog.value.label = `${ev.mb} MB`;
         if (ev.preview) previewSrc.value = `/api/scan/live-preview?s=${ev.preview}`;
-        app.scanMsg = msg();
+        if (app.scanMsg.text) app.scanMsg = msg();
       } else if (ev.type === 'done') {
         prog.value.show = false;       // the message says it
         app.scanMsg = msg(`Done · ${ev.mb} MB`, 'ok');

@@ -483,16 +483,25 @@ pub fn render_hq(rpd: &[Vec<f32>], gamma: Gamma) -> (Array3<u16>, f64) {
 
 /// [`render_hq`] with the HQ chain's options.
 pub fn render_hq_with(rpd: &[Vec<f32>], gamma: Gamma, opts: HqOptions) -> (Array3<u16>, f64) {
-    let (rows, w, h, g) = render_hq_f32_with(rpd, gamma, opts);
+    let h = rpd.len();
+    let w = if h > 0 { rpd[0].len() / 3 } else { 0 };
     let mut out = Array3::<u16>::zeros((h, w, 3));
+    if w == 0 {
+        return (out, 1.0);
+    }
+    let (q, f) = pre_ebp_planes(rpd, None, true, true);
+    let (mut q, mut f) = (q.unwrap(), f.unwrap());
+    let params = ebp::hq_params(&mut q, gamma);
+    drop(q);
+    ebp::hq_apply(&mut f, &params, opts);
     out.axis_iter_mut(ndarray::Axis(0)).into_par_iter().enumerate().for_each(|(y, mut orow)| {
         for x in 0..w {
             for c in 0..3 {
-                orow[(x, c)] = (rows[y][3 * x + c] * 257.0 + 0.5).clamp(0.0, 65535.0) as u16;
+                orow[(x, c)] = (f.p[c][y * w + x] * 257.0 + 0.5).clamp(0.0, 65535.0) as u16;
             }
         }
     });
-    (out, g)
+    (out, params.gamma)
 }
 
 #[cfg(test)]

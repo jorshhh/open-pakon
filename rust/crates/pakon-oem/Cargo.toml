@@ -7,7 +7,7 @@ license-file.workspace = true
 publish.workspace = true
 
 [dependencies]
-unicorn-engine = "2.1"
+unicorn-engine = { version = "2.1", default-features = false, features = ["arch_x86"] }
 ndarray = "0.16"
 pakon-image = { path = "../pakon-image" }
 

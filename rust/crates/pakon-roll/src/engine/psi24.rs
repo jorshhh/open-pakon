@@ -68,6 +68,7 @@ impl Engine for Psi24 {
             Some(d) => psi24::render_hq_given_with(&field, d, opts),
             None => psi24::render_hq_with(&field, GAMMA, opts).0,
         };
+        drop(field);
         psi24::apply_contrast(&mut img, adj.map_or(0, |a| a.contrast));
         if let Some(a) = adj.filter(|a| a.saturation != 0 || a.tone != Tone::None) {
             let t = r.srgb_table_for(a)?;
@@ -75,7 +76,11 @@ impl Engine for Psi24 {
         }
         // the float render is `round(f * 257)`: round back with `(v + 128) / 257` (`>> 8` would shift up to
         // half a level)
-        let u8s: Array3<u8> = img.mapv(|v| ((v as u32 + 128) / 257) as u8);
+        let u8s: Array3<u8> = {
+            use rayon::prelude::*;
+            let data: Vec<u8> = img.as_slice().expect("contiguous").par_iter().map(|&v| ((v as u32 + 128) / 257) as u8).collect();
+            Array3::from_shape_vec(img.dim(), data).expect("shape matches")
+        };
         Ok((Picture16Owned::Rgb(img), u8s))
     }
 
@@ -104,10 +109,8 @@ fn kcdfs_balance(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: 
     if crops.is_empty() || !env.kcdfs_on() {
         return None;
     }
-    let analysis = |c: &ArrayView3<u16>| sba::analysis_image_sized(c.view(), &oem.negmat, &oem.lut, sba::KCDFS_H, sba::KCDFS_W);
     let run = || -> Result<kcdfs::KcdfsRollResult, String> {
-        let imgs: Vec<Array3<i16>> = crops.iter().map(analysis).collect();
-        let roll: Option<Vec<Array3<i16>>> = roll.map(|r| r.iter().map(analysis).collect());
+        let (imgs, roll) = crate::analysis_images_dedup(crops, roll, |c| sba::analysis_image_sized(c, &oem.negmat, &oem.lut, sba::KCDFS_H, sba::KCDFS_W));
         kcdfs::roll_balance_against(&kcdfs::default_dll(&env.repo), &kcdfs::kcdfs_dir(&env.repo), &imgs, roll.as_deref(), dmin, true)
     };
     match run() {

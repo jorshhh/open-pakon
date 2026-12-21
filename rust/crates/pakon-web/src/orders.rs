@@ -15,7 +15,8 @@
 //! leaves the counter alone; a name already taken gets `-2`, `-3`, ...
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{Map, Value};
 
@@ -55,8 +56,10 @@ pub fn custom_order(s: &str) -> Result<Option<String>, String> {
 #[derive(Default)]
 struct SettingsCache {
     loaded: bool,
-    stamp: Option<(Option<std::time::SystemTime>, u64)>,
-    data: Map<String, Value>,
+    stamp: Option<(Option<SystemTime>, u64)>,
+    data: Arc<Map<String, Value>>,
+    /// Cached scan of `work_dir` for the highest 6-digit order folder (display-only `next_order`).
+    dir_scan: Option<(PathBuf, Option<SystemTime>, Instant, Option<u64>)>,
 }
 
 pub struct Settings {
@@ -65,7 +68,7 @@ pub struct Settings {
     cache: Mutex<SettingsCache>,
 }
 
-fn file_stamp(path: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+fn file_stamp(path: &Path) -> Option<(Option<SystemTime>, u64)> {
     std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()))
 }
 
@@ -78,7 +81,7 @@ impl Settings {
         Settings { path, lock: Mutex::new(()), cache: Mutex::new(SettingsCache::default()) }
     }
 
-    fn load(&self) -> Map<String, Value> {
+    fn load(&self) -> Arc<Map<String, Value>> {
         let stamp = file_stamp(&self.path);
         {
             let c = crate::lock(&self.cache);
@@ -86,8 +89,9 @@ impl Settings {
                 return c.data.clone();
             }
         }
-        let data: Map<String, Value> =
-            std::fs::read_to_string(&self.path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let data = Arc::new(
+            std::fs::read_to_string(&self.path).ok().and_then(|t| serde_json::from_str::<Map<String, Value>>(&t).ok()).unwrap_or_default(),
+        );
         let mut c = crate::lock(&self.cache);
         c.loaded = true;
         c.stamp = stamp;
@@ -105,7 +109,8 @@ impl Settings {
         let mut c = crate::lock(&self.cache);
         c.loaded = true;
         c.stamp = file_stamp(&self.path);
-        c.data = data.clone();
+        c.data = Arc::new(data.clone());
+        c.dir_scan = None;
         Ok(())
     }
 
@@ -126,7 +131,7 @@ impl Settings {
 
     pub fn set_work_dir(&self, path: &Path) -> Result<(), String> {
         let _g = self.guard();
-        let mut data = self.load();
+        let mut data = (*self.load()).clone();
         data.insert("work_dir".into(), Value::String(path.to_string_lossy().into_owned()));
         self.save(&data)
     }
@@ -145,30 +150,64 @@ impl Settings {
         base.join(raw.file_stem().unwrap_or_default())
     }
 
+    /// Highest 6-digit numeric subfolder in `base`, checking the filename before stat'ing.
+    fn scan_max_taken(base: &Path) -> Option<u64> {
+        std::fs::read_dir(base)
+            .ok()?
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name();
+                let s = name.to_str()?;
+                // Check 6 ASCII digits before hitting the filesystem for file_type/is_dir.
+                if s.len() != ID_DIGITS || !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return None;
+                }
+                let is_dir = match e.file_type() {
+                    Ok(ft) if ft.is_dir() => true,
+                    Ok(ft) if ft.is_symlink() => e.path().is_dir(),
+                    _ => false,
+                };
+                is_dir.then(|| s.parse::<u64>().ok()).flatten()
+            })
+            .max()
+    }
+
+    /// Cached version of [`Self::scan_max_taken`] keyed by `(base, dir mtime)` with a 15s TTL
+    /// fallback (handles coarse mtime granularity on some filesystems).
+    fn cached_max_taken(&self, base: &Path) -> Option<u64> {
+        let mtime = std::fs::metadata(base).ok().and_then(|m| m.modified().ok());
+        {
+            let c = crate::lock(&self.cache);
+            if let Some((ref p, mt, at, taken)) = c.dir_scan {
+                if p == base && mt == mtime && at.elapsed() < Duration::from_secs(15) {
+                    return taken;
+                }
+            }
+        }
+        let taken = Self::scan_max_taken(base);
+        crate::lock(&self.cache).dir_scan = Some((base.to_path_buf(), mtime, Instant::now(), taken));
+        taken
+    }
+
     /// The stored counter, moved past the highest order folder in `base`.
     fn next_id(data: &Map<String, Value>, base: &Path) -> u64 {
         let n = data.get("next_order").and_then(Value::as_u64).unwrap_or(1);
-        let taken = std::fs::read_dir(base)
-            .map(|rd| {
-                rd.flatten()
-                    .filter(|e| e.path().is_dir())
-                    .filter_map(|e| {
-                        let name = e.file_name().to_string_lossy().into_owned();
-                        // only our own IDs: a long custom order number
-                        // (#95) must not throw the counter far ahead
-                        (name.len() == ID_DIGITS && name.bytes().all(|b| b.is_ascii_digit())).then(|| name.parse::<u64>().ok()).flatten()
-                    })
-                    .max()
-            })
-            .ok()
-            .flatten();
-        n.max(taken.map_or(0, |t| t + 1))
+        n.max(Self::scan_max_taken(base).map_or(0, |t| t + 1))
+    }
+
+    /// Both `work_dir` and the display `next_order` from a single cached settings read.
+    pub fn work_dir_and_next_order(&self) -> (PathBuf, String) {
+        let data = self.load();
+        let base = Self::work_dir_of(&data);
+        let n = data.get("next_order").and_then(Value::as_u64).unwrap_or(1);
+        let taken = self.cached_max_taken(&base);
+        let id = n.max(taken.map_or(0, |t| t + 1));
+        (base, format!("{id:0ID_DIGITS$}"))
     }
 
     /// The ID the next scan will get (for display; does not use it up).
     pub fn next_order(&self) -> String {
-        let data = self.load();
-        format!("{:0ID_DIGITS$}", Self::next_id(&data, &Self::work_dir_of(&data)))
+        self.work_dir_and_next_order().1
     }
 
     /// Create the order folder in the work folder and return (id, raw
@@ -177,7 +216,7 @@ impl Settings {
     /// prefills it), the next ID, used up.
     pub fn new_order(&self, custom: Option<&str>) -> Result<(String, PathBuf), String> {
         let _g = self.guard();
-        let mut data = self.load();
+        let mut data = (*self.load()).clone();
         let base = Self::work_dir_of(&data);
         std::fs::create_dir_all(&base).map_err(io)?;
         let next = Self::next_id(&data, &base);
@@ -186,7 +225,11 @@ impl Settings {
                 let order = if k == 1 { name.to_string() } else { format!("{name}-{k}") };
                 let folder = base.join(&order);
                 match std::fs::create_dir(&folder) {
-                    Ok(()) => { let raw = folder.join(format!("{order}.raw")); return Ok((order, raw)); }
+                    Ok(()) => {
+                        crate::lock(&self.cache).dir_scan = None;
+                        let raw = folder.join(format!("{order}.raw"));
+                        return Ok((order, raw));
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(io(e)),
                 }
@@ -204,12 +247,12 @@ impl Settings {
 
     /// Another module's value in settings.json (the telemetry choice).
     pub fn setting(&self, key: &str) -> Option<Value> {
-        self.load().remove(key)
+        self.load().get(key).cloned()
     }
 
     pub fn set_setting(&self, key: &str, value: Value) -> Result<(), String> {
         let _g = self.guard();
-        let mut data = self.load();
+        let mut data = (*self.load()).clone();
         data.insert(key.into(), value);
         self.save(&data)
     }

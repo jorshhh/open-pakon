@@ -6,10 +6,57 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use unicorn_engine::{Arch, Mode, Prot, RegisterX86, Unicorn};
 
 use crate::pe::{align, Pe};
+
+/// Static 64 KB zero block for chunked Unicorn zero-fills (avoids multi-MB host `vec![0u8; n]` allocs).
+static ZEROS: [u8; 65536] = [0u8; 65536];
+
+pub(crate) fn write_zeros<D>(uc: &mut Unicorn<D>, mut addr: u32, mut n: usize) -> Result<(), String> {
+    while n > 0 {
+        let chunk = n.min(ZEROS.len());
+        uc.mem_write(addr as u64, &ZEROS[..chunk]).map_err(uc_err)?;
+        addr += chunk as u32;
+        n -= chunk;
+    }
+    Ok(())
+}
+
+/// Zero-allocation shared import name returned from direct-indexed stub lookup.
+#[derive(Clone)]
+pub(crate) struct StubName(Arc<str>);
+
+impl StubName {
+    pub(crate) fn from_str(s: &str) -> Self {
+        StubName(Arc::from(s))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::ops::Deref for StubName {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<&str> for StubName {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.0 == *other
+    }
+}
+
+impl std::fmt::Display for StubName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 /// Host state that can carry a fault out of a hook (hooks cannot return
 /// errors: they record one and stop the emulation).
@@ -34,6 +81,7 @@ pub(crate) fn map_image<D>(uc: &mut Unicorn<D>, pe: &Pe) -> Result<(), String> {
 
 /// Point every import at a 16-byte stub at `stub_base + 0x10 n` holding
 /// `code(name)`. Returns stub address -> import name.
+#[allow(dead_code)]
 pub(crate) fn bind_imports<D>(
     uc: &mut Unicorn<D>,
     pe: &Pe,
@@ -193,8 +241,12 @@ pub(crate) const SCRATCH: u32 = STUB_BASE + 0x00F0_1000;
 /// top and a fault to report.
 #[derive(Default)]
 pub(crate) struct AnselState {
-    stubs: HashMap<u32, String>,
+    stubs_vec: Vec<StubName>,
     heap: u32,
+    /// Highest address ever written on the bump heap; fresh pages above it are OS-zeroed.
+    heap_high_water: u32,
+    /// Reusable scratch buffer for `memset`/`memcpy`.
+    scratch: Vec<u8>,
     fault: Option<String>,
 }
 
@@ -221,7 +273,7 @@ impl AnselState {
 
     /// Every stub address with its import name.
     pub(crate) fn stub_names(&self) -> Vec<(u32, String)> {
-        self.stubs.iter().map(|(a, n)| (*a, n.clone())).collect()
+        self.stubs_vec.iter().enumerate().map(|(i, n)| (STUB_BASE + 0x10 * i as u32, n.as_str().to_string())).collect()
     }
 }
 
@@ -234,9 +286,14 @@ impl AnselHost for AnselState {
     }
 }
 
-/// The import a stub address stands for.
-pub(crate) fn stub_name<D: AnselHost>(uc: &Unicorn<D>, addr: u32) -> Option<String> {
-    uc.get_data().ansel().stubs.get(&addr).cloned()
+/// The import a stub address stands for (`O(1)` direct-indexed, zero heap allocation).
+#[inline]
+pub(crate) fn stub_name<D: AnselHost>(uc: &Unicorn<D>, addr: u32) -> Option<StubName> {
+    let off = addr.checked_sub(STUB_BASE)?;
+    if (off & 0xF) != 0 {
+        return None;
+    }
+    uc.get_data().ansel().stubs_vec.get((off >> 4) as usize).cloned()
 }
 
 /// The code at each import's stub. The hook runs before it and leaves the
@@ -260,15 +317,25 @@ fn stub_code(name: &str) -> Vec<u8> {
 pub(crate) fn bump<D: AnselHost>(uc: &mut Unicorn<D>, n: u32, data: Option<&[u8]>) -> Result<u32, String> {
     let st = uc.get_data_mut().ansel_mut();
     let p = (st.heap + 15) & !15;
-    st.heap = p + n.max(1);
-    if st.heap > HEAP_BASE + HEAP_SIZE - 0x40000 {
+    let sz = n.max(1);
+    let end = p + sz;
+    if end > HEAP_BASE + HEAP_SIZE - 0x40000 {
         return Err("emulated heap exhausted".into());
     }
-    match data {
-        Some(d) => uc.mem_write(p as u64, d),
-        None => uc.mem_write(p as u64, &vec![0u8; n.max(1) as usize]),
+    st.heap = end;
+    let dirty_end = st.heap_high_water.min(end);
+    if end > st.heap_high_water {
+        st.heap_high_water = end;
     }
-    .map_err(uc_err)?;
+    match data {
+        Some(d) => uc.mem_write(p as u64, d).map_err(uc_err)?,
+        None => {
+            // Fresh Unicorn pages above `heap_high_water` are already zeroed; only zero recycled memory.
+            if p < dirty_end {
+                write_zeros(uc, p, (dirty_end - p) as usize)?;
+            }
+        }
+    }
     Ok(p)
 }
 
@@ -302,14 +369,25 @@ pub(crate) fn crt_stub<D: AnselHost>(uc: &mut Unicorn<D>, name: &str, who: &str)
         },
         "free" | "??3@YAXPAX@Z" => 0,
         "memset" => {
-            let (d, c, n) = (arg(uc, 0), arg(uc, 1), arg(uc, 2));
-            let _ = uc.mem_write(d as u64, &vec![c as u8; n as usize]);
+            let (d, c, n) = (arg(uc, 0), arg(uc, 1) as u8, arg(uc, 2) as usize);
+            if c == 0 {
+                let _ = write_zeros(uc, d, n);
+            } else {
+                let mut buf = std::mem::take(&mut uc.get_data_mut().ansel_mut().scratch);
+                buf.resize(n, c);
+                buf[..n].fill(c);
+                let _ = uc.mem_write(d as u64, &buf[..n]);
+                uc.get_data_mut().ansel_mut().scratch = buf;
+            }
             d
         }
         "memcpy" | "memmove" => {
-            let (d, s, n) = (arg(uc, 0), arg(uc, 1), arg(uc, 2));
-            let b = read(uc, s, n as usize);
-            let _ = uc.mem_write(d as u64, &b);
+            let (d, s, n) = (arg(uc, 0), arg(uc, 1), arg(uc, 2) as usize);
+            let mut buf = std::mem::take(&mut uc.get_data_mut().ansel_mut().scratch);
+            buf.resize(n, 0);
+            let _ = uc.mem_read(s as u64, &mut buf[..n]);
+            let _ = uc.mem_write(d as u64, &buf[..n]);
+            uc.get_data_mut().ansel_mut().scratch = buf;
             d
         }
         "_setjmp3" => 0, // the normal path
@@ -361,20 +439,41 @@ pub(crate) struct Machine<D: 'static> {
 
 impl<D: AnselHost> Machine<D> {
     pub(crate) fn new(dll: &Path, data: D, stub: fn(&mut Unicorn<D>, u32)) -> Result<Machine<D>, String> {
-        let pe = Pe::read(dll)?;
+        let pe = Pe::read_cached(dll)?;
         let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, data).map_err(uc_err)?;
         map_image(&mut uc, &pe)?;
         uc.mem_map((STACK_TOP - STACK_SIZE) as u64, STACK_SIZE as u64, Prot::ALL).map_err(uc_err)?;
         uc.mem_map(HEAP_BASE as u64, HEAP_SIZE as u64, Prot::ALL).map_err(uc_err)?;
         uc.mem_map(STUB_BASE as u64, STUB_SPAN as u64, Prot::ALL).map_err(uc_err)?;
-        let stubs = bind_imports(&mut uc, &pe, STUB_BASE, stub_code)?;
+        let mut stubs_vec = Vec::with_capacity(pe.imports.len());
+        for (n, (name, iat)) in pe.imports.iter().enumerate() {
+            let addr = STUB_BASE + 0x10 * n as u32;
+            uc.mem_write(*iat as u64, &addr.to_le_bytes()).map_err(uc_err)?;
+            uc.mem_write(addr as u64, &stub_code(name)).map_err(uc_err)?;
+            stubs_vec.push(StubName(Arc::from(name.as_str())));
+        }
+        let hook_end = STUB_BASE + 0x10 * pe.imports.len().max(1) as u32 - 1;
         let st = uc.get_data_mut().ansel_mut();
-        st.stubs = stubs;
+        st.stubs_vec = stubs_vec;
         st.heap = HEAP_BASE;
+        st.heap_high_water = HEAP_BASE;
         uc.mem_write(RET_MAGIC as u64, &[0xF4]).map_err(uc_err)?; // hlt
-        uc.add_code_hook(STUB_BASE as u64, (STUB_BASE + STUB_SPAN - 1) as u64, move |uc, addr, _| stub(uc, addr as u32))
+        uc.add_code_hook(STUB_BASE as u64, hook_end as u64, move |uc, addr, _| stub(uc, addr as u32))
             .map_err(uc_err)?;
         Ok(Machine { uc })
+    }
+
+    pub(crate) fn write_i16s(&mut self, addr: u32, vals: &[i16]) -> Result<(), String> {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `&[i16]` is valid to view as `&[u8]` on little-endian hosts.
+            let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr().cast::<u8>(), std::mem::size_of_val(vals)) };
+            self.write(addr, bytes)
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            self.write(addr, &le_i16s(vals))
+        }
     }
 
     pub(crate) fn alloc(&mut self, n: u32, data: Option<&[u8]>) -> Result<u32, String> {

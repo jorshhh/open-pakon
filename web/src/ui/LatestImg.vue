@@ -2,28 +2,59 @@
 // An image that only loads the newest `src` asked for and keeps showing the
 // last one until it is ready: quick clicks skip the renders in between and
 // the picture never blanks. A `src` that fails is not asked for again
-// until another one comes.
-import { ref, watch } from 'vue';
+// until another one comes. With `lazy`, defers loading until near the viewport.
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
-const props = defineProps<{ src: string; alt?: string }>();
+defineOptions({ inheritAttrs: false });
+const props = defineProps<{ src: string; alt?: string; lazy?: boolean }>();
+const host = ref<HTMLElement | null>(null);
 const shown = ref('');
+let visible = !props.lazy;
+let alive = true;
 let loading = '';
 let want = '';
 let failed = '';
+let io: IntersectionObserver | null = null;
 
 function next() {
-  if (loading || want === shown.value || want === failed) return;
+  if (!alive || !visible || !want || loading || want === shown.value || want === failed) return;
   const s = (loading = want);
   const img = new Image();
   img.src = s;
   img.decode()
-    .then(() => { shown.value = s; })
-    .catch(() => { failed = s; })
-    .finally(() => { loading = ''; next(); });
+    .then(() => { if (alive) shown.value = s; })
+    .catch(() => { if (alive) failed = s; })
+    .finally(() => {
+      loading = '';
+      if (alive) next();
+    });
 }
 watch(() => props.src, s => { want = s; next(); }, { immediate: true });
+
+onMounted(() => {
+  if (!props.lazy || !host.value || typeof IntersectionObserver === 'undefined') {
+    visible = true;
+    next();
+    return;
+  }
+  io = new IntersectionObserver(entries => {
+    if (entries.some(e => e.isIntersecting)) {
+      visible = true;
+      next();
+    }
+  }, { rootMargin: '200px' });
+  io.observe(host.value);
+});
+
+onBeforeUnmount(() => {
+  alive = false;
+  io?.disconnect();
+  io = null;
+});
 </script>
 
 <template>
-  <img v-if="shown" :src="shown" :alt="alt ?? ''" draggable="false">
+  <div ref="host" class="size-full">
+    <img v-if="shown" v-bind="$attrs" :src="shown" :alt="alt ?? ''" draggable="false">
+  </div>
 </template>

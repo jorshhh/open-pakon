@@ -215,9 +215,13 @@ pub fn jpeg_with_info(jpg: &[u8], info: &PhotoInfo) -> Result<Vec<u8>, String> {
 /// A TIFF with `info` in its tags: a new IFD0 goes at the end of the file
 /// and the header points to it (the pixels and old values stay where they are).
 pub fn tiff_with_info(tif: &[u8], info: &PhotoInfo) -> Result<Vec<u8>, String> {
-    let (mut ifd0, mut exif) = read_tiff(tif).ok_or("not a TIFF this app wrote")?;
+    tiff_with_info_owned(tif.to_vec(), info)
+}
+
+/// [`tiff_with_info`] mutating an owned buffer in place (avoids cloning multi-MB TIFFs).
+fn tiff_with_info_owned(mut out: Vec<u8>, info: &PhotoInfo) -> Result<Vec<u8>, String> {
+    let (mut ifd0, mut exif) = read_tiff(&out).ok_or("not a TIFF this app wrote")?;
     apply(&mut ifd0, &mut exif, info);
-    let mut out = tif.to_vec();
     if out.len() % 2 == 1 {
         out.push(0);
     }
@@ -232,7 +236,7 @@ pub fn copy_with_info(from: &Path, to: &Path, info: &PhotoInfo) -> Result<(), St
     let b = std::fs::read(from).map_err(|e| format!("{}: {e}", from.display()))?;
     let out = match b.get(..2) {
         Some([0xFF, 0xD8]) => jpeg_with_info(&b, info)?,
-        _ => tiff_with_info(&b, info)?,
+        _ => tiff_with_info_owned(b, info)?,
     };
     std::fs::write(to, out).map_err(|e| format!("{}: {e}", to.display()))
 }

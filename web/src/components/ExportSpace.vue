@@ -86,10 +86,22 @@ const short = (d?: string) => (d ? d.replace(/^(\d{4})-(\d\d)-(\d\d)$/, '$3.$2.$
 // The page fits the window, as Adjust does: frames and panel down to the bar.
 const body = ref<HTMLElement | null>(null);
 const boxH = ref(480);
-const measure = () => { if (body.value) boxH.value = fitHeight(body.value); };
-watch(() => [app.space, n.value], () => nextTick(measure));
-onMounted(() => { window.addEventListener('resize', measure); nextTick(measure); });
-onBeforeUnmount(() => window.removeEventListener('resize', measure));
+let measureRaf = 0;
+const measure = () => {
+  measureRaf = 0;
+  if (app.space !== 'export' || !body.value) return;
+  boxH.value = fitHeight(body.value);
+};
+const scheduleMeasure = () => {
+  if (app.space !== 'export' || measureRaf) return;
+  measureRaf = requestAnimationFrame(measure);
+};
+watch(() => [app.space, n.value], () => { if (app.space === 'export') nextTick(scheduleMeasure); });
+onMounted(() => { window.addEventListener('resize', scheduleMeasure); nextTick(scheduleMeasure); });
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', scheduleMeasure);
+  if (measureRaf) cancelAnimationFrame(measureRaf);
+});
 
 // The formats ticked (remembered), saved one after another.
 const picked = ref<string[]>((store.get('pakon-save-formats') ?? 'jpeg').split(',').filter(f => formats.some(x => x.fmt === f)));

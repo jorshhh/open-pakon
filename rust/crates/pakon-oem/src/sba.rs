@@ -527,6 +527,8 @@ pub struct RollBalance {
     dmin: Option<[i64; 3]>,
     fos_out: Option<u32>,
     scp: Option<ScpLuts>,
+    /// Post-SCP `pass1` impl pointers from the final FOS pass (each consumed at most once by `pass2`).
+    fos_impls: Vec<Option<u32>>,
 }
 
 impl RollBalance {
@@ -536,20 +538,21 @@ impl RollBalance {
         let (mff, max_fos) = (s.dpi_short(0x3C), s.dpi_short(0x3E));
         let take = max_fos.max(0) as usize;
         if (roll.len() as i64) < (mff as i64).max(1) {
-            return Ok(RollBalance { s, dmin, fos_out: None, scp: None });
+            return Ok(RollBalance { s, dmin, fos_out: None, scp: None, fos_impls: Vec::new() });
         }
-        fn fos(s: &mut Sba, imgs: impl Iterator<Item = Array3<i16>>, dmin: Option<[i64; 3]>) -> Result<u32, String> {
-            let impls = imgs.map(|f| s.pass1(f.view(), true, dmin)).collect::<Result<Vec<_>, _>>()?;
-            s.fos(&impls)
-        }
-        let fos_out = fos(&mut s, roll.iter().take(take).cloned(), dmin)?;
+        let impls = roll.iter().take(take).map(|f| s.pass1(f.view(), true, dmin)).collect::<Result<Vec<_>, _>>()?;
+        let fos_out = s.fos(&impls)?;
         let Some(p) = scp.filter(|p| p.use_scp) else {
-            return Ok(RollBalance { s, dmin, fos_out: Some(fos_out), scp: None });
+            return Ok(RollBalance { s, dmin, fos_out: Some(fos_out), scp: None, fos_impls: impls.into_iter().map(Some).collect() });
         };
         let luts = s.scp_luts(fos_out, p)?;
         let dmin = if p.modify_dmin { dmin.map(|d| std::array::from_fn(|c| luts[c][d[c].clamp(0, 4095) as usize] as i64)) } else { dmin };
-        let fos_out = fos(&mut s, roll.iter().take(take).map(|f| apply_scp(f.view(), &luts)), dmin)?;
-        Ok(RollBalance { s, dmin, fos_out: Some(fos_out), scp: Some(luts) })
+        let impls = roll.iter().take(take).map(|f| {
+            let mapped = apply_scp(f.view(), &luts);
+            s.pass1(mapped.view(), true, dmin)
+        }).collect::<Result<Vec<_>, _>>()?;
+        let fos_out = s.fos(&impls)?;
+        Ok(RollBalance { s, dmin, fos_out: Some(fos_out), scp: Some(luts), fos_impls: impls.into_iter().map(Some).collect() })
     }
 
     /// The roll's SCP LUTs, when the stage ran.
@@ -559,11 +562,11 @@ impl RollBalance {
 
     /// The frame's RPD shift (R, G, B) for its analysis image (before the SCP LUTs).
     pub fn shift(&mut self, frame: ArrayView3<i16>) -> Result<[i16; 3], String> {
-        let mapped = match &self.scp {
-            Some(l) => apply_scp(frame, l),
-            None => frame.to_owned(),
+        let mapped = self.scp.as_ref().map(|l| apply_scp(frame, l));
+        let frame = match &mapped {
+            Some(m) => m.view(),
+            None => frame.view(),
         };
-        let frame = mapped.view();
         let s = &mut self.s;
         match self.fos_out {
             None => {
@@ -575,6 +578,19 @@ impl RollBalance {
                 s.pass2(imp, fo)
             }
         }
+    }
+
+    /// Like [`Self::shift`], reusing the `pass1` result already computed for `roll[roll_idx]`
+    /// during [`Self::new`] (when available and not yet consumed by `pass2`).
+    fn shift_reusing(&mut self, frame: ArrayView3<i16>, roll_idx: Option<usize>) -> Result<[i16; 3], String> {
+        if let (Some(fo), Some(j)) = (self.fos_out, roll_idx) {
+            if let Some(slot) = self.fos_impls.get_mut(j) {
+                if let Some(imp) = slot.take() {
+                    return self.s.pass2(imp, fo);
+                }
+            }
+        }
+        self.shift(frame)
     }
 }
 
@@ -602,9 +618,53 @@ pub fn roll_balance(
     dmin: Option<[i64; 3]>,
     scp: Option<&ScpParams>,
 ) -> Result<(Vec<[f32; 3]>, Option<ScpLuts>), String> {
-    let mut rb = RollBalance::new(Sba::new(dll, dir, dpi)?, roll.unwrap_or(frames), dmin, scp)?;
-    let shifts = frames.iter().map(|f| rb.shift(f.view()).map(|s| s.map(|v| v as f32))).collect::<Result<_, _>>()?;
+    let roll_slice = roll.unwrap_or(frames);
+    let mut rb = RollBalance::new(Sba::new(dll, dir, dpi)?, roll_slice, dmin, scp)?;
+    let shifts = frames
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            // Fast match: same index first (covers full-roll balance), else scan roll_slice.
+            let matched = if roll.is_none() {
+                Some(i)
+            } else if roll_slice.get(i).is_some_and(|r| r == f) {
+                Some(i)
+            } else {
+                roll_slice.iter().enumerate().find(|&(j, r)| rb.fos_impls.get(j).is_some_and(Option::is_some) && r == f).map(|(j, _)| j)
+            };
+            rb.shift_reusing(f.view(), matched).map(|s| s.map(|v| v as f32))
+        })
+        .collect::<Result<_, _>>()?;
     Ok((shifts, rb.scp))
+}
+
+/// Exact `stats::percentile` over a `[u32; 65536]` histogram of `u16` samples.
+fn hist_percentile_u16(hist: &[u32; 65536], n: usize, pct: f64) -> f32 {
+    if n == 0 {
+        return f32::NAN;
+    }
+    let vi = (n - 1) as f64 * (pct / 100.0);
+    let i = vi.floor() as usize;
+    let g = vi - i as f64;
+    let want_hi = (i + 1).min(n - 1);
+    let (mut acc, mut lo, mut hi) = (0usize, 0f32, 0f32);
+    let mut got_lo = false;
+    for (val, &cnt) in hist.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        acc += cnt as usize;
+        if !got_lo && acc > i {
+            lo = val as f32;
+            got_lo = true;
+        }
+        if acc > want_hi {
+            hi = val as f32;
+            break;
+        }
+    }
+    let d = hi - lo;
+    if g >= 0.5 { hi - d * (1.0 - g) as f32 } else { lo + d * g as f32 }
 }
 
 /// The strip's film base like TLB.dll's FN_bFindTmax: per channel the level
@@ -616,29 +676,50 @@ pub fn film_base(ribbon: ArrayView3<u16>, first_frame: usize, rows_per_mm: f64, 
     let w = ribbon.len_of(Axis(1));
     let (c0, c1) = (w / 8, w - w / 8);
     let ff = first_frame.min(ribbon.len_of(Axis(0)));
-    if ff == 0 {
+    if ff == 0 || c0 >= c1 {
         return None;
     }
-    let level: Vec<f32> = (0..ff)
-        .map(|r| {
-            let row: Vec<f32> = (c0..c1).map(|x| ribbon[(r, x, 1)] as f32).collect();
-            stats::pairwise_sum(&row) / row.len() as f32
-        })
-        .collect();
-    let k = ((2.0 * rows_per_mm) as usize).max(1);
-    let gate = level[..k.min(level.len())].iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
-    let thr = (0.9 * gate) as f32;
-    let first = level.iter().position(|&v| v < thr)?;
+    let mut row = vec![0f32; c1 - c0];
+    let row_mean = |r: usize, buf: &mut [f32]| -> f32 {
+        for (o, x) in buf.iter_mut().zip(c0..c1) {
+            *o = ribbon[(r, x, 1)] as f32;
+        }
+        stats::pairwise_sum(buf) / buf.len() as f32
+    };
+    let k = ((2.0 * rows_per_mm) as usize).max(1).min(ff);
+    let mut head = Vec::with_capacity(k);
+    let mut gate = f32::NEG_INFINITY;
+    for r in 0..k {
+        let m = row_mean(r, &mut row);
+        gate = gate.max(m);
+        head.push(m);
+    }
+    let thr = (0.9 * gate as f64) as f32;
+    let first = head.iter().position(|&v| v < thr).or_else(|| (k..ff).find(|&r| row_mean(r, &mut row) < thr))?;
     let m = (margin_mm * rows_per_mm) as i64;
     let (r0, r1) = (first as i64 + m, first_frame as i64 - m);
     if ((r1 - r0) as f64) < min_mm * rows_per_mm {
         return None;
     }
     let seg = ribbon.slice(s![r0 as usize..r1 as usize, c0..c1, ..]);
-    Some(std::array::from_fn(|c| {
-        let mut v: Vec<f32> = seg.index_axis(Axis(2), c).iter().map(|&x| x as f32).collect();
-        stats::percentile(&mut v, 99.9) as f64
-    }))
+    let mut hists: [Box<[u32; 65536]>; 3] = std::array::from_fn(|_| Box::new([0u32; 65536]));
+    let total = seg.len_of(Axis(0)) * seg.len_of(Axis(1));
+    for row_view in seg.outer_iter() {
+        if let Some(sl) = row_view.as_slice() {
+            for px in sl.chunks_exact(3) {
+                hists[0][px[0] as usize] += 1;
+                hists[1][px[1] as usize] += 1;
+                hists[2][px[2] as usize] += 1;
+            }
+        } else {
+            for px in row_view.outer_iter() {
+                hists[0][px[0] as usize] += 1;
+                hists[1][px[1] as usize] += 1;
+                hists[2][px[2] as usize] += 1;
+            }
+        }
+    }
+    Some(std::array::from_fn(|c| hist_percentile_u16(&hists[c], total, 99.9) as f64))
 }
 
 /// numpy's `np.rint` for f32 (round half to even).
@@ -666,8 +747,73 @@ pub const KCDFS_W: usize = 375;
 
 /// [`analysis_image`] at an explicit landscape size `h x w`.
 pub fn analysis_image_sized(raw: ArrayView3<u16>, negmat: &Matrix, lut: &[f32], h: usize, w: usize) -> Array3<i16> {
-    // np.rot90: out[i, j] = a[j, W - 1 - i]
-    let a = if raw.len_of(Axis(0)) > raw.len_of(Axis(1)) {
+    let (rh, rw, _) = raw.dim();
+    let rotated = rh > rw;
+    let (ah, aw) = if rotated { (rw, rh) } else { (rh, rw) };
+    let (sy, sx) = (ah / h, aw / w);
+    let (y0, x0) = ((ah - sy * h) / 2, (aw - sx * w) / 2);
+    let count = (sy * sx) as f32;
+    let mut small = Array3::<u16>::zeros((h, w, 3));
+
+    // When `sy * sx <= 256`, the exact integer sum of up to 256 `u16`s is at most `256 * 65535 < 2^24`,
+    // which `f32` represents exactly. Accumulating in contiguous row-major order of `raw` is therefore
+    // bit-identical to `y`-then-`x` `f32` summation while avoiding 12 KB cache-strided reads.
+    if sy > 0 && sx > 0 && sy * sx <= 256 {
+        if let Some(sl) = raw.as_slice() {
+            let mut sums = vec![[0u32; 3]; h * w];
+            if rotated {
+                // rot90: a[ay, ax, c] == raw[ax, rw - 1 - ay, c]
+                // ay in y0..y0 + h*sy -> col = rw - 1 - ay; ax in x0..x0 + w*sx -> row = ax.
+                let col_hi = rw - 1 - y0;
+                for j in 0..w {
+                    let row_start = x0 + j * sx;
+                    for rr in row_start..row_start + sx {
+                        let base = rr * rw * 3;
+                        for i in 0..h {
+                            let c_end = col_hi - i * sy;
+                            let c_start = c_end + 1 - sy;
+                            let acc = &mut sums[i * w + j];
+                            let mut p = base + c_start * 3;
+                            for _ in 0..sy {
+                                acc[0] += sl[p] as u32;
+                                acc[1] += sl[p + 1] as u32;
+                                acc[2] += sl[p + 2] as u32;
+                                p += 3;
+                            }
+                        }
+                    }
+                }
+            } else {
+                for i in 0..h {
+                    let row_start = y0 + i * sy;
+                    for rr in row_start..row_start + sy {
+                        let base = rr * rw * 3;
+                        for j in 0..w {
+                            let c_start = x0 + j * sx;
+                            let acc = &mut sums[i * w + j];
+                            let mut p = base + c_start * 3;
+                            for _ in 0..sx {
+                                acc[0] += sl[p] as u32;
+                                acc[1] += sl[p + 1] as u32;
+                                acc[2] += sl[p + 2] as u32;
+                                p += 3;
+                            }
+                        }
+                    }
+                }
+            }
+            let out_sl = small.as_slice_mut().expect("contiguous");
+            for (dst, s) in out_sl.chunks_exact_mut(3).zip(&sums) {
+                dst[0] = rint(s[0] as f32 / count).clamp(0.0, 65535.0) as u16;
+                dst[1] = rint(s[1] as f32 / count).clamp(0.0, 65535.0) as u16;
+                dst[2] = rint(s[2] as f32 / count).clamp(0.0, 65535.0) as u16;
+            }
+            return colour::rpd_image(small.view(), negmat, lut).mapv(|v| rint(v) as i16);
+        }
+    }
+
+    // Fallback (strided view or large blocks > 256 px): fused 3-channel pass in exact `y`-then-`x` order.
+    let a = if rotated {
         let mut v = raw;
         v.swap_axes(0, 1);
         v.invert_axis(Axis(0));
@@ -675,21 +821,19 @@ pub fn analysis_image_sized(raw: ArrayView3<u16>, negmat: &Matrix, lut: &[f32], 
     } else {
         raw
     };
-    let (sy, sx) = (a.len_of(Axis(0)) / h, a.len_of(Axis(1)) / w);
-    let (y0, x0) = ((a.len_of(Axis(0)) - sy * h) / 2, (a.len_of(Axis(1)) - sx * w) / 2);
-    let count = (sy * sx) as f32;
-    let mut small = Array3::<u16>::zeros((h, w, 3));
     for i in 0..h {
         for j in 0..w {
-            for c in 0..3 {
-                // reshape(h, sy, w, sx, 3).mean(axis=(1, 3)): f32, y then x
-                let mut s = 0.0f32;
-                for y in 0..sy {
-                    for x in 0..sx {
-                        s += a[(y0 + i * sy + y, x0 + j * sx + x, c)] as f32;
-                    }
+            let mut s = [0.0f32; 3];
+            for y in 0..sy {
+                for x in 0..sx {
+                    let (yy, xx) = (y0 + i * sy + y, x0 + j * sx + x);
+                    s[0] += a[(yy, xx, 0)] as f32;
+                    s[1] += a[(yy, xx, 1)] as f32;
+                    s[2] += a[(yy, xx, 2)] as f32;
                 }
-                small[(i, j, c)] = rint(s / count).clamp(0.0, 65535.0) as u16;
+            }
+            for c in 0..3 {
+                small[(i, j, c)] = rint(s[c] / count).clamp(0.0, 65535.0) as u16;
             }
         }
     }

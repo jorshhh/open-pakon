@@ -1,15 +1,15 @@
 <script setup lang="ts">
 // A newer release is out (pakon-web update.rs). Shown until Later; it
 // comes back at the next launch.
-import { computed, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, ref } from 'vue';
 import { postJSON } from '../api';
 import { app } from '../state/app';
 import Btn from '../ui/Btn.vue';
 
 const u = computed(() => app.status?.update ?? null);
 const busyMsg = ref('');
-// the normal line comes back at the next status poll, as it always did
-watch(() => app.status, () => { busyMsg.value = ''; });
+let busyTimer = 0;
+onBeforeUnmount(() => clearTimeout(busyTimer));
 
 const text = computed(() => {
   if (busyMsg.value) return busyMsg.value;
@@ -26,7 +26,12 @@ const text = computed(() => {
 
 async function get() {
   const d = await postJSON('/api/update/open').then(r => r.json());
-  if (d.busy) { busyMsg.value = 'Finish the scan first.'; return; }
+  if (d.busy) {
+    busyMsg.value = 'Finish the scan first.';
+    clearTimeout(busyTimer);
+    busyTimer = window.setTimeout(() => { busyMsg.value = ''; }, 3000);
+    return;
+  }
   if (d.installing) return;
   if (!d.opened) window.open(d.url, '_blank', 'noopener');
 }

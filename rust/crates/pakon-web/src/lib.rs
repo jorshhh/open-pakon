@@ -39,10 +39,11 @@ mod sse;
 pub mod telemetry;
 pub mod update;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime};
 
 use axum::body::Bytes;
 use axum::extract::Request;
@@ -84,6 +85,64 @@ pub enum Pick {
 /// None when cancelled. Blocks until the dialog closes.
 pub type Picker = dyn Fn(Pick, Option<PathBuf>) -> Option<PathBuf> + Send + Sync;
 
+/// Cache key for rendered Adjust preview JPEGs.
+pub(crate) type PreviewKey = (u64, usize, Option<pakon_image::colour::Adjust>, (i32, bool, bool), usize);
+
+const PREVIEW_CACHE_MAX_ENTRIES: usize = 96;
+const PREVIEW_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Default)]
+struct PreviewJpegCache {
+    map: HashMap<PreviewKey, Bytes>,
+    order: VecDeque<PreviewKey>,
+    bytes: usize,
+}
+
+impl PreviewJpegCache {
+    fn get(&mut self, key: &PreviewKey) -> Option<Bytes> {
+        let v = self.map.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            self.order.remove(pos);
+            self.order.push_back(*key);
+        }
+        Some(v)
+    }
+
+    fn insert(&mut self, key: PreviewKey, val: Bytes) {
+        if val.len() > PREVIEW_CACHE_MAX_BYTES / 2 {
+            return;
+        }
+        if let Some(old) = self.map.insert(key, val.clone()) {
+            self.bytes = self.bytes.saturating_sub(old.len());
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(pos);
+            }
+        }
+        self.bytes += val.len();
+        self.order.push_back(key);
+        while self.order.len() > PREVIEW_CACHE_MAX_ENTRIES || self.bytes > PREVIEW_CACHE_MAX_BYTES {
+            let Some(old_k) = self.order.pop_front() else { break };
+            if let Some(old_v) = self.map.remove(&old_k) {
+                self.bytes = self.bytes.saturating_sub(old_v.len());
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
+struct EepromDirCache {
+    override_env: Option<std::ffi::OsString>,
+    root_mtime: Option<SystemTime>,
+    serial: Option<u64>,
+    at: Instant,
+    dir: Option<PathBuf>,
+}
+
 /// The roll being worked on.
 #[derive(Default)]
 pub struct Roll {
@@ -93,11 +152,12 @@ pub struct Roll {
     pub frames: Vec<pakon_roll::FrameFiles>,
     /// `prescan`'s metadata (ribbon path, film base, pitch, centres...).
     pub prescan: Option<pakon_roll::Meta>,
-    /// Adjust's small renders of the boxes (none until Adjust opens them).
+    /// Adjust's small renders of the boxes (none until Adjust opens them), with its monotonic cache ID.
     pub previews: Option<Arc<pakon_roll::Previewer>>,
+    pub previews_id: u64,
     /// The last few preview sets made, newest first, by boxes and colour engine
     /// ([`PREVIEWS_KEPT`]): switching back to one shows it at once.
-    pub previews_kept: Vec<(String, Arc<pakon_roll::Previewer>)>,
+    pub previews_kept: Vec<(String, u64, Arc<pakon_roll::Previewer>)>,
     pub processing: bool,
 }
 
@@ -111,6 +171,7 @@ impl Roll {
         self.frames.clear();
         self.prescan = None;
         self.previews = None;
+        self.previews_id = 0;
         self.previews_kept.clear();
     }
 
@@ -146,6 +207,12 @@ pub struct App {
     device_busy: AtomicBool,
     /// Image jobs run one at a time.
     jobs: Mutex<()>,
+    /// Bounds concurrent `/api/adjust/{n}` renders so 6 HTTP/1.1 connections do not
+    /// oversubscribe the global Rayon pool or thrash PSI 2.4's `fields` LRU.
+    pub(crate) preview_sem: Arc<tokio::sync::Semaphore>,
+    preview_cache: Mutex<PreviewJpegCache>,
+    next_preview_id: AtomicU64,
+    eeprom_dir_cache: Mutex<Option<EepromDirCache>>,
     /// Set by the window app: a second launch brings the running window to
     /// the front instead of starting another service.
     focus: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
@@ -162,6 +229,8 @@ impl App {
     pub fn new(root: PathBuf) -> Arc<App> {
         let paths = Paths::new(root);
         let settings = Arc::new(orders::Settings::new(paths.settings.clone()));
+        let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+        let preview_permits = if cpus > 4 { 2 } else { 1 };
         Arc::new(App {
             eeprom: eeprom::Eeprom::new(pakon_roll::eeprom_root(&paths.root)),
             loads: loads::Loads::new(paths.settings.with_file_name("firmware-loads.json")),
@@ -175,12 +244,32 @@ impl App {
             scan_stop: AtomicBool::new(false),
             device_busy: AtomicBool::new(false),
             jobs: Mutex::new(()),
+            preview_sem: Arc::new(tokio::sync::Semaphore::new(preview_permits)),
+            preview_cache: Mutex::new(PreviewJpegCache::default()),
+            next_preview_id: AtomicU64::new(1),
+            eeprom_dir_cache: Mutex::new(None),
             focus: Mutex::new(None),
             picker: Mutex::new(None),
             updater: Mutex::new(None),
             update_seen: Mutex::new(HashSet::new()),
             live_preview: Mutex::new(None),
         })
+    }
+
+    pub(crate) fn alloc_preview_id(&self) -> u64 {
+        self.next_preview_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub(crate) fn preview_cache_get(&self, key: &PreviewKey) -> Option<Bytes> {
+        lock(&self.preview_cache).get(key)
+    }
+
+    pub(crate) fn preview_cache_insert(&self, key: PreviewKey, val: Bytes) {
+        lock(&self.preview_cache).insert(key, val);
+    }
+
+    pub(crate) fn preview_cache_clear(&self) {
+        lock(&self.preview_cache).clear();
     }
 
     pub(crate) fn roll(&self) -> MutexGuard<'_, Roll> {
@@ -190,11 +279,41 @@ impl App {
     /// The image pipeline's configuration, with the connected scanner's
     /// EEPROM archive.
     pub(crate) fn env(&self) -> pakon_roll::Env {
-        pakon_roll::Env::from_env(&self.paths.root, self.eeprom.connected_serial())
+        let mut env = pakon_roll::Env::from_env(&self.paths.root, self.eeprom.connected_serial());
+        env.eeprom_dir = self.eeprom_dir();
+        env
+    }
+
+    pub(crate) fn invalidate_eeprom_dir_cache(&self) {
+        *lock(&self.eeprom_dir_cache) = None;
     }
 
     pub(crate) fn eeprom_dir(&self) -> Option<PathBuf> {
-        pakon_roll::find_eeprom_dir(&self.paths.root, self.eeprom.connected_serial())
+        let override_env = std::env::var_os("PAKON_EEPROM_DIR").filter(|v| !v.is_empty());
+        let serial = self.eeprom.connected_serial();
+        let root = pakon_roll::eeprom_root(&self.paths.root);
+        let root_mtime = std::fs::metadata(&root).ok().and_then(|m| m.modified().ok());
+        {
+            let guard = lock(&self.eeprom_dir_cache);
+            if let Some(c) = guard.as_ref() {
+                if c.override_env == override_env
+                    && c.root_mtime == root_mtime
+                    && c.serial == serial
+                    && c.at.elapsed() < Duration::from_secs(30)
+                {
+                    return c.dir.clone();
+                }
+            }
+        }
+        let dir = pakon_roll::find_eeprom_dir(&self.paths.root, serial);
+        *lock(&self.eeprom_dir_cache) = Some(EepromDirCache {
+            override_env,
+            root_mtime,
+            serial,
+            at: Instant::now(),
+            dir: dir.clone(),
+        });
+        dir
     }
 
     /// What a second launch of the window app calls (POST /api/app/focus).
@@ -258,7 +377,10 @@ impl App {
         self.env().clear_work(true);
         self.telemetry.start();
         let me = self.clone();
-        std::thread::spawn(move || me.eeprom.sync());
+        std::thread::spawn(move || {
+            me.eeprom.sync();
+            me.invalidate_eeprom_dir_cache();
+        });
     }
 
     /// Before the process exits: end a running scan or eject as at the end

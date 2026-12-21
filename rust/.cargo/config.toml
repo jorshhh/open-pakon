@@ -1,3 +1,7 @@
 [env]
 # see packaging/macos/cc-x86_64
 CC_x86_64_apple_darwin = { value = "../packaging/macos/cc-x86_64", relative = true }
+
+# macOS 13+ Intel Macs are all Kaby Lake+ (AVX2/FMA)
+[target.x86_64-apple-darwin]
+rustflags = ["-C", "target-cpu=x86-64-v3"]

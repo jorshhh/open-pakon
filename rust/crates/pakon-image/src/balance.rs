@@ -7,24 +7,80 @@ use rayon::prelude::*;
 use crate::colour::{self, Balance, Matrix};
 use crate::stats;
 
+/// Exact `stats::percentile` over a `[u32; 65536]` histogram of `u16` values in `0..limit`.
+fn hist_percentile(hist: &[u32], n: usize, pct: f64) -> f32 {
+    if n == 0 {
+        return f32::NAN;
+    }
+    let vi = (n - 1) as f64 * (pct / 100.0);
+    let i = vi.floor() as usize;
+    let g = vi - i as f64;
+    let want_hi = (i + 1).min(n - 1);
+    let (mut acc, mut lo, mut hi) = (0usize, 0f32, 0f32);
+    let mut got_lo = false;
+    for (val, &cnt) in hist.iter().enumerate() {
+        if cnt == 0 {
+            continue;
+        }
+        acc += cnt as usize;
+        if !got_lo && acc > i {
+            lo = val as f32;
+            got_lo = true;
+        }
+        if acc > want_hi {
+            hi = val as f32;
+            break;
+        }
+    }
+    let d = hi - lo;
+    if g >= 0.5 { hi - d * (1.0 - g) as f32 } else { lo + d * g as f32 }
+}
+
 /// Per-channel film base: the median over `nwin` local row bands of each
 /// channel's `pct` percentile below `sat` (a whole-roll percentile is
 /// dominated by blown highlights). Raw 16-bit, at least 1.
 pub fn measure_dmin(rgb: ArrayView3<u16>, pct: f64, sat: f32, nwin: usize, winrows: usize) -> [f32; 3] {
     let n = rgb.len_of(Axis(0));
+    let below_end = if sat <= 0.0 {
+        0usize
+    } else if sat > 65535.0 {
+        65536
+    } else {
+        let k = sat as usize;
+        if (k as f32) < sat { k + 1 } else { k }
+    };
     let bands: Vec<[f32; 3]> = (0..nwin)
         .into_par_iter()
         .map(|w| {
             let r0 = ((w as f64 + 0.5) / nwin as f64 * n as f64) as usize;
             let seg = rgb.slice(s![r0..(r0 + winrows).min(n), .., ..]);
+            let mut hists = [vec![0u32; 65536], vec![0u32; 65536], vec![0u32; 65536]];
+            let mut below_cnt = [0usize; 3];
+            let mut all_cnt = 0usize;
+            if let Some(sl) = seg.as_slice() {
+                for px in sl.chunks_exact(3) {
+                    for c in 0..3 {
+                        let v = px[c] as usize;
+                        hists[c][v] += 1;
+                        below_cnt[c] += usize::from(v < below_end);
+                    }
+                }
+                all_cnt = sl.len() / 3;
+            } else {
+                for px in seg.lanes(Axis(2)) {
+                    for c in 0..3 {
+                        let v = px[c] as usize;
+                        hists[c][v] += 1;
+                        below_cnt[c] += usize::from(v < below_end);
+                    }
+                    all_cnt += 1;
+                }
+            }
             std::array::from_fn(|c| {
-                let all: Vec<f32> = seg.index_axis(Axis(2), c).iter().map(|&v| v as f32).collect();
-                let mut below: Vec<f32> = all.iter().copied().filter(|&v| v < sat).collect();
-                if below.is_empty() {
-                    let mut all = all;
-                    stats::percentile(&mut all, pct)
+                if below_cnt[c] > 0 {
+                    hist_percentile(&hists[c][..below_end], below_cnt[c], pct)
                 } else {
-                    stats::percentile(&mut below, pct)
+                    hist_percentile(&hists[c], all_cnt, pct)
                 }
             })
         })
