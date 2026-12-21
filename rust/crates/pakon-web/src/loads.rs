@@ -16,9 +16,16 @@ use serde_json::{json, Value};
 /// Loads kept: enough for a day of power cycles.
 const KEEP: usize = 16;
 
+#[derive(Default)]
+struct LoadsCache {
+    loaded: bool,
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    entries: Vec<Value>,
+}
+
 pub struct Loads {
     path: PathBuf,
-    lock: Mutex<()>,
+    lock: Mutex<LoadsCache>,
 }
 
 /// The one warm scanner, if there is exactly one; Err when USB can't be listed.
@@ -27,23 +34,35 @@ pub fn warm_device() -> Result<Option<DevInfo>, device::UsbError> {
     Ok(<[DevInfo; 1]>::try_from(warm).ok().map(|[d]| d))
 }
 
+fn file_stamp(path: &std::path::Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+    std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()))
+}
+
 impl Loads {
     pub fn new(path: PathBuf) -> Loads {
-        Loads { path, lock: Mutex::new(()) }
+        Loads { path, lock: Mutex::new(LoadsCache::default()) }
     }
 
-    fn read(&self) -> Vec<Value> {
-        std::fs::read_to_string(&self.path)
+    fn read_cached(&self, cache: &mut LoadsCache) -> Vec<Value> {
+        let stamp = file_stamp(&self.path);
+        if cache.loaded && cache.stamp == stamp {
+            return cache.entries.clone();
+        }
+        let entries = std::fs::read_to_string(&self.path)
             .ok()
             .and_then(|t| serde_json::from_str::<Value>(&t).ok())
             .and_then(|v| v["loads"].as_array().cloned())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        cache.loaded = true;
+        cache.stamp = stamp;
+        cache.entries = entries.clone();
+        entries
     }
 
     /// Note a scanner Pakon just loaded (best effort).
     pub fn record(&self, dev: &DevInfo) {
-        let _l = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut loads = self.read();
+        let mut cache = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut loads = self.read_cached(&mut cache);
         loads.retain(|l| !(l["bus"] == json!(dev.bus) && l["address"] == json!(dev.address)));
         loads.push(json!({"bus": dev.bus, "address": dev.address, "at": chrono::Local::now().to_rfc3339()}));
         let skip = loads.len().saturating_sub(KEEP);
@@ -51,13 +70,22 @@ impl Loads {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = std::fs::write(&self.path, serde_json::to_string_pretty(&json!({"loads": loads})).unwrap_or_default());
+        if std::fs::write(&self.path, serde_json::to_string_pretty(&json!({"loads": loads})).unwrap_or_default()).is_ok() {
+            cache.loaded = true;
+            cache.stamp = file_stamp(&self.path);
+            cache.entries = loads;
+        }
     }
 
     /// Whether Pakon loaded this warm scanner's firmware.
     pub fn ours(&self, dev: &DevInfo) -> bool {
-        let _l = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        self.read().iter().any(|l| l["bus"] == json!(dev.bus) && l["address"] == json!(dev.address))
+        let mut cache = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.read_cached(&mut cache).iter().any(|l| l["bus"] == json!(dev.bus) && l["address"] == json!(dev.address))
+    }
+
+    /// Whether an already-discovered warm scanner was started by other software.
+    pub fn foreign_for(&self, warm: Option<&DevInfo>) -> Option<bool> {
+        warm.map(|d| !self.ours(d))
     }
 
     /// Some(true) when the one warm scanner was started by other software;

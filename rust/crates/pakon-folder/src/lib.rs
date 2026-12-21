@@ -172,26 +172,47 @@ pub fn decode_planar(path: &Path) -> Result<Option<Array3<u16>>, String> {
         return Ok(None);
     }
     let (w, h) = (w as usize, h as usize);
-    let mut bytes = vec![0u8; w * h * 6];
-    f.read_exact(&mut bytes).map_err(err)?;
-    let plane = w * h;
-    let at = |c: usize, i: usize| u16::from_le_bytes([bytes[2 * (c * plane + i)], bytes[2 * (c * plane + i) + 1]]);
-    let top = (0..plane).into_par_iter().step_by(7).map(|i| at(0, i).max(at(1, i)).max(at(2, i))).max().unwrap_or(0);
+    let black = pakon_image::RAW_BLACK;
+    let mut out = Array3::<u16>::zeros((h, w, 3));
+    // Stream each plane in row chunks instead of buffering all w*h*6 bytes up front (halves peak RAM).
+    const CHUNK_ROWS: usize = 256;
+    let mut buf = vec![0u8; w * h.min(CHUNK_ROWS) * 2];
+    let mut top = 0u16;
+    for c in 0..3 {
+        let mut y0 = 0;
+        while y0 < h {
+            let rows = (h - y0).min(CHUNK_ROWS);
+            let slice = &mut buf[..rows * w * 2];
+            f.read_exact(slice).map_err(err)?;
+            let chunk_top = out
+                .slice_mut(s![y0..y0 + rows, .., c])
+                .axis_iter_mut(Axis(0))
+                .into_par_iter()
+                .enumerate()
+                .map(|(dy, mut row)| {
+                    let mut row_top = 0u16;
+                    let base = dy * w * 2;
+                    for x in 0..w {
+                        let raw = u16::from_le_bytes([slice[base + 2 * x], slice[base + 2 * x + 1]]);
+                        if raw > row_top {
+                            row_top = raw;
+                        }
+                        row[x] = (black + 4.0 * raw.min(16383) as f32).min(65535.0) as u16;
+                    }
+                    row_top
+                })
+                .max()
+                .unwrap_or(0);
+            top = top.max(chunk_top);
+            y0 += rows;
+        }
+    }
     if top <= 4095 {
         return Err(format!(
             "{}: this Pakon raw was saved with colour correction (12-bit RPD). Save the frames again with \"Use Color Correction\" off.",
             path.display()
         ));
     }
-    let black = pakon_image::RAW_BLACK;
-    let mut out = Array3::<u16>::zeros((h, w, 3));
-    out.axis_iter_mut(Axis(0)).into_par_iter().enumerate().for_each(|(y, mut row)| {
-        for x in 0..w {
-            for c in 0..3 {
-                row[(x, c)] = (black + 4.0 * at(c, y * w + x).min(16383) as f32).min(65535.0) as u16;
-            }
-        }
-    });
     Ok(Some(out))
 }
 
@@ -211,11 +232,15 @@ fn decode_tiff(path: &Path) -> Result<Array3<u16>, String> {
         ColorType::Gray(16) => 1,
         t => return Err(format!("{}: a {t:?} TIFF; only 16-bit TIFFs of the negative (RGB or grey) can be inverted", path.display())),
     };
-    let DecodingResult::U16(v) = d.read_image().map_err(err)? else {
+    let DecodingResult::U16(mut v) = d.read_image().map_err(err)? else {
         return Err(format!("{}: not 16-bit samples", path.display()));
     };
     if v.len() < w * h * n {
         return Err(format!("{}: {} samples for {w} x {h}", path.display(), v.len()));
+    }
+    if n == 3 {
+        v.truncate(h * w * 3);
+        return Array3::from_shape_vec((h, w, 3), v).map_err(|e| format!("{}: {e}", path.display()));
     }
     let mut out = Array3::<u16>::zeros((h, w, 3));
     out.axis_iter_mut(Axis(0)).into_par_iter().enumerate().for_each(|(y, mut row)| {

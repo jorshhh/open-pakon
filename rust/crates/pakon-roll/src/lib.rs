@@ -1846,23 +1846,33 @@ impl Previewer {
             let npy = Npy::open(&self.ribbon)?;
             let rgb = npy.view3()?;
             let full = rgb.slice(s![a..b, .., ..]);
-            let part = Orient::default().apply(full, self.base_k).as_standard_layout().into_owned();
+            let oriented = Orient::default().apply(full, self.base_k);
+            let part = oriented.as_standard_layout();
             Ok(self.renderer.field(i, part.view(), None).map(std::sync::Arc::new))
         })
     }
 
     /// Frame `i` (0-based) rendered with `adj` and `orient`, its long side
-    /// at `px` or under, as a JPEG. The 3×3 sharpening mask on a picture
-    /// shrunk f times reaches f times further across it, so its amount is
-    /// divided by f: close to what the full frame shows, not the same.
-    pub fn jpeg(&self, i: usize, adj: Option<&Adjust>, orient: Orient, px: usize) -> Result<Vec<u8>, String> {
+    /// at `px` or under, as 8-bit `(H, W, 3)` (or `(H, W, 1)` for grey). The
+    /// 3×3 sharpening mask on a picture shrunk f times reaches f times further
+    /// across it, so its amount is divided by f: close to what the full frame
+    /// shows, not the same.
+    pub fn render_rgb(&self, i: usize, adj: Option<&Adjust>, orient: Orient, px: usize) -> Result<Array3<u8>, String> {
         let (crop, f) = self.crop(i, px)?;
         let adj_full = adj.and_then(|a| Adjust { sharpness: 0, contrast: 0, saturation: 0, tone: Tone::None, ..*a }.clean());
         let adj = adj.and_then(|a| Adjust { sharpness: a.sharpness / f as i32, ..*a }.clean());
         let adj = adj.as_ref();
-        let part = orient.apply(crop.view(), self.base_k).as_standard_layout().into_owned();
+        let oriented = orient.apply(crop.view(), self.base_k);
+        let part = oriented.as_standard_layout();
         let decisions = if f > 1 { self.decisions_for(i, adj_full.as_ref())? } else { None };
         let (_, rendered) = self.renderer.render_with(i, part.view(), adj, decisions.as_ref())?;
+        Ok(rendered)
+    }
+
+    /// Frame `i` (0-based) rendered with `adj` and `orient`, its long side
+    /// at `px` or under, as a JPEG.
+    pub fn jpeg(&self, i: usize, adj: Option<&Adjust>, orient: Orient, px: usize) -> Result<Vec<u8>, String> {
+        let rendered = self.render_rgb(i, adj, orient, px)?;
         output::jpeg_bytes(rendered.view(), 88, None)
     }
 }

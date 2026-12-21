@@ -220,8 +220,14 @@ pub extern "C" fn pf_scan_preview(i: usize, px: usize, len: *mut usize) -> *mut 
     bytes_out(len, || {
         let scan = roll().as_ref().ok_or("no roll open")?.scans.get(i).cloned().ok_or_else(|| format!("no scan {}", i + 1))?;
         let jpg = std::fs::read(&scan.preview).map_err(|e| format!("{}: {e}", scan.preview.display()))?;
-        let img = image::load_from_memory_with_format(&jpg, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?.to_rgb8();
         let px = px.clamp(100, 4000);
+        // Check JPEG dimensions from the header first so previews that already fit skip decoding.
+        if let Ok((w, h)) = image::ImageReader::with_format(std::io::Cursor::new(&jpg), image::ImageFormat::Jpeg).into_dimensions() {
+            if w.max(h) as usize <= px {
+                return Ok(jpg);
+            }
+        }
+        let img = image::load_from_memory_with_format(&jpg, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?.to_rgb8();
         let long = img.width().max(img.height()) as usize;
         if long <= px {
             return Ok(jpg);
@@ -379,15 +385,20 @@ pub extern "C" fn pf_pick_neutral(i: usize, edit_json: *const c_char, x: f64, y:
                 e[*k] = json!(val.round());
             }
             let (adj, orient) = edit(&e, "off");
-            let jpg = previews.jpeg(i, adj.as_ref(), orient, PX)?;
-            let img = image::load_from_memory_with_format(&jpg, image::ImageFormat::Jpeg).map_err(|e| e.to_string())?.to_rgb8();
-            let (w, h) = (img.width() as i64, img.height() as i64);
+            let img = previews.render_rgb(i, adj.as_ref(), orient, PX)?;
+            let (h, w, ch) = img.dim();
+            let (w, h) = (w as i64, h as i64);
             let r = ((w.max(h) as f64 * 0.012).round() as i64).max(2);
             let (cx, cy) = ((x * (w - 1) as f64).round() as i64, (y * (h - 1) as f64).round() as i64);
             let (mut sum, mut n, mut top, mut low) = ([0.0f64; 3], 0.0, 0u8, 255u8);
             for py in (cy - r).max(0)..=(cy + r).min(h - 1) {
                 for px in (cx - r).max(0)..=(cx + r).min(w - 1) {
-                    let p = img.get_pixel(px as u32, py as u32).0;
+                    let p = if ch == 3 {
+                        [img[(py as usize, px as usize, 0)], img[(py as usize, px as usize, 1)], img[(py as usize, px as usize, 2)]]
+                    } else {
+                        let g = img[(py as usize, px as usize, 0)];
+                        [g, g, g]
+                    };
                     for c in 0..3 {
                         let s = p[c] as f64 / 255.0;
                         sum[c] += if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) };

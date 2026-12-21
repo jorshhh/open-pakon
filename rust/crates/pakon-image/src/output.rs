@@ -2,6 +2,7 @@
 //! 16-bit TIFFs (raw negative and positive) and 8-bit JPEGs with the film's
 //! DX metadata, thumbnails, the preview strip and the contact sheet.
 
+use std::cell::RefCell;
 use std::io::Write;
 use std::path::Path;
 
@@ -221,43 +222,130 @@ fn ycbcr(r: u8, g: u8, b: u8) -> [i32; 3] {
     ]
 }
 
+/// Cached odd-row luma and shared 2x2 chroma computed on the preceding even
+/// row so each pixel is converted to YCbCr once instead of three times.
+struct RowCache {
+    odd_row: usize,
+    luma: Vec<u8>,
+    cb: Vec<u8>,
+    cr: Vec<u8>,
+}
+
 /// An RGB picture for the encoder, with the chroma averaged over each 2x2
 /// block as libjpeg does (`h2v2_downsample`: a box filter, bias 1, 2, 1, 2
 /// along the row, edges replicated). jpeg-encoder downsamples by keeping
 /// the top-left sample of each block, which aliases film grain into colour
 /// noise; with the block's average at every pixel, the sample it keeps is
 /// libjpeg's.
-struct Rgb420<'a>(ArrayView3<'a, u8>);
+struct Rgb420<'a> {
+    img: ArrayView3<'a, u8>,
+    cache: RefCell<RowCache>,
+}
+
+impl<'a> Rgb420<'a> {
+    fn new(img: ArrayView3<'a, u8>) -> Self {
+        let w = img.dim().1;
+        Rgb420 {
+            img,
+            cache: RefCell::new(RowCache {
+                odd_row: usize::MAX,
+                luma: Vec::with_capacity(w),
+                cb: Vec::with_capacity(w),
+                cr: Vec::with_capacity(w),
+            }),
+        }
+    }
+
+    #[inline(always)]
+    fn px(&self, raw: Option<&[u8]>, w: usize, yy: usize, xx: usize) -> [i32; 3] {
+        if let Some(s) = raw {
+            let i = (yy * w + xx) * 3;
+            ycbcr(s[i], s[i + 1], s[i + 2])
+        } else {
+            ycbcr(self.img[(yy, xx, 0)], self.img[(yy, xx, 1)], self.img[(yy, xx, 2)])
+        }
+    }
+}
 
 impl ImageBuffer for Rgb420<'_> {
     fn get_jpeg_color_type(&self) -> JpegColorType {
         JpegColorType::Ycbcr
     }
     fn width(&self) -> u16 {
-        self.0.dim().1 as u16
+        self.img.dim().1 as u16
     }
     fn height(&self) -> u16 {
-        self.0.dim().0 as u16
+        self.img.dim().0 as u16
     }
     fn fill_buffers(&self, y: u16, buffers: &mut [Vec<u8>; 4]) {
-        let (h, w, _) = self.0.dim();
-        let img = &self.0;
+        let (h, w, _) = self.img.dim();
         let y = y as usize;
-        let (y0, y1) = (y & !1, ((y & !1) + 1).min(h - 1));
-        let px = |yy: usize, xx: usize| ycbcr(img[(yy, xx, 0)], img[(yy, xx, 1)], img[(yy, xx, 2)]);
-        let mut chroma = [0u8; 2];
-        for x in 0..w {
-            if x % 2 == 0 {
+        let mut cache = self.cache.borrow_mut();
+        if cache.odd_row == y {
+            buffers[0].extend_from_slice(&cache.luma);
+            buffers[1].extend_from_slice(&cache.cb);
+            buffers[2].extend_from_slice(&cache.cr);
+            return;
+        }
+        buffers[0].reserve(w);
+        buffers[1].reserve(w);
+        buffers[2].reserve(w);
+        let raw = self.img.as_slice();
+        let y0 = y & !1;
+        let y1 = (y0 + 1).min(h - 1);
+        if y == y0 && y1 != y0 {
+            cache.odd_row = y1;
+            cache.luma.clear();
+            cache.cb.clear();
+            cache.cr.clear();
+            let mut x = 0;
+            while x < w {
                 let x1 = (x + 1).min(w - 1);
-                let bias = if (x / 2) % 2 == 0 { 1 } else { 2 };
-                let q = [px(y0, x), px(y0, x1), px(y1, x), px(y1, x1)];
-                for c in 0..2 {
-                    chroma[c] = ((q[0][c + 1] + q[1][c + 1] + q[2][c + 1] + q[3][c + 1] + bias) >> 2) as u8;
+                let bias = if (x >> 1) & 1 == 0 { 1 } else { 2 };
+                let p00 = self.px(raw, w, y0, x);
+                let p01 = self.px(raw, w, y0, x1);
+                let p10 = self.px(raw, w, y1, x);
+                let p11 = self.px(raw, w, y1, x1);
+                let cb = ((p00[1] + p01[1] + p10[1] + p11[1] + bias) >> 2) as u8;
+                let cr = ((p00[2] + p01[2] + p10[2] + p11[2] + bias) >> 2) as u8;
+                buffers[0].push(p00[0] as u8);
+                buffers[1].push(cb);
+                buffers[2].push(cr);
+                cache.luma.push(p10[0] as u8);
+                cache.cb.push(cb);
+                cache.cr.push(cr);
+                if x + 1 < w {
+                    buffers[0].push(p01[0] as u8);
+                    buffers[1].push(cb);
+                    buffers[2].push(cr);
+                    cache.luma.push(p11[0] as u8);
+                    cache.cb.push(cb);
+                    cache.cr.push(cr);
                 }
+                x += 2;
             }
-            buffers[0].push(px(y, x)[0] as u8);
-            buffers[1].push(chroma[0]);
-            buffers[2].push(chroma[1]);
+        } else {
+            let mut x = 0;
+            while x < w {
+                let x1 = (x + 1).min(w - 1);
+                let bias = if (x >> 1) & 1 == 0 { 1 } else { 2 };
+                let p00 = self.px(raw, w, y0, x);
+                let p01 = self.px(raw, w, y0, x1);
+                let p10 = self.px(raw, w, y1, x);
+                let p11 = self.px(raw, w, y1, x1);
+                let cb = ((p00[1] + p01[1] + p10[1] + p11[1] + bias) >> 2) as u8;
+                let cr = ((p00[2] + p01[2] + p10[2] + p11[2] + bias) >> 2) as u8;
+                let (l0, l1) = if y == y0 { (p00[0], p01[0]) } else { (p10[0], p11[0]) };
+                buffers[0].push(l0 as u8);
+                buffers[1].push(cb);
+                buffers[2].push(cr);
+                if x + 1 < w {
+                    buffers[0].push(l1 as u8);
+                    buffers[1].push(cb);
+                    buffers[2].push(cr);
+                }
+                x += 2;
+            }
         }
     }
 }
@@ -270,7 +358,7 @@ pub fn jpeg_bytes(img: ArrayView3<u8>, quality: u8, film: Option<&Film>) -> Resu
     if w > 65535 || h > 65535 {
         return Err(format!("{w}x{h} is too large for JPEG"));
     }
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity((w * h / 4).max(16 * 1024));
     let mut enc = Encoder::new(&mut out, quality);
     enc.set_sampling_factor(SamplingFactor::F_2_2);
     if let Some(f) = film {
@@ -283,7 +371,7 @@ pub fn jpeg_bytes(img: ArrayView3<u8>, quality: u8, film: Option<&Film>) -> Resu
         let data: Vec<u8> = img.iter().copied().collect();
         enc.encode(&data, w as u16, h as u16, ColorType::Luma).map_err(|e| format!("{e:?}"))?;
     } else {
-        enc.encode_image(Rgb420(img)).map_err(|e| format!("{e:?}"))?;
+        enc.encode_image(Rgb420::new(img)).map_err(|e| format!("{e:?}"))?;
     }
     Ok(out)
 }
@@ -665,6 +753,41 @@ mod tests {
         let g = Array2::<u16>::zeros((2, 2));
         let b = tiff16_bytes(&Picture16::Grey(g.view()), None);
         assert_eq!(b.len(), 8 + 2 + 12 * 10 + 4 + 8);
+    }
+
+    #[test]
+    fn rgb420_fill_buffers_matches_reference() {
+        for (h, w) in [(6usize, 8usize), (5, 8), (6, 7), (5, 7), (1, 1)] {
+            let img = Array3::from_shape_fn((h, w, 3), |(y, x, c)| ((y * 37 + x * 19 + c * 73) % 256) as u8);
+            // Check both standard-layout and non-contiguous (transposed) views.
+            let transposed = img.view().permuted_axes([1, 0, 2]);
+            for view in [img.view(), transposed] {
+                let (vh, vw, _) = view.dim();
+                let buf = Rgb420::new(view);
+                for y in 0..vh {
+                    let mut got: [Vec<u8>; 4] = Default::default();
+                    buf.fill_buffers(y as u16, &mut got);
+                    let mut want: [Vec<u8>; 4] = Default::default();
+                    let (y0, y1) = (y & !1, ((y & !1) + 1).min(vh - 1));
+                    let px = |yy: usize, xx: usize| ycbcr(view[(yy, xx, 0)], view[(yy, xx, 1)], view[(yy, xx, 2)]);
+                    let mut chroma = [0u8; 2];
+                    for x in 0..vw {
+                        if x % 2 == 0 {
+                            let x1 = (x + 1).min(vw - 1);
+                            let bias = if (x / 2) % 2 == 0 { 1 } else { 2 };
+                            let q = [px(y0, x), px(y0, x1), px(y1, x), px(y1, x1)];
+                            for c in 0..2 {
+                                chroma[c] = ((q[0][c + 1] + q[1][c + 1] + q[2][c + 1] + q[3][c + 1] + bias) >> 2) as u8;
+                            }
+                        }
+                        want[0].push(px(y, x)[0] as u8);
+                        want[1].push(chroma[0]);
+                        want[2].push(chroma[1]);
+                    }
+                    assert_eq!(got, want, "mismatch at {vh}x{vw} row {y}");
+                }
+            }
+        }
     }
 
     #[test]

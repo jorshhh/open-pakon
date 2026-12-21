@@ -53,17 +53,25 @@ export function setBusy(name: Space, on: boolean) { app.busy[name] = on; }
 watch(() => app.space, (name, prev) => { if (name !== prev) report('page', { page: name }); }, { immediate: true });
 
 // ── Status, every 2 s ────────────────────────────────────────────────────
+let polling = false;
 async function pollStatus() {
+  if (polling || document.hidden) return;
+  polling = true;
   try {
     app.status = await getJSON<Status>('/api/status');
     app.statusFailed = false;
   } catch {
     app.statusFailed = true;
+  } finally {
+    polling = false;
   }
 }
 export function startPolling() {
   pollStatus();
   setInterval(pollStatus, 2000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) pollStatus();
+  });
 }
 
 export async function useWorkDir(path: string): Promise<string | null> {
