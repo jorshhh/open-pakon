@@ -6,7 +6,7 @@ use std::ffi::{c_char, CStr, CString};
 
 fn take(p: *mut c_char) -> String {
     let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
-    pakon_invert::pf_free_string(p);
+    unsafe { pakon_invert::pf_free_string(p) };
     s
 }
 

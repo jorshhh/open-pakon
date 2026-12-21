@@ -98,7 +98,7 @@ fn release(rel: &Value) -> Option<(String, String, bool)> {
 
 impl Update {
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(|e| e.into_inner())
+        crate::lock(&self.state)
     }
 
     fn stale(&self) -> bool {

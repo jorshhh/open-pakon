@@ -96,26 +96,31 @@ export async function processRaw() {
   roll.wait = { title: 'Processing ' + splitPath(roll.path).name, msg: 'Starting…', pct: 0 };
   resetExport();
 
-  await postSSE('/api/process', { film: roll.film }, ev => {
-    if (ev.type === 'progress') {
-      roll.pct = ev.pct;
-      roll.step = ev.step;
-      roll.wait = { ...roll.wait, msg: ev.step, pct: ev.pct };
-    } else if (ev.type === 'done') {
-      if (again) return;              // a newer raw is waiting
-      roll.procMsg = msg('Ready in Frames', 'ok');
-      openRoll(ev as unknown as RollMeta);
-      showSpace('frames');
-    } else if (ev.type === 'error') {
-      if (again) return;
-      roll.procMsg = msg(ev.message, 'err');
-      roll.wait = { title: 'Could not process the roll', msg: ev.message ?? '', pct: null };
+  try {
+    await postSSE('/api/process', { film: roll.film }, ev => {
+      if (ev.type === 'progress') {
+        roll.pct = ev.pct;
+        roll.step = ev.step;
+        roll.wait = { ...roll.wait, msg: ev.step, pct: ev.pct };
+      } else if (ev.type === 'done') {
+        if (again) return;              // a newer raw is waiting
+        roll.procMsg = msg('Ready in Frames', 'ok');
+        openRoll(ev as unknown as RollMeta);
+        showSpace('frames');
+      } else if (ev.type === 'error') {
+        if (again) return;
+        roll.procMsg = msg(ev.message, 'err');
+        roll.wait = { title: 'Could not process the roll', msg: ev.message ?? '', pct: null };
+      }
+    });
+  } finally {
+    roll.processing = false;
+    if (!again) {
+      setBusy('process', false);
+      setBusy('frames', false);
     }
-  });
-  roll.processing = false;
+  }
   if (again) { processRaw(); return; }
-  setBusy('process', false);
-  setBusy('frames', false);
 }
 
 // A processed roll: the boxes (and their edits) saved at its last export,

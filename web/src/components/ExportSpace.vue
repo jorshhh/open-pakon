@@ -115,14 +115,17 @@ async function save() {
   prog.value = { show: true, value: 0, label: 'Starting…' };
   const info = { camera: details.camera, lens: details.lens, film: details.film, notes: details.notes, dates: frameDates() };
   let ok = true;
-  for (const [k, f] of fmts.entries()) if (!(ok = await saveOne(f, info, k, fmts.length))) break;
-  prog.value.show = false;        // the message says it
-  if (ok) {
-    savedPath.value = exported.folder;
-    result.value = msg('Saved', 'ok', exported.folder);
+  try {
+    for (const [k, f] of fmts.entries()) if (!(ok = await saveOne(f, info, k, fmts.length))) break;
+    if (ok) {
+      savedPath.value = exported.folder;
+      result.value = msg('Saved', 'ok', exported.folder);
+    }
+  } finally {
+    prog.value.show = false;        // the message says it
+    saving.value = false;
+    setBusy('export', false);
   }
-  saving.value = false;
-  setBusy('export', false);
 }
 </script>
 

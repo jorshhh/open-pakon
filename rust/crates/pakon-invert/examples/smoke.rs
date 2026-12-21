@@ -8,7 +8,7 @@ extern "C" fn progress(step: *const c_char, pct: f64) {
 
 fn take(p: *mut c_char) -> String {
     let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
-    pakon_invert::pf_free_string(p);
+    unsafe { pakon_invert::pf_free_string(p) };
     s
 }
 
@@ -33,7 +33,7 @@ fn main() {
     let p = pakon_invert::pf_preview(0, c("{}").as_ptr(), 1000, &mut len);
     assert!(!p.is_null(), "{}", take(pakon_invert::pf_last_error()));
     std::fs::write(format!("{}/preview_0.jpg", a[2]), unsafe { std::slice::from_raw_parts(p, len) }).unwrap();
-    pakon_invert::pf_free_bytes(p, len);
+    unsafe { pakon_invert::pf_free_bytes(p, len) };
     println!("preview ({:.2}s): {len} bytes", t.elapsed().as_secs_f64());
 
     let t = std::time::Instant::now();

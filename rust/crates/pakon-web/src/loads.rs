@@ -61,7 +61,7 @@ impl Loads {
 
     /// Note a scanner Pakon just loaded (best effort).
     pub fn record(&self, dev: &DevInfo) {
-        let mut cache = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = crate::lock(&self.lock);
         let mut loads = self.read_cached(&mut cache);
         loads.retain(|l| !(l["bus"] == json!(dev.bus) && l["address"] == json!(dev.address)));
         loads.push(json!({"bus": dev.bus, "address": dev.address, "at": chrono::Local::now().to_rfc3339()}));
@@ -70,16 +70,20 @@ impl Loads {
         if let Some(dir) = self.path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        if std::fs::write(&self.path, serde_json::to_string_pretty(&json!({"loads": loads})).unwrap_or_default()).is_ok() {
+        let tmp = self.path.with_extension("tmp");
+        let text = serde_json::to_string_pretty(&json!({"loads": loads})).unwrap_or_default();
+        if std::fs::write(&tmp, text).and_then(|()| std::fs::rename(&tmp, &self.path)).is_ok() {
             cache.loaded = true;
             cache.stamp = file_stamp(&self.path);
             cache.entries = loads;
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
     /// Whether Pakon loaded this warm scanner's firmware.
     pub fn ours(&self, dev: &DevInfo) -> bool {
-        let mut cache = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = crate::lock(&self.lock);
         self.read_cached(&mut cache).iter().any(|l| l["bus"] == json!(dev.bus) && l["address"] == json!(dev.address))
     }
 

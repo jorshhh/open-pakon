@@ -87,56 +87,20 @@ jobs:
         run: brew list cmake >/dev/null 2>&1 || brew install cmake
 
       - name: Signing certificate
-        env:
-          P12: ${{ secrets.MACOS_CERT_P12 }}
-          P12_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          API_KEY: ${{ secrets.APPLE_API_KEY }}
-          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-          API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: |
-          if [ -z "$P12" ]; then
-            if [[ "$GITHUB_REF" == refs/tags/invert-v* ]]; then
-              echo "a release needs MACOS_CERT_P12 and MACOS_CERT_PASSWORD" >&2; exit 1
-            fi
-            echo "no certificate: signing ad hoc"
-            echo "SIGN_IDENTITY=-" >> "$GITHUB_ENV"
-            exit 0
-          fi
-          KC="$RUNNER_TEMP/pakon.keychain-db"
-          KCPW="$(openssl rand -hex 16)"
-          security create-keychain -p "$KCPW" "$KC"
-          security set-keychain-settings -lut 21600 "$KC"
-          security unlock-keychain -p "$KCPW" "$KC"
-          [ -n "$P12_PASSWORD" ] || { echo "MACOS_CERT_PASSWORD is not set" >&2; exit 1; }
-          echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
-          # -legacy: OpenSSL 3 reads a p12 with the older (RC2) encryption only then
-          { openssl pkcs12 -in "$RUNNER_TEMP/cert.p12" -passin env:P12_PASSWORD -nokeys 2>/dev/null \
-            || openssl pkcs12 -legacy -in "$RUNNER_TEMP/cert.p12" -passin env:P12_PASSWORD -nokeys 2>/dev/null; } \
-              | grep -q 'Developer ID Application' \
-            || { echo "MACOS_CERT_P12 is not a .p12 with the Developer ID Application certificate," \
-                   "or the password is wrong" >&2; exit 1; }
-          security import "$RUNNER_TEMP/cert.p12" -f pkcs12 -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
-          rm "$RUNNER_TEMP/cert.p12"
-          security set-key-partition-list -S apple-tool:,apple: -k "$KCPW" "$KC" >/dev/null
-          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
-          security default-keychain -s "$KC"
-          if [ -n "$API_KEY" ]; then
-            echo "$API_KEY" | base64 --decode > "$RUNNER_TEMP/key.p8"
-            xcrun notarytool store-credentials pakon-ci --key "$RUNNER_TEMP/key.p8" \
-              --key-id "$API_KEY_ID" --issuer "$API_ISSUER" --keychain "$KC"
-            rm "$RUNNER_TEMP/key.p8"
-          elif [ -n "$APPLE_ID" ]; then
-            xcrun notarytool store-credentials pakon-ci --apple-id "$APPLE_ID" \
-              --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --keychain "$KC"
-          elif [[ "$GITHUB_REF" == refs/tags/invert-v* ]]; then
-            echo "a release needs notarization: APPLE_API_KEY* or APPLE_ID secrets" >&2; exit 1
-          else
-            echo "NOTARY_PROFILE=none" >> "$GITHUB_ENV"; exit 0
-          fi
-          echo "NOTARY_PROFILE=pakon-ci" >> "$GITHUB_ENV"
+        uses: ./.github/actions/macos-signing
+        with:
+          cert-p12: ${{ secrets.MACOS_CERT_P12 }}
+          cert-password: ${{ secrets.MACOS_CERT_PASSWORD }}
+          api-key: ${{ secrets.APPLE_API_KEY }}
+          api-key-id: ${{ secrets.APPLE_API_KEY_ID }}
+          api-issuer: ${{ secrets.APPLE_API_ISSUER }}
+          apple-id: ${{ secrets.APPLE_ID }}
+          apple-team-id: ${{ secrets.APPLE_TEAM_ID }}
+          apple-app-password: ${{ secrets.APPLE_APP_PASSWORD }}
+          require-signing: ${{ startsWith(github.ref, 'refs/tags/invert-v') }}
+          notary-env-var: NOTARY_PROFILE
+          adhoc-sign-identity-env: SIGN_IDENTITY
+          none-notary-value: none
 
       - name: Report settings
         env:

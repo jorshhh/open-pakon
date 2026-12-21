@@ -11,14 +11,14 @@ use std::ffi::{c_char, CStr, CString};
 
 fn take(p: *mut c_char) -> String {
     let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
-    pakon_invert::pf_free_string(p);
+    unsafe { pakon_invert::pf_free_string(p) };
     s
 }
 
 fn bytes(p: *mut u8, len: usize) -> Vec<u8> {
     assert!(!p.is_null(), "{}", take(pakon_invert::pf_last_error()));
     let v = unsafe { std::slice::from_raw_parts(p, len) }.to_vec();
-    pakon_invert::pf_free_bytes(p, len);
+    unsafe { pakon_invert::pf_free_bytes(p, len) };
     v
 }
 
@@ -77,9 +77,9 @@ fn main() {
         let jpg = bytes(pakon_invert::pf_preview(i, c(&edit).as_ptr(), 900, &mut len), len);
         std::fs::write(out.join(format!("frames_locked/{:02}.jpg", i + 1)), jpg).unwrap();
     }
-    if session.is_some() {
+    if let Some(sess) = session.as_ref() {
         // the saved edits, as the app sends them (lib/src/edit.dart: TLX units per click), under the saved lock
-        let lock = session.as_ref().unwrap()["colour_lock"] == true;
+        let lock = sess["colour_lock"] == true;
         take(pakon_invert::pf_set_colour_lock(lock));
         std::fs::create_dir_all(out.join("frames_saved")).unwrap();
         let units = [("cr", "red", 25), ("mg", "green", 25), ("yb", "blue", 25), ("dn", "brightness", -25), ("ct", "contrast", 25), ("sat", "saturation", 1)];

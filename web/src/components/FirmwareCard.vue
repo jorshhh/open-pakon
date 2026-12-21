@@ -20,12 +20,15 @@ async function load() {
   done.value = false;
   status.value = msg();
   lines.value = [];
-  await postSSE('/api/firmware', {}, ev => {
-    if (ev.type === 'log') lines.value.push(ev.message ?? '');
-    else if (ev.type === 'done') { done.value = true; status.value = msg('Firmware loaded', 'ok'); }
-    else if (ev.type === 'error') status.value = msg(ev.message, 'err');
-  });
-  running.value = false;
+  try {
+    await postSSE('/api/firmware', {}, ev => {
+      if (ev.type === 'log') lines.value.push(ev.message ?? '');
+      else if (ev.type === 'done') { done.value = true; status.value = msg('Firmware loaded', 'ok'); }
+      else if (ev.type === 'error') status.value = msg(ev.message, 'err');
+    });
+  } finally {
+    running.value = false;
+  }
 }
 </script>
 

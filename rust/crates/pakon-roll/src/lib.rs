@@ -38,10 +38,15 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Progress: (step, fraction 0..1).
 pub type Progress<'a> = &'a (dyn Fn(&str, f64) + Sync);
 
-fn emit(p: Option<Progress>, step: &str, pct: f64) {
+/// Report `(step, pct)` rounded to 3 decimal places when a progress callback is present.
+pub fn emit_progress(p: Option<Progress>, step: &str, pct: f64) {
     if let Some(p) = p {
         p(step, (pct * 1000.0).round_ties_even() / 1000.0);
     }
+}
+
+fn emit(p: Option<Progress>, step: &str, pct: f64) {
+    emit_progress(p, step, pct);
 }
 
 /// One colour engine as the API lists it.
@@ -125,6 +130,19 @@ impl ColorEngine {
 /// Export sharpening for the whole roll: the OEM's unsharp mask at 1, 2 and
 /// 3 TLX clicks.
 pub const SHARPEN_LEVELS: [(&str, i32); 4] = [("off", 0), ("low", 67), ("medium", 133), ("high", 200)];
+
+/// The roll's sharpening (`off`, `low`, `medium`, `high`) in TLX units.
+pub fn sharpen_amount(name: Option<&str>) -> i32 {
+    SHARPEN_LEVELS.iter().find(|l| Some(l.0) == name).map_or(0, |l| l.1)
+}
+
+/// Merge a roll's sharpening `amount` (TLX units) into a frame's adjustments.
+pub fn with_sharpen(adj: Option<Adjust>, amount: i32) -> Option<Adjust> {
+    if amount == 0 {
+        return adj;
+    }
+    Adjust { sharpness: amount, ..adj.unwrap_or_default() }.clean()
+}
 
 /// Target short-axis (frame height) of the preview.
 const PREVIEW_H: f64 = 500.0;
@@ -451,13 +469,20 @@ impl Env {
     }
 }
 
-fn total_ram() -> Option<u64> {
-    #[cfg(unix)]
+/// Physical memory in bytes.
+pub fn total_ram() -> Option<u64> {
+    #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("sysctl").args(["-n", "hw.memsize"]).output().ok();
-        if let Some(v) = out.and_then(|o| String::from_utf8(o.stdout).ok()?.trim().parse().ok()) {
-            return Some(v);
+        extern "C" {
+            fn sysctlbyname(name: *const std::ffi::c_char, old: *mut std::ffi::c_void, oldlen: *mut usize, new: *mut std::ffi::c_void, newlen: usize) -> i32;
         }
+        let (mut v, mut len) = (0u64, std::mem::size_of::<u64>());
+        // SAFETY: a NUL-terminated name, and a u64 with its size for the answer.
+        let r = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&mut v as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
+        (r == 0 && v > 0).then_some(v)
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
         let mi = std::fs::read_to_string("/proc/meminfo").ok()?;
         let kb: u64 = mi.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
         Some(kb * 1024)
@@ -468,7 +493,7 @@ fn total_ram() -> Option<u64> {
         // SAFETY: a zeroed MEMORYSTATUSEX with its length set, as the call asks.
         let mut s: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
         s.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-        (unsafe { GlobalMemoryStatusEx(&mut s) } != 0).then_some(s.ullTotalPhys)
+        (unsafe { GlobalMemoryStatusEx(&mut s) } != 0 && s.ullTotalPhys > 0).then_some(s.ullTotalPhys)
     }
     #[cfg(not(any(unix, windows)))]
     None
@@ -1107,6 +1132,35 @@ pub struct ExportRequest {
 }
 
 impl ExportRequest {
+    /// Populate an export or preview request from a processed roll's [`Meta`],
+    /// leaving caller-specific options (`rotate`, `dx_film`, `ice`, `black_point`,
+    /// `measure_inset`, `colour_lock`) at their defaults (`rotate: 90`).
+    pub fn from_meta(meta: &Meta, centres: Vec<i64>, widths: Option<Vec<usize>>, color_engine: ColorEngine) -> ExportRequest {
+        let f32s = |v: [f64; 3]| v.map(|x| x as f32);
+        ExportRequest {
+            ribbon: PathBuf::from(&meta.ribbon),
+            base: f32s(meta.base),
+            centres,
+            widths,
+            rotate: 90,
+            frame_w: meta.frame_w,
+            rpd_balance: meta.rpd_balance.map(|b| b.map(f32s)),
+            roll_centres: Some(meta.centres.clone()),
+            film: meta.film,
+            flare: meta.flare.map(f32s),
+            dx_film: None,
+            ice: false,
+            sba_dpi: meta.sba_dpi.clone(),
+            scene_dmin: meta.scene_dmin,
+            adjustments: None,
+            orient: None,
+            color_engine,
+            black_point: false,
+            measure_inset: 0.0,
+            colour_lock: None,
+        }
+    }
+
     /// Each box's rows on a ribbon of `rows` rows: its own width, else
     /// `frame_w`.
     fn frame_rows(&self, rows: usize) -> Vec<(usize, usize)> {
@@ -1150,6 +1204,23 @@ pub struct Orient {
 }
 
 impl Orient {
+    /// Turn and flips from a JSON object (numbers or booleans, or their string
+    /// query-parameter forms `"1"` / `"true"`).
+    pub fn from_json(v: &serde_json::Value) -> Orient {
+        let flag = |k: &str| match v.get(k) {
+            Some(serde_json::Value::Bool(b)) => *b,
+            Some(serde_json::Value::String(s)) => s == "1" || s == "true",
+            Some(serde_json::Value::Number(n)) => n.as_i64() == Some(1),
+            _ => false,
+        };
+        let rotate = match v.get("rotate") {
+            Some(serde_json::Value::Number(n)) => n.as_i64().unwrap_or(0),
+            Some(serde_json::Value::String(s)) => s.trim().parse().unwrap_or(0),
+            _ => 0,
+        };
+        Orient { rotate: (rotate.div_euclid(90).rem_euclid(4) * 90) as i32, flip_h: flag("flip_h"), flip_v: flag("flip_v") }
+    }
+
     /// Degrees clockwise that bring a picture turned by this back to how it
     /// lies on the negative, as a contact sheet shows it: a quarter turn
     /// undone, a half turn and the flips kept. (Undoing turn `r` under

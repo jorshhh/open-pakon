@@ -31,6 +31,10 @@ mod sparkle;
 #[cfg(windows)]
 mod winsparkle;
 
+fn lock<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[derive(Debug)]
 enum UserEvent {
     /// A second launch: bring the window to the front.
@@ -170,7 +174,7 @@ fn focus_running(dir: &Path) {
     let Ok(port) = std::fs::read_to_string(dir.join("app.port")) else { return };
     let url = format!("http://127.0.0.1:{}/api/app/focus", port.trim());
     // still starting: it shows itself
-    let _ = ureq::post(&url).timeout(Duration::from_secs(5)).call();
+    let _ = ureq::post(&url).set("Content-Type", "application/json").timeout(Duration::from_secs(5)).call();
 }
 
 #[cfg(target_os = "macos")]
@@ -265,7 +269,7 @@ fn start_service(root: PathBuf, proxy: EventLoopProxy<UserEvent>) -> Result<(u16
         let picker = std::sync::Mutex::new(proxy.clone());
         app.set_picker(move |kind, start| {
             let (tx, rx) = mpsc::channel();
-            let sent = picker.lock().unwrap_or_else(|e| e.into_inner()).send_event(UserEvent::Pick(kind, start, tx));
+            let sent = lock(&picker).send_event(UserEvent::Pick(kind, start, tx));
             // the window is gone (quitting): as cancelled
             sent.ok().and_then(|()| rx.recv().ok()).flatten()
         });
@@ -347,7 +351,7 @@ fn main() {
     if let (Ok((_, _, app)), true) = (&service, updater.is_some()) {
         let proxy = std::sync::Mutex::new(event_loop.create_proxy());
         app.set_updater(move || {
-            let _ = proxy.lock().unwrap_or_else(|e| e.into_inner()).send_event(UserEvent::Update);
+            let _ = lock(&proxy).send_event(UserEvent::Update);
         });
     }
     // WinSparkle: only in a release build (PAKON_VERSION) that checks for
@@ -361,13 +365,13 @@ fn main() {
                 &version,
                 move || !busy.device_busy(),
                 move || {
-                    let _ = quit.lock().unwrap_or_else(|e| e.into_inner()).send_event(UserEvent::Quit);
+                    let _ = lock(&quit).send_event(UserEvent::Quit);
                 },
             );
             if ws.is_some() {
                 let proxy = std::sync::Mutex::new(event_loop.create_proxy());
                 app.set_updater(move || {
-                    let _ = proxy.lock().unwrap_or_else(|e| e.into_inner()).send_event(UserEvent::Update);
+                    let _ = lock(&proxy).send_event(UserEvent::Update);
                 });
             }
             ws

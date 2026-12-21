@@ -227,7 +227,7 @@ impl Eeprom {
     }
 
     fn session(&self) -> std::sync::MutexGuard<'_, Session> {
-        self.session.lock().unwrap_or_else(|e| e.into_inner())
+        crate::lock(&self.session)
     }
 
     /// Serial of the scanner the last `sync` read.
@@ -254,7 +254,7 @@ impl Eeprom {
         if env("PAKON_EEPROM_DIR").is_some() {
             return self.status();
         }
-        let _reading = self.reading.lock().unwrap_or_else(|e| e.into_inner());
+        let _reading = crate::lock(&self.reading);
         let dev = match crate::loads::warm_device() {
             Ok(Some(d)) => d,
             Ok(None) => return self.status(),

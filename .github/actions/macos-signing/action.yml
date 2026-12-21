@@ -1,0 +1,118 @@
+name: macOS signing & notarization setup
+description: Import Developer ID Application certificate into a temporary keychain and store notarytool credentials.
+
+inputs:
+  cert-p12:
+    description: Base64-encoded Developer ID Application .p12 certificate
+    required: false
+    default: ''
+  cert-password:
+    description: Password for the .p12 certificate
+    required: false
+    default: ''
+  api-key:
+    description: Base64-encoded App Store Connect API .p8 key
+    required: false
+    default: ''
+  api-key-id:
+    description: App Store Connect API Key ID
+    required: false
+    default: ''
+  api-issuer:
+    description: App Store Connect API Issuer ID
+    required: false
+    default: ''
+  apple-id:
+    description: Apple ID for notarytool (fallback when api-key is unset)
+    required: false
+    default: ''
+  apple-team-id:
+    description: Apple Developer Team ID
+    required: false
+    default: ''
+  apple-app-password:
+    description: App-specific password for notarytool
+    required: false
+    default: ''
+  require-signing:
+    description: Fail when certificate or notarization secrets are missing (true on release tags)
+    required: false
+    default: 'false'
+  notary-env-var:
+    description: Name of the GITHUB_ENV variable that receives the notarytool profile name
+    required: false
+    default: 'PAKON_NOTARY_PROFILE'
+  adhoc-sign-identity-env:
+    description: Optional GITHUB_ENV variable to set to '-' when signing ad hoc
+    required: false
+    default: ''
+  none-notary-value:
+    description: Optional value to write to notary-env-var when signed without notarization
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Import signing certificate and notary credentials
+      shell: bash
+      env:
+        P12: ${{ inputs.cert-p12 }}
+        P12_PASSWORD: ${{ inputs.cert-password }}
+        API_KEY: ${{ inputs.api-key }}
+        API_KEY_ID: ${{ inputs.api-key-id }}
+        API_ISSUER: ${{ inputs.api-issuer }}
+        APPLE_ID: ${{ inputs.apple-id }}
+        APPLE_TEAM_ID: ${{ inputs.apple-team-id }}
+        APPLE_APP_PASSWORD: ${{ inputs.apple-app-password }}
+        REQUIRE_SIGNING: ${{ inputs.require-signing }}
+        NOTARY_ENV_VAR: ${{ inputs.notary-env-var }}
+        ADHOC_ENV_VAR: ${{ inputs.adhoc-sign-identity-env }}
+        NONE_NOTARY_VALUE: ${{ inputs.none-notary-value }}
+      run: |
+        if [ -z "$P12" ]; then
+          if [ "$REQUIRE_SIGNING" = "true" ]; then
+            echo "a release needs MACOS_CERT_P12 and MACOS_CERT_PASSWORD" >&2; exit 1
+          fi
+          echo "no certificate: signing ad hoc"
+          if [ -n "$ADHOC_ENV_VAR" ]; then
+            echo "${ADHOC_ENV_VAR}=-" >> "$GITHUB_ENV"
+          fi
+          exit 0
+        fi
+        KC="$RUNNER_TEMP/pakon.keychain-db"
+        KCPW="$(openssl rand -hex 16)"
+        security create-keychain -p "$KCPW" "$KC"
+        security set-keychain-settings -lut 21600 "$KC"
+        security unlock-keychain -p "$KCPW" "$KC"
+        [ -n "$P12_PASSWORD" ] || { echo "MACOS_CERT_PASSWORD is not set" >&2; exit 1; }
+        echo "$P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+        # -legacy: OpenSSL 3 reads a p12 with the older (RC2) encryption only then
+        { openssl pkcs12 -in "$RUNNER_TEMP/cert.p12" -passin env:P12_PASSWORD -nokeys 2>/dev/null \
+          || openssl pkcs12 -legacy -in "$RUNNER_TEMP/cert.p12" -passin env:P12_PASSWORD -nokeys 2>/dev/null; } \
+            | grep -q 'Developer ID Application' \
+          || { echo "MACOS_CERT_P12 is not a .p12 with the Developer ID Application certificate" \
+                 "($(wc -c < "$RUNNER_TEMP/cert.p12") bytes decoded), or the password is wrong" >&2; exit 1; }
+        security import "$RUNNER_TEMP/cert.p12" -f pkcs12 -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign
+        rm "$RUNNER_TEMP/cert.p12"
+        security set-key-partition-list -S apple-tool:,apple: -k "$KCPW" "$KC" >/dev/null
+        security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+        security default-keychain -s "$KC"
+        if [ -n "$API_KEY" ]; then
+          echo "$API_KEY" | base64 --decode > "$RUNNER_TEMP/key.p8"
+          xcrun notarytool store-credentials pakon-ci --key "$RUNNER_TEMP/key.p8" \
+            --key-id "$API_KEY_ID" --issuer "$API_ISSUER" --keychain "$KC"
+          rm "$RUNNER_TEMP/key.p8"
+        elif [ -n "$APPLE_ID" ]; then
+          xcrun notarytool store-credentials pakon-ci --apple-id "$APPLE_ID" \
+            --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --keychain "$KC"
+        elif [ "$REQUIRE_SIGNING" = "true" ]; then
+          # signed but not notarized: Gatekeeper blocks it on download (1.0.0–1.0.2)
+          echo "a release needs notarization: APPLE_API_KEY* or APPLE_ID secrets" >&2; exit 1
+        else
+          if [ -n "$NONE_NOTARY_VALUE" ]; then
+            echo "${NOTARY_ENV_VAR}=${NONE_NOTARY_VALUE}" >> "$GITHUB_ENV"
+          fi
+          exit 0
+        fi
+        echo "${NOTARY_ENV_VAR}=pakon-ci" >> "$GITHUB_ENV"

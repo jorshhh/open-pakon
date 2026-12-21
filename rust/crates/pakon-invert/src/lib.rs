@@ -61,8 +61,11 @@ fn framed_inset() -> f32 {
     roll().as_ref().and_then(|r| r.framed.as_ref()).map_or(0.0, |f| f.measure_inset)
 }
 
+/// Cloned snapshot of the framed roll's state for work outside the lock.
+type FramedSnapshot = (Env, Vec<Scan>, Meta, Vec<usize>, ColorEngine, Arc<Previewer>);
+
 /// The framed roll's parts (cloned out of the lock), or why there are none.
-fn framed() -> Result<(Env, Vec<Scan>, Meta, Vec<usize>, ColorEngine, Arc<Previewer>), String> {
+fn framed() -> Result<FramedSnapshot, String> {
     let r = roll();
     let r = r.as_ref().ok_or("no roll open")?;
     let f = r.framed.as_ref().ok_or("the frames are not placed yet")?;
@@ -125,43 +128,17 @@ fn folder_env(repo: &Path, work: &Path) -> Env {
 
 /// The export (or preview) request of `frames` (indices into the roll).
 fn request(meta: &Meta, widths: &[usize], engine: ColorEngine, frames: &[usize], measure_inset: f32) -> ExportRequest {
-    let f32s = |v: [f64; 3]| v.map(|x| x as f32);
-    ExportRequest {
-        ribbon: PathBuf::from(&meta.ribbon),
-        base: f32s(meta.base),
-        centres: frames.iter().map(|&i| meta.centres[i]).collect(),
-        widths: Some(frames.iter().map(|&i| widths[i]).collect()),
-        rotate: 0,
-        frame_w: meta.frame_w,
-        rpd_balance: meta.rpd_balance.map(|b| b.map(f32s)),
-        roll_centres: Some(meta.centres.clone()),
-        film: meta.film,
-        flare: meta.flare.map(f32s),
-        dx_film: None,
-        ice: false,
-        sba_dpi: meta.sba_dpi.clone(),
-        scene_dmin: meta.scene_dmin,
-        adjustments: None,
-        orient: None,
-        color_engine: engine,
-        black_point: true,
-        measure_inset,
-        colour_lock: None,
-    }
+    let centres = frames.iter().map(|&i| meta.centres[i]).collect();
+    let widths = Some(frames.iter().map(|&i| widths[i]).collect());
+    ExportRequest { rotate: 0, black_point: true, measure_inset, ..ExportRequest::from_meta(meta, centres, widths, engine) }
 }
 
 /// A frame's edits from the app's JSON: the colour adjustments (`red`, `green`, `blue`, `brightness`,
 /// `contrast`, `saturation`, `tone`), the turn (`rotate`, degrees clockwise) and mirrors, and the roll's
 /// `sharpen` (`off`, `low`, `medium`, `high`).
 fn edit(v: &Value, sharpen: &str) -> (Option<pakon_image::colour::Adjust>, Orient) {
-    let rotate = v.get("rotate").and_then(Value::as_i64).unwrap_or(0);
-    let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
-    let orient = Orient { rotate: (rotate.div_euclid(90).rem_euclid(4) * 90) as i32, flip_h: flag("flip_h"), flip_v: flag("flip_v") };
-    let mut adj = pakon_roll::adjust_from_json(v);
-    let amount = pakon_roll::SHARPEN_LEVELS.iter().find(|l| l.0 == sharpen).map_or(0, |l| l.1);
-    if amount != 0 {
-        adj = pakon_image::colour::Adjust { sharpness: amount, ..adj.unwrap_or_default() }.clean();
-    }
+    let orient = Orient::from_json(v);
+    let adj = pakon_roll::with_sharpen(pakon_roll::adjust_from_json(v), pakon_roll::sharpen_amount(Some(sharpen)));
     (adj, orient)
 }
 
@@ -315,11 +292,15 @@ pub extern "C" fn pf_set_engine(engine: *const c_char, cb: Option<ProgressCb>) -
 
 /// `f`'s bytes handed out (`*len` set), or null with the error kept for [`pf_last_error`].
 fn bytes_out(len: *mut usize, f: impl FnOnce() -> Result<Vec<u8>, String>) -> *mut u8 {
+    if len.is_null() {
+        LAST_ERROR.with(|l| *l.borrow_mut() = "null length pointer".into());
+        return std::ptr::null_mut();
+    }
     let r = catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err("internal error while rendering".into()));
     match r {
         Ok(bytes) => {
             let mut b = bytes.into_boxed_slice();
-            // SAFETY: `len` is a valid pointer from the caller.
+            // SAFETY: `len` is non-null and valid for the duration of the call.
             unsafe { *len = b.len() };
             let p = b.as_mut_ptr();
             std::mem::forget(b);
@@ -541,48 +522,9 @@ const EXPORT_WORKERS_MAX: usize = 3;
 /// least one. (pakon-roll's own count budgets a Pakon frame, ~6 MP; a camera's is 4 to 8 times that.)
 fn export_workers(frame_px: usize) -> usize {
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let Some(ram) = total_ram() else { return 2 };
+    let Some(ram) = pakon_roll::total_ram() else { return 2 };
     let fit = (ram as f64 / 4.0 / (frame_px.max(1) as f64 * EXPORT_BYTES_PER_PX)).floor() as usize;
     fit.min(EXPORT_WORKERS_MAX).min(cpus).max(1)
-}
-
-/// Physical memory in bytes.
-#[cfg(target_os = "macos")]
-fn total_ram() -> Option<u64> {
-    extern "C" {
-        fn sysctlbyname(name: *const c_char, old: *mut std::ffi::c_void, oldlen: *mut usize, new: *mut std::ffi::c_void, newlen: usize) -> i32;
-    }
-    let (mut v, mut len) = (0u64, std::mem::size_of::<u64>());
-    // SAFETY: a NUL-terminated name, and a u64 with its size for the answer.
-    let r = unsafe { sysctlbyname(c"hw.memsize".as_ptr(), (&mut v as *mut u64).cast(), &mut len, std::ptr::null_mut(), 0) };
-    (r == 0 && v > 0).then_some(v)
-}
-
-/// Physical memory in bytes.
-#[cfg(windows)]
-fn total_ram() -> Option<u64> {
-    // MEMORYSTATUSEX
-    #[repr(C)]
-    struct Status {
-        length: u32,
-        load: u32,
-        total_phys: u64,
-        rest: [u64; 6],
-    }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GlobalMemoryStatusEx(status: *mut Status) -> i32;
-    }
-    let mut s = Status { length: std::mem::size_of::<Status>() as u32, load: 0, total_phys: 0, rest: [0; 6] };
-    // SAFETY: a MEMORYSTATUSEX with its length set, as the call asks.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut s) };
-    (ok != 0 && s.total_phys > 0).then_some(s.total_phys)
-}
-
-/// Physical memory in bytes: not known here (two exports at once).
-#[cfg(not(any(target_os = "macos", windows)))]
-fn total_ram() -> Option<u64> {
-    None
 }
 
 /// One colour balance for the whole roll (`on`), or each frame its own (the scene balance's colour; each
@@ -613,18 +555,26 @@ pub extern "C" fn pf_close() {
     }
 }
 
+/// Free a string returned by this library.
+///
+/// # Safety
+/// `s` must be null or a pointer returned by a `pf_*` function here and not yet freed.
 #[no_mangle]
-pub extern "C" fn pf_free_string(s: *mut c_char) {
+pub unsafe extern "C" fn pf_free_string(s: *mut c_char) {
     if !s.is_null() {
         // SAFETY: `s` came from `CString::into_raw` here.
         drop(unsafe { CString::from_raw(s) });
     }
 }
 
+/// Free a byte buffer returned by [`pf_preview`] or [`pf_scan_preview`].
+///
+/// # Safety
+/// `p` and `len` must match a non-freed buffer returned by this library, or `p` must be null.
 #[no_mangle]
-pub extern "C" fn pf_free_bytes(p: *mut u8, len: usize) {
+pub unsafe extern "C" fn pf_free_bytes(p: *mut u8, len: usize) {
     if !p.is_null() {
-        // SAFETY: `p` and `len` came from a boxed slice leaked by `pf_preview`.
+        // SAFETY: `p` and `len` came from a boxed slice leaked by `bytes_out`.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)) });
     }
 }

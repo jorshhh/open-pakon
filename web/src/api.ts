@@ -32,29 +32,38 @@ export interface StreamEvent {
 }
 
 // POST `body` and read the server-sent events until the job ends. A request
-// refused before the stream starts (400 etc.) arrives as one error event.
+// refused before the stream starts (400 etc.) or a dropped connection arrives
+// as one error event so callers never hang in a busy state.
 export async function postSSE(url: string, body: unknown, onEvent: (ev: StreamEvent) => void): Promise<void> {
-  const resp = await postJSON(url, body);
-  if (!resp.ok || !resp.body) {
-    const d = await resp.json().catch(() => ({}));
-    onEvent({ type: 'error', message: errorOf(d, `${resp.status} ${resp.statusText}`) });
-    return;
-  }
-  const reader = resp.body.getReader();
-  const dec = new TextDecoder();
-  let buf = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buf += dec.decode(value, { stream: true });
-    const parts = buf.split('\n\n');
-    buf = parts.pop() ?? '';
-    for (const part of parts) {
-      const line = part.trim();
-      if (line.startsWith('data: ')) {
-        try { onEvent(JSON.parse(line.slice(6))); } catch { /* a partial or foreign line */ }
-      }
+  const emit = (part: string) => {
+    const line = part.trim();
+    if (line.startsWith('data: ')) {
+      try { onEvent(JSON.parse(line.slice(6))); } catch { /* a partial or foreign line */ }
     }
+  };
+  try {
+    const resp = await postJSON(url, body);
+    if (!resp.ok || !resp.body) {
+      const d = await resp.json().catch(() => ({}));
+      onEvent({ type: 'error', message: errorOf(d, `${resp.status} ${resp.statusText}`) });
+      return;
+    }
+    const reader = resp.body.getReader();
+    const dec = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const parts = buf.split('\n\n');
+      buf = parts.pop() ?? '';
+      for (const part of parts) emit(part);
+    }
+    buf += dec.decode();
+    if (buf.trim()) emit(buf);
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    onEvent({ type: 'error', message: message || 'Connection to the local service was lost' });
   }
 }
 

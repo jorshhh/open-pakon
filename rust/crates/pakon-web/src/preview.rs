@@ -51,7 +51,7 @@ impl LivePreviewHandle {
             flat_dark,
             flat_gain,
         };
-        let mut strip = self.strip.lock().unwrap_or_else(|e| e.into_inner());
+        let mut strip = crate::lock(&self.strip);
         *strip = LiveStrip::new(cfg);
         self.seq.store(0, Ordering::Release);
     }
@@ -59,7 +59,7 @@ impl LivePreviewHandle {
     /// Push raw 0x86 bytes into the strip and update the sequence counter.
     pub fn push_bytes(&self, bytes: &[u8]) -> u64 {
         let s = {
-            let mut strip = self.strip.lock().unwrap_or_else(|e| e.into_inner());
+            let mut strip = crate::lock(&self.strip);
             strip.push_bytes(bytes)
         };
         self.seq.store(s, Ordering::Release);
@@ -69,7 +69,7 @@ impl LivePreviewHandle {
     /// Copy the current snapshot under the mutex, then encode JPEG outside the lock.
     pub fn render_jpeg(&self) -> Option<Vec<u8>> {
         let (snap, is_negative, grey) = {
-            let strip = self.strip.lock().unwrap_or_else(|e| e.into_inner());
+            let strip = crate::lock(&self.strip);
             (strip.snapshot_u16(), strip.is_negative(), strip.grey())
         };
         let (h, cols, data) = snap?;
