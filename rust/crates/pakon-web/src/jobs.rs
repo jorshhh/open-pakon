@@ -491,7 +491,7 @@ pub async fn api_adjust_open(State(app): State<Arc<App>>, body: Bytes) -> Respon
                     old.release_kept();
                 }
                 roll.previews_kept.insert(0, (key, id, p.clone()));
-                roll.previews_kept.truncate(crate::PREVIEWS_KEPT);
+                roll.previews_kept.truncate(if app.low_memory() { 1 } else { crate::PREVIEWS_KEPT });
                 roll.previews = Some(p);
                 roll.previews_id = id;
             }
@@ -520,7 +520,9 @@ pub async fn api_adjust_preview(State(app): State<Arc<App>>, UrlPath(n): UrlPath
     if let Some(bytes) = app.preview_cache_get(&key) {
         return ([(CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "private, max-age=86400, immutable")], bytes).into_response();
     }
-    let Ok(_permit) = app.preview_sem.clone().acquire_owned().await else {
+    let low_memory = app.low_memory();
+    let sem = if low_memory { app.preview_sem_low.clone() } else { app.preview_sem.clone() };
+    let Ok(_permit) = sem.acquire_owned().await else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "preview queue closed");
     };
     if let Some(bytes) = app.preview_cache_get(&key) {
@@ -530,7 +532,7 @@ pub async fn api_adjust_preview(State(app): State<Arc<App>>, UrlPath(n): UrlPath
         // the query names the picture fully (the page's `t` names the preview set), so the browser may keep it
         Ok(Ok(bytes)) => {
             let bytes = Bytes::from(bytes);
-            app.preview_cache_insert(key, bytes.clone());
+            app.preview_cache_insert(key, bytes.clone(), low_memory);
             ([(CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "private, max-age=86400, immutable")], bytes).into_response()
         }
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -764,7 +766,11 @@ fn save_frames(env: &pakon_roll::Env, out: &Path, frames: &[FrameFiles], fmt: &s
     let n = frames.len();
     let base_info = base_photo_info(info);
     let dates_map = info.get("dates").and_then(Value::as_object);
-    let workers = std::thread::available_parallelism().map_or(2, |c| c.get()).min(4).min(n.max(1));
+    let workers = if env.low_memory {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(2, |c| c.get()).min(4).min(n.max(1))
+    };
     let next = std::sync::atomic::AtomicUsize::new(0);
     let done = std::sync::atomic::AtomicUsize::new(0);
     let failed = std::sync::atomic::AtomicBool::new(false);

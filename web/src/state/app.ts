@@ -26,6 +26,7 @@ export interface Status {
   native_picker?: boolean;
   update?: Update | null;
   telemetry?: Telemetry;
+  low_memory?: boolean;
   logs?: boolean;
   foreign_firmware?: boolean | null;
   version?: string;

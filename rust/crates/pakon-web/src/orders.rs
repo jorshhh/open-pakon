@@ -136,6 +136,14 @@ impl Settings {
         self.save(&data)
     }
 
+    pub fn low_memory(&self) -> bool {
+        self.load().get("low_memory").and_then(Value::as_bool).unwrap_or(false)
+    }
+
+    pub fn set_low_memory(&self, on: bool) -> Result<(), String> {
+        self.set_setting("low_memory", Value::Bool(on))
+    }
+
     /// Where a roll's saved exports go: the raw's own folder when that is a
     /// folder inside the work folder (a scan's order folder), else a folder
     /// named after the raw in the work folder. Each format gets a subfolder

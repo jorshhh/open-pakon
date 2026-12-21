@@ -53,10 +53,21 @@ async fn routes_without_a_scanner() {
 
     let (s, st) = call(&r, "GET", "/api/status", None).await;
     assert_eq!(s, StatusCode::OK);
-    for key in ["state", "state_error", "scan_file", "scan_bytes", "work_dir", "next_order", "frame_count", "processing", "eeprom", "eeprom_unit", "firmware_hex", "update", "telemetry", "version"] {
+    for key in ["state", "state_error", "scan_file", "scan_bytes", "work_dir", "next_order", "frame_count", "processing", "eeprom", "eeprom_unit", "firmware_hex", "update", "telemetry", "low_memory", "version"] {
         assert!(st.get(key).is_some(), "status has {key}");
     }
     assert_eq!(st["telemetry"], json!({"available": false, "asked": false, "usage": false, "crashes": false}));
+    assert_eq!(st["low_memory"], json!(false));
+
+    // performance setting (Auto vs Low-memory mode)
+    let (s, v) = call(&r, "POST", "/api/settings/performance", Some(json!({"low_memory": true}))).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"low_memory": true})));
+    let (_, st2) = call(&r, "GET", "/api/status", None).await;
+    assert_eq!(st2["low_memory"], json!(true));
+    let (s, v) = call(&r, "POST", "/api/settings/performance", Some(json!({"low_memory": false}))).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"low_memory": false})));
+    let (s, _) = call(&r, "POST", "/api/settings/performance", Some(json!({}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
 
     // the work folder and the order counter
     let work = temp("work");

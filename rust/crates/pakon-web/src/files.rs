@@ -31,6 +31,7 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
         let eeprom = me.eeprom_dir().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
         let firmware_hex = me.paths.fw_hex_available();
         let telemetry = me.telemetry.consent();
+        let low_memory = me.low_memory();
         let logs = log_dir().is_some() && reveal_label().is_some();
         let (scan_file, scan_bytes, frame_count, processing) = {
             let roll = me.roll();
@@ -45,10 +46,10 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
                 processing,
             )
         };
-        (state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, logs, scan_file, scan_bytes, frame_count, processing)
+        (state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, low_memory, logs, scan_file, scan_bytes, frame_count, processing)
     })
     .await;
-    let Ok((state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, logs, scan_file, scan_bytes, frame_count, processing)) = polled else {
+    let Ok((state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, low_memory, logs, scan_file, scan_bytes, frame_count, processing)) = polled else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "status check failed");
     };
     let update = app.update_status();
@@ -72,6 +73,7 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
         "firmware_hex": firmware_hex,
         "update": update,                       // a newer release, or null
         "telemetry": telemetry,
+        "low_memory": low_memory,
         "version": update::current(),           // the app's, null from a checkout
         "native_picker": app.picker().is_some(), // /api/pick shows the system's dialog
         "logs": logs,                           // Settings › Show log
@@ -340,6 +342,17 @@ pub async fn api_update_open(State(app): State<Arc<App>>) -> Response {
         paths::open(url.as_ref());
     }
     Json(json!({"opened": opened, "url": url})).into_response()
+}
+
+pub async fn api_performance(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let f = fields(&body);
+    let Some(low_memory) = f.get("low_memory").and_then(Value::as_bool) else {
+        return missing("low_memory");
+    };
+    match app.set_low_memory(low_memory) {
+        Ok(on) => Json(json!({"low_memory": on})).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 pub async fn api_telemetry_consent(State(app): State<Arc<App>>, body: Bytes) -> Response {

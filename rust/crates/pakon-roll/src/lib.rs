@@ -172,10 +172,10 @@ fn workers_for_platform(ram: u64, ice: bool, cpus: usize, windows: bool) -> usiz
 }
 
 /// Concurrent analysis VMs (Flesh / CNA) bounded by RAM and never retained past the call:
-/// 1 on <=4 GB (or unknown), 2 on <=8 GB, 3 on <=12 GB, at most 4 on >=16 GB.
-fn analysis_vm_workers(n_frames: usize) -> usize {
-    if n_frames <= 1 {
-        return n_frames;
+/// 1 in low-memory mode or on <=4 GB (or unknown), 2 on <=8 GB, 3 on <=12 GB, at most 4 on >=16 GB.
+fn analysis_vm_workers(env: &Env, n_frames: usize) -> usize {
+    if n_frames <= 1 || env.low_memory {
+        return n_frames.min(1);
     }
     let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
     let by_ram = match total_ram() {
@@ -237,6 +237,9 @@ pub struct Env {
     pub dice: bool,
     pub dice_dll: PathBuf,
     pub export_threads: Option<usize>,
+    /// Low-memory mode: keeps RAM usage low on lower-spec machines (1 ICE worker / 2 non-ICE,
+    /// serial analysis VMs, and 1 cached Adjust RPD field instead of scaling with total RAM).
+    pub low_memory: bool,
     /// Without an EEPROM archive, every engine takes the generic PSI 2.4 negative matrix (other scanners'
     /// files and camera photos of film; off: only the engines that have a generic matrix render without one).
     pub generic_matrix: bool,
@@ -374,6 +377,7 @@ impl Env {
             dice: var("PAKON_OEM_DICE").as_deref() != Some("0"),
             dice_dll: dice::default_dll(repo),
             export_threads: var("PAKON_EXPORT_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
+            low_memory: var("PAKON_LOW_MEMORY").as_deref() == Some("1"),
             generic_matrix: false,
         }
     }
@@ -473,10 +477,14 @@ impl Env {
     }
 
     /// Frames exported at once: one per core, as many as fit in half the
-    /// physical memory ([`workers_for`]); PAKON_EXPORT_THREADS overrides it.
+    /// physical memory ([`workers_for`]); PAKON_EXPORT_THREADS overrides it,
+    /// and [`Self::low_memory`] caps to 1 (ICE) / 2 (no ICE).
     pub fn export_workers(&self, ice: bool) -> usize {
         if let Some(n) = self.export_threads {
             return n;
+        }
+        if self.low_memory {
+            return if ice { 1 } else { 2 };
         }
         match total_ram() {
             None => 2,
@@ -704,7 +712,7 @@ pub(crate) fn analysis_images_dedup<'a, 'b>(
 fn flesh_shifts(env: &Env, dll: &Path, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]], max_px: usize) -> Result<Vec<[i16; 3]>, String> {
     let dir = pakon_oem::flesh::flesh_dir(&env.repo);
     let n = mapped_imgs.len();
-    let workers = analysis_vm_workers(n);
+    let workers = analysis_vm_workers(env, n);
     let out: Vec<[i16; 3]> = if workers <= 1 {
         let mut f = pakon_oem::flesh::Flesh::new(dll, &dir, max_px)?;
         let mut out = Vec::with_capacity(n);
@@ -765,7 +773,7 @@ fn auto_tone(
 ) -> Result<(Vec<Box<[f32; 4096]>>, Vec<u8>), String> {
     let cna_dpi = pakon_oem::cna::cna_dpi(&env.repo);
     let n = mapped_imgs.len();
-    let workers = analysis_vm_workers(n);
+    let workers = analysis_vm_workers(env, n);
     let run_one = |c: &mut pakon_oem::cna::Cna, img: &Array3<i16>, s: &[f32; 3]| -> Result<(pakon_oem::cna::CnaLut, Vec<u32>, Vec<u32>, u8), String> {
         let lut = c.lut(img.view(), s.map(|v| v.round() as i16))?;
         let (lum, edge) = c.histograms();
@@ -2044,12 +2052,12 @@ pub fn previewer(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> 
         cols: rgb.len_of(Axis(1)),
         rows,
         small,
-        big: Mutex::new(Lru::new(BIG_KEPT)),
+        big: Mutex::new(Lru::new(if env.low_memory { 1 } else { BIG_KEPT })),
         big_busy: InFlight::new(),
         base_k: rot_k(req.rotate),
         decisions: Mutex::new(Lru::new(DECISIONS_KEPT)),
         decisions_busy: InFlight::new(),
-        fields: Mutex::new(Lru::new(fields_kept(total_ram()))),
+        fields: Mutex::new(Lru::new(if env.low_memory { 1 } else { fields_kept(total_ram()) })),
         fields_busy: InFlight::new(),
     })
 }
@@ -2444,6 +2452,12 @@ mod tests {
                 "windows {ram} GB, {cpus} cores"
             );
         }
+        let mut env = Env::from_env(Path::new("."), None);
+        env.export_threads = None;
+        env.low_memory = true;
+        assert_eq!(env.export_workers(true), 1);
+        assert_eq!(env.export_workers(false), 2);
+        assert_eq!(analysis_vm_workers(&env, 12), 1);
     }
 
     #[test]

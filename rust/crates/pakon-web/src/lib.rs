@@ -90,6 +90,8 @@ pub(crate) type PreviewKey = (u64, usize, Option<pakon_image::colour::Adjust>, (
 
 const PREVIEW_CACHE_MAX_ENTRIES: usize = 48;
 const PREVIEW_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const PREVIEW_CACHE_LOW_ENTRIES: usize = 16;
+const PREVIEW_CACHE_LOW_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Default)]
 struct PreviewJpegCache {
@@ -108,8 +110,8 @@ impl PreviewJpegCache {
         Some(v)
     }
 
-    fn insert(&mut self, key: PreviewKey, val: Bytes) {
-        if val.len() > PREVIEW_CACHE_MAX_BYTES / 2 {
+    fn insert(&mut self, key: PreviewKey, val: Bytes, max_entries: usize, max_bytes: usize) {
+        if val.len() > max_bytes / 2 {
             return;
         }
         if let Some(old) = self.map.insert(key, val.clone()) {
@@ -120,7 +122,7 @@ impl PreviewJpegCache {
         }
         self.bytes += val.len();
         self.order.push_back(key);
-        while self.order.len() > PREVIEW_CACHE_MAX_ENTRIES || self.bytes > PREVIEW_CACHE_MAX_BYTES {
+        while self.order.len() > max_entries || self.bytes > max_bytes {
             let Some(old_k) = self.order.pop_front() else { break };
             if let Some(old_v) = self.map.remove(&old_k) {
                 self.bytes = self.bytes.saturating_sub(old_v.len());
@@ -210,6 +212,8 @@ pub struct App {
     /// Bounds concurrent `/api/adjust/{n}` renders so 6 HTTP/1.1 connections do not
     /// oversubscribe the global Rayon pool or thrash PSI 2.4's `fields` LRU.
     pub(crate) preview_sem: Arc<tokio::sync::Semaphore>,
+    /// Single-permit semaphore used when low-memory mode is enabled.
+    pub(crate) preview_sem_low: Arc<tokio::sync::Semaphore>,
     preview_cache: Mutex<PreviewJpegCache>,
     next_preview_id: AtomicU64,
     eeprom_dir_cache: Mutex<Option<EepromDirCache>>,
@@ -245,6 +249,7 @@ impl App {
             device_busy: AtomicBool::new(false),
             jobs: Mutex::new(()),
             preview_sem: Arc::new(tokio::sync::Semaphore::new(preview_permits)),
+            preview_sem_low: Arc::new(tokio::sync::Semaphore::new(1)),
             preview_cache: Mutex::new(PreviewJpegCache::default()),
             next_preview_id: AtomicU64::new(1),
             eeprom_dir_cache: Mutex::new(None),
@@ -264,12 +269,35 @@ impl App {
         lock(&self.preview_cache).get(key)
     }
 
-    pub(crate) fn preview_cache_insert(&self, key: PreviewKey, val: Bytes) {
-        lock(&self.preview_cache).insert(key, val);
+    pub(crate) fn preview_cache_insert(&self, key: PreviewKey, val: Bytes, low_memory: bool) {
+        let (max_entries, max_bytes) = if low_memory {
+            (PREVIEW_CACHE_LOW_ENTRIES, PREVIEW_CACHE_LOW_BYTES)
+        } else {
+            (PREVIEW_CACHE_MAX_ENTRIES, PREVIEW_CACHE_MAX_BYTES)
+        };
+        lock(&self.preview_cache).insert(key, val, max_entries, max_bytes);
     }
 
     pub(crate) fn preview_cache_clear(&self) {
         lock(&self.preview_cache).clear();
+    }
+
+    pub(crate) fn low_memory(&self) -> bool {
+        self.settings.low_memory() || std::env::var("PAKON_LOW_MEMORY").as_deref() == Ok("1")
+    }
+
+    pub(crate) fn set_low_memory(&self, on: bool) -> Result<bool, String> {
+        self.settings.set_low_memory(on)?;
+        if on {
+            self.preview_cache_clear();
+            let mut roll = self.roll();
+            if let Some(p) = &roll.previews {
+                p.release_kept();
+            }
+            // Drop extra inactive colour-engine preview sets immediately to free RAM.
+            roll.previews_kept.truncate(1);
+        }
+        Ok(self.low_memory())
     }
 
     pub(crate) fn roll(&self) -> MutexGuard<'_, Roll> {
@@ -281,6 +309,7 @@ impl App {
     pub(crate) fn env(&self) -> pakon_roll::Env {
         let mut env = pakon_roll::Env::from_env(&self.paths.root, self.eeprom.connected_serial());
         env.eeprom_dir = self.eeprom_dir();
+        env.low_memory = env.low_memory || self.settings.low_memory();
         env
     }
 
@@ -517,6 +546,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/telemetry/consent", post(files::api_telemetry_consent))
         .route("/api/telemetry/page", post(files::api_telemetry_page))
         .route("/api/telemetry/error", post(files::api_telemetry_error))
+        .route("/api/settings/performance", post(files::api_performance))
         .layer(middleware::from_fn(csrf_guard))
         .fallback_service(files)
         .with_state(app)
