@@ -32,16 +32,17 @@ const F_PROCESS: u32 = 0x1002_B6F0;
 const F_COUNT: u32 = 0x1002_B780;
 
 const STACK_TOP: u32 = 0x0F00_0000;
-const STACK_SIZE: u32 = 0x0080_0000;
+const STACK_SIZE: u32 = 0x0020_0000; // 2 MiB (2x Windows' default 1 MiB thread stack)
 const TEB: u32 = 0x0F10_0000;
 const GDT: u32 = 0x0F11_0000;
 const STUB_BASE: u32 = 0x0E00_0000;
-const STUB_SPAN: u32 = 0x0080_0000;
+const STUB_SPAN: u32 = 0x0001_0000; // 64 KiB
 const HEAP_BASE: u32 = 0x2000_0000;
-const HEAP_SIZE: u32 = 0x6000_0000; // 1.5 GB, committed lazily
-const RET_MAGIC: u32 = 0x0E7F_FFF0;
+const HEAP_SIZE: u32 = 0x6000_0000; // 1.5 GiB ceiling, mapped on demand in HEAP_CHUNK increments
+const HEAP_CHUNK: u32 = 0x0100_0000; // 16 MiB on-demand commit granularity
+const RET_MAGIC: u32 = STUB_BASE + 0xFFF0;
 /// Where a thread function run by a wait returns.
-const THREAD_RET: u32 = 0x0E7F_FF00;
+const THREAD_RET: u32 = STUB_BASE + 0xFF00;
 
 /// stdcall argument counts of the KERNEL32 imports.
 fn stdcall_args(name: &str) -> u16 {
@@ -72,6 +73,9 @@ pub fn default_dll(repo: &Path) -> PathBuf {
 struct State {
     stubs_vec: Vec<emu::StubName>,
     heap: u32,
+    /// End of currently mapped guest heap (`HEAP_BASE..heap_mapped_end`); grows in `HEAP_CHUNK`
+    /// increments so Windows only commits what DICE actually allocates.
+    heap_mapped_end: u32,
     sizes: HashMap<u32, u32>,
     /// Coalesced free blocks keyed by base address -> size (prevents fragmentation on mixed widths).
     free_blocks: std::collections::BTreeMap<u32, u32>,
@@ -109,29 +113,40 @@ fn gdt_entry(base: u32, limit: u32, access: u8, flags: u8) -> [u8; 8] {
 
 fn alloc(uc: &mut Unicorn<State>, n: u32, data: Option<&[u8]>) -> Result<u32, String> {
     let n = align(n.max(1) as u64, 16) as u32;
-    let st = uc.get_data_mut();
-    // First-fit from coalesced free blocks; split if surplus >= 64 bytes.
-    let reused = st.free_blocks.iter().find(|&(_, &sz)| sz >= n).map(|(&addr, &sz)| (addr, sz));
-    let (p, fresh) = match reused {
-        Some((addr, sz)) => {
-            st.free_blocks.remove(&addr);
-            let rem = sz - n;
-            if rem >= 64 {
-                st.free_blocks.insert(addr + n, rem);
-                st.sizes.insert(addr, n);
-            } else {
-                st.sizes.insert(addr, sz);
+    let (p, fresh) = {
+        let st = uc.get_data_mut();
+        // First-fit from coalesced free blocks; split if surplus >= 64 bytes.
+        let reused = st.free_blocks.iter().find(|&(_, &sz)| sz >= n).map(|(&addr, &sz)| (addr, sz));
+        match reused {
+            Some((addr, sz)) => {
+                st.free_blocks.remove(&addr);
+                let rem = sz - n;
+                if rem >= 64 {
+                    st.free_blocks.insert(addr + n, rem);
+                    st.sizes.insert(addr, n);
+                } else {
+                    st.sizes.insert(addr, sz);
+                }
+                (addr, false)
             }
-            (addr, false)
-        }
-        None => {
-            let p = st.heap;
-            if (p as u64 + n as u64) > HEAP_BASE as u64 + HEAP_SIZE as u64 {
-                return Err("emulated heap exhausted".into());
+            None => {
+                let p = st.heap;
+                let end = p as u64 + n as u64;
+                if end > HEAP_BASE as u64 + HEAP_SIZE as u64 {
+                    return Err("emulated heap exhausted".into());
+                }
+                let end = end as u32;
+                let old_mapped = st.heap_mapped_end;
+                if end > old_mapped {
+                    let new_mapped = align(end as u64, HEAP_CHUNK as u64).min(HEAP_BASE as u64 + HEAP_SIZE as u64) as u32;
+                    uc.mem_map(old_mapped as u64, (new_mapped - old_mapped) as u64, Prot::ALL).map_err(uc_err)?;
+                    uc.get_data_mut().heap_mapped_end = new_mapped;
+                }
+                let st = uc.get_data_mut();
+                st.heap = end;
+                st.sizes.insert(p, n);
+                (p, true)
             }
-            st.heap += n;
-            st.sizes.insert(p, n);
-            (p, true)
         }
     };
     match data {
@@ -347,11 +362,11 @@ impl Dice {
     pub fn new(dll: &Path) -> Result<Dice, String> {
         let pe = Pe::read_cached(dll)?;
         let mut uc: Uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, State::default()).map_err(uc_err)?;
+        emu::set_tcg_buffer_size(&mut uc, emu::TCG_BUFFER_SIZE)?;
         emu::map_image(&mut uc, &pe)?;
         let map = |uc: &mut Uc, a: u32, n: u32| uc.mem_map(a as u64, n as u64, Prot::ALL).map_err(uc_err);
         map(&mut uc, STACK_TOP - STACK_SIZE, STACK_SIZE)?;
         map(&mut uc, TEB, 0x20000)?;
-        map(&mut uc, HEAP_BASE, HEAP_SIZE)?;
         map(&mut uc, STUB_BASE, STUB_SPAN)?;
         // fs -> the thread block: an exception list end, stack range, self
         let teb: Vec<u8> =
@@ -389,6 +404,7 @@ impl Dice {
             st.stubs_vec = stubs_vec;
             st.wait_stub = wait_stub;
             st.heap = HEAP_BASE;
+            st.heap_mapped_end = HEAP_BASE;
         }
         let mut s = b"dice\0\0\0C:\\DMLDICELib.dll\0".to_vec();
         s.resize(0x100, 0);

@@ -43,6 +43,11 @@ fn version() -> String {
     env("PAKON_VERSION").unwrap_or_else(|| "dev".into())
 }
 
+fn ram_gb() -> Option<u64> {
+    static RAM: OnceLock<Option<u64>> = OnceLock::new();
+    *RAM.get_or_init(|| pakon_roll::total_ram().map(|b| (b + (1u64 << 29)) >> 30))
+}
+
 /// No home folder, no scanner serials; the tail when it is too long.
 pub fn scrub(text: &str, limit: usize) -> String {
     static SERIAL: OnceLock<[Regex; 2]> = OnceLock::new();
@@ -212,6 +217,9 @@ impl Telemetry {
     pub fn event(&self, name: &str, page: &str, props: Value) {
         let mut props = props.as_object().cloned().unwrap_or_default();
         props.insert("version".into(), json!(version()));
+        if let Some(gb) = ram_gb() {
+            props.insert("ram_gb".into(), json!(gb));
+        }
         self.send(
             "usage",
             json!({
@@ -226,7 +234,10 @@ impl Telemetry {
     /// A crash or failure report: Rybbit keeps 500 chars of message and
     /// 2000 of stack (here a backtrace, or the tail of a scanner log).
     pub fn error(&self, kind: &str, message: &str, stack: &str, page: &str) {
-        let props = json!({"message": scrub(message, 500), "stack": scrub(stack, 2000), "version": version()});
+        let mut props = json!({"message": scrub(message, 500), "stack": scrub(stack, 2000), "version": version()});
+        if let Some(gb) = ram_gb() {
+            props["ram_gb"] = json!(gb);
+        }
         self.send(
             "crashes",
             json!({

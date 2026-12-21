@@ -15,6 +15,40 @@ use crate::pe::{align, Pe};
 /// Static 64 KB zero block for chunked Unicorn zero-fills (avoids multi-MB host `vec![0u8; n]` allocs).
 static ZEROS: [u8; 65536] = [0u8; 65536];
 
+/// Cap each Unicorn emulator's TCG translation cache at 32 MiB (instead of Unicorn's 1 GiB 64-bit
+/// default, which blows Windows commit limits when multiple workers run concurrently).
+pub(crate) const TCG_BUFFER_SIZE: u32 = 32 * 1024 * 1024;
+
+const UC_CTL_TCG_BUFFER_SIZE: u32 = 13;
+const UC_CTL_WRITE_1: u32 = (1 << 26) | (1 << 30);
+#[cfg(test)]
+const UC_CTL_READ_1: u32 = (1 << 26) | (2 << 30);
+
+extern "C" {
+    fn uc_ctl(engine: *mut std::ffi::c_void, control: u32, ...) -> unicorn_engine::unicorn_const::uc_error;
+}
+
+/// Set Unicorn's TCG code-cache buffer size (must be called before the first `mem_map` / `emu_start`).
+pub(crate) fn set_tcg_buffer_size<D>(uc: &mut Unicorn<D>, bytes: u32) -> Result<(), String> {
+    let err = unsafe { uc_ctl(uc.get_handle().cast(), UC_CTL_TCG_BUFFER_SIZE | UC_CTL_WRITE_1, bytes) };
+    if err == unicorn_engine::unicorn_const::uc_error::OK {
+        Ok(())
+    } else {
+        Err(uc_err(err))
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn get_tcg_buffer_size<D>(uc: &Unicorn<D>) -> Result<u32, String> {
+    let mut size: u32 = 0;
+    let err = unsafe { uc_ctl(uc.get_handle().cast(), UC_CTL_TCG_BUFFER_SIZE | UC_CTL_READ_1, &mut size as *mut u32) };
+    if err == unicorn_engine::unicorn_const::uc_error::OK {
+        Ok(size)
+    } else {
+        Err(uc_err(err))
+    }
+}
+
 pub(crate) fn write_zeros<D>(uc: &mut Unicorn<D>, mut addr: u32, mut n: usize) -> Result<(), String> {
     while n > 0 {
         let chunk = n.min(ZEROS.len());
@@ -228,14 +262,15 @@ pub(crate) fn set_st<D>(uc: &Unicorn<D>, i: i32, x: f64) {
 // -- the PakonIMAu.dll machine (sba.rs, kcdfs.rs) ---------------------------------
 
 const STUB_BASE: u32 = 0x7F00_0000;
-const STUB_SPAN: u32 = 0x0100_0000;
+const STUB_SPAN: u32 = 0x0001_0000; // 64 KiB: up to 3,584 import stubs + SCRATCH + RET_MAGIC
 const STACK_TOP: u32 = 0x7E00_0000;
-const STACK_SIZE: u32 = 0x0080_0000;
+const STACK_SIZE: u32 = 0x0020_0000; // 2 MiB (2x Windows' default 1 MiB thread stack)
 const HEAP_BASE: u32 = 0x6000_0000;
-const HEAP_SIZE: u32 = 0x1000_0000;
-const RET_MAGIC: u32 = 0x7F7F_FFF0;
+const HEAP_SIZE: u32 = 0x1000_0000; // 256 MiB ceiling, mapped on demand in HEAP_CHUNK increments
+const HEAP_CHUNK: u32 = 0x0040_0000; // 4 MiB on-demand commit granularity
+const RET_MAGIC: u32 = STUB_BASE + 0xFFF0;
 /// The f64 a floor/ceil/atof stub loads.
-pub(crate) const SCRATCH: u32 = STUB_BASE + 0x00F0_1000;
+pub(crate) const SCRATCH: u32 = STUB_BASE + 0xE000;
 
 /// What every `PakonIMAu.dll` host keeps: the import stubs, the bump heap's
 /// top and a fault to report.
@@ -243,6 +278,9 @@ pub(crate) const SCRATCH: u32 = STUB_BASE + 0x00F0_1000;
 pub(crate) struct AnselState {
     stubs_vec: Vec<StubName>,
     heap: u32,
+    /// End of currently mapped guest heap (`HEAP_BASE..heap_mapped_end`); grows in `HEAP_CHUNK`
+    /// increments so Windows only commits what the DLL actually allocates.
+    heap_mapped_end: u32,
     /// Highest address ever written on the bump heap; fresh pages above it are OS-zeroed.
     heap_high_water: u32,
     /// Reusable scratch buffer for `memset`/`memcpy`.
@@ -315,17 +353,29 @@ fn stub_code(name: &str) -> Vec<u8> {
 /// `n` bytes (at least 1) from the bump heap, zeroed or holding `data`.
 /// Nothing is freed: one machine per roll.
 pub(crate) fn bump<D: AnselHost>(uc: &mut Unicorn<D>, n: u32, data: Option<&[u8]>) -> Result<u32, String> {
-    let st = uc.get_data_mut().ansel_mut();
-    let p = (st.heap + 15) & !15;
-    let sz = n.max(1);
-    let end = p + sz;
-    if end > HEAP_BASE + HEAP_SIZE - 0x40000 {
-        return Err("emulated heap exhausted".into());
+    let (p, end, old_mapped, dirty_end) = {
+        let st = uc.get_data_mut().ansel_mut();
+        let p = (st.heap + 15) & !15;
+        let sz = n.max(1);
+        let end = p.checked_add(sz).ok_or_else(|| "emulated heap exhausted".to_string())?;
+        if end > HEAP_BASE + HEAP_SIZE - 0x40000 {
+            return Err("emulated heap exhausted".into());
+        }
+        let old_mapped = st.heap_mapped_end;
+        let dirty_end = st.heap_high_water.min(end);
+        (p, end, old_mapped, dirty_end)
+    };
+    if end > old_mapped {
+        let new_mapped = align(end as u64, HEAP_CHUNK as u64).min((HEAP_BASE + HEAP_SIZE) as u64) as u32;
+        uc.mem_map(old_mapped as u64, (new_mapped - old_mapped) as u64, Prot::ALL).map_err(uc_err)?;
+        uc.get_data_mut().ansel_mut().heap_mapped_end = new_mapped;
     }
-    st.heap = end;
-    let dirty_end = st.heap_high_water.min(end);
-    if end > st.heap_high_water {
-        st.heap_high_water = end;
+    {
+        let st = uc.get_data_mut().ansel_mut();
+        st.heap = end;
+        if end > st.heap_high_water {
+            st.heap_high_water = end;
+        }
     }
     match data {
         Some(d) => uc.mem_write(p as u64, d).map_err(uc_err)?,
@@ -441,9 +491,9 @@ impl<D: AnselHost> Machine<D> {
     pub(crate) fn new(dll: &Path, data: D, stub: fn(&mut Unicorn<D>, u32)) -> Result<Machine<D>, String> {
         let pe = Pe::read_cached(dll)?;
         let mut uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, data).map_err(uc_err)?;
+        set_tcg_buffer_size(&mut uc, TCG_BUFFER_SIZE)?;
         map_image(&mut uc, &pe)?;
         uc.mem_map((STACK_TOP - STACK_SIZE) as u64, STACK_SIZE as u64, Prot::ALL).map_err(uc_err)?;
-        uc.mem_map(HEAP_BASE as u64, HEAP_SIZE as u64, Prot::ALL).map_err(uc_err)?;
         uc.mem_map(STUB_BASE as u64, STUB_SPAN as u64, Prot::ALL).map_err(uc_err)?;
         let mut stubs_vec = Vec::with_capacity(pe.imports.len());
         for (n, (name, iat)) in pe.imports.iter().enumerate() {
@@ -456,6 +506,7 @@ impl<D: AnselHost> Machine<D> {
         let st = uc.get_data_mut().ansel_mut();
         st.stubs_vec = stubs_vec;
         st.heap = HEAP_BASE;
+        st.heap_mapped_end = HEAP_BASE;
         st.heap_high_water = HEAP_BASE;
         uc.mem_write(RET_MAGIC as u64, &[0xF4]).map_err(uc_err)?; // hlt
         uc.add_code_hook(STUB_BASE as u64, hook_end as u64, move |uc, addr, _| stub(uc, addr as u32))
@@ -564,4 +615,17 @@ pub(crate) fn le_i16s(v: &[i16]) -> Vec<u8> {
 
 pub(crate) fn le_u32s(v: &[u32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tcg_buffer_size_is_capped() {
+        let mut uc = Unicorn::new(Arch::X86, Mode::MODE_32).unwrap();
+        set_tcg_buffer_size(&mut uc, TCG_BUFFER_SIZE).unwrap();
+        let got = get_tcg_buffer_size(&uc).unwrap();
+        assert!(got > 0 && got <= TCG_BUFFER_SIZE, "expected TCG buffer <= {TCG_BUFFER_SIZE}, got {got}");
+    }
 }

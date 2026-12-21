@@ -88,8 +88,8 @@ pub type Picker = dyn Fn(Pick, Option<PathBuf>) -> Option<PathBuf> + Send + Sync
 /// Cache key for rendered Adjust preview JPEGs.
 pub(crate) type PreviewKey = (u64, usize, Option<pakon_image::colour::Adjust>, (i32, bool, bool), usize);
 
-const PREVIEW_CACHE_MAX_ENTRIES: usize = 96;
-const PREVIEW_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
+const PREVIEW_CACHE_MAX_ENTRIES: usize = 48;
+const PREVIEW_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Default)]
 struct PreviewJpegCache {

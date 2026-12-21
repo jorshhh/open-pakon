@@ -152,15 +152,48 @@ const PREVIEW_H: f64 = 500.0;
 /// largest), 0.35 GB without ICE; upper bounds, as they include the cached
 /// ribbon being paged in. (The Python app budgets 0.5 / 1.5 GB.)
 const FRAME_RAM: [f64; 2] = [0.5 * (1u64 << 30) as f64, 0.75 * (1u64 << 30) as f64];
+/// On Windows, Unicorn's guest heap + TCG code cache count against the OS commit
+/// charge up front rather than demand-paging lazily, so ICE workers budget 1.0 GB
+/// each and may drop to 1 worker on low-RAM machines.
+const FRAME_RAM_WINDOWS: [f64; 2] = [0.5 * (1u64 << 30) as f64, 1.0 * (1u64 << 30) as f64];
 
 /// Frames exported at once with `ram` bytes of physical memory and `cpus`
 /// cores: as many as there are cores, while each frame's budget fits in
-/// half the memory; at least 2. A frame runs on one core (Digital ICE is
-/// one emulated thread), so the cores are the ceiling: on a 14-core M4 Pro
-/// 36 ICE frames take 16.1 s 6 at once, 10.6 s 10, 8.5 s 12, 8.6 s 14.
+/// half the memory; at least 2 (or 1 on low-RAM Windows with ICE).
 fn workers_for(ram: u64, ice: bool, cpus: usize) -> usize {
-    let fit = (ram as f64 / 2.0 / FRAME_RAM[ice as usize]).floor() as usize;
-    fit.min(cpus).max(2)
+    workers_for_platform(ram, ice, cpus, cfg!(windows))
+}
+
+fn workers_for_platform(ram: u64, ice: bool, cpus: usize, windows: bool) -> usize {
+    let budget = if windows { FRAME_RAM_WINDOWS } else { FRAME_RAM };
+    let fit = (ram as f64 / 2.0 / budget[ice as usize]).floor() as usize;
+    let floor = if windows && ice { 1 } else { 2 };
+    fit.min(cpus).max(floor).min(cpus.max(1))
+}
+
+/// Concurrent analysis VMs (Flesh / CNA) bounded by RAM and never retained past the call:
+/// 1 on <=4 GB (or unknown), 2 on <=8 GB, 3 on <=12 GB, at most 4 on >=16 GB.
+fn analysis_vm_workers(n_frames: usize) -> usize {
+    if n_frames <= 1 {
+        return n_frames;
+    }
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let by_ram = match total_ram() {
+        None => 1,
+        Some(b) => {
+            let gb = b >> 30;
+            if gb <= 4 {
+                1
+            } else if gb <= 8 {
+                2
+            } else if gb <= 12 {
+                3
+            } else {
+                4
+            }
+        }
+    };
+    n_frames.min(cpus).min(by_ram).max(1)
 }
 
 /// Where things are and which optional stages run.
@@ -665,36 +698,49 @@ pub(crate) fn analysis_images_dedup<'a, 'b>(
 }
 
 /// Flesh: one exposure shift per frame from its skin, to add to the balance (PSI 3's
-/// analyzePostBalance adds it to the SBA shifts before anything reads them). Runs in parallel
-/// across frames, reusing per-thread `Flesh` VMs so the 408 C++ static initializers run once per thread.
+/// analyzePostBalance adds it to the SBA shifts before anything reads them). Runs on a
+/// RAM-bounded number of scoped worker threads (1..=4) and drops every VM on return so no
+/// emulator memory is retained between rolls.
 fn flesh_shifts(env: &Env, dll: &Path, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]], max_px: usize) -> Result<Vec<[i16; 3]>, String> {
-    use rayon::prelude::*;
-    use std::cell::RefCell;
-    thread_local! {
-        static FLESH_VM: RefCell<Option<(PathBuf, PathBuf, usize, pakon_oem::flesh::Flesh)>> = const { RefCell::new(None) };
-    }
     let dir = pakon_oem::flesh::flesh_dir(&env.repo);
-    let results: Vec<Result<[i16; 3], String>> = mapped_imgs
-        .par_iter()
-        .zip(shifts.par_iter())
-        .map(|(img, s)| {
-            FLESH_VM.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                let need_new = match slot.as_ref() {
-                    Some((d, fd, cap, _)) => d != dll || fd != &dir || *cap < max_px,
-                    None => true,
-                };
-                if need_new {
-                    let cap = max_px.max(sba::ANALYSIS_H * sba::ANALYSIS_W);
-                    let vm = pakon_oem::flesh::Flesh::new(dll, &dir, cap)?;
-                    *slot = Some((dll.to_path_buf(), dir.clone(), cap, vm));
-                }
-                let f = &mut slot.as_mut().unwrap().3;
-                f.analyze(img.view(), s.map(|v| v.round() as i16)).map(|r| r.shift)
-            })
-        })
-        .collect();
-    let out: Vec<[i16; 3]> = results.into_iter().collect::<Result<_, _>>()?;
+    let n = mapped_imgs.len();
+    let workers = analysis_vm_workers(n);
+    let out: Vec<[i16; 3]> = if workers <= 1 {
+        let mut f = pakon_oem::flesh::Flesh::new(dll, &dir, max_px)?;
+        let mut out = Vec::with_capacity(n);
+        for (img, s) in mapped_imgs.iter().zip(shifts) {
+            out.push(f.analyze(img.view(), s.map(|v| v.round() as i16))?.shift);
+        }
+        out
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<[i16; 3], String>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                let next = &next;
+                let slots = &slots;
+                let dir = &dir;
+                sc.spawn(move || {
+                    let mut vm = pakon_oem::flesh::Flesh::new(dll, dir, max_px);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let r = match &mut vm {
+                            Ok(f) => f.analyze(mapped_imgs[i].view(), shifts[i].map(|v| v.round() as i16)).map(|r| r.shift),
+                            Err(e) => Err(e.clone()),
+                        };
+                        *lock(&slots[i]) = Some(r);
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("slot filled"))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let found: Vec<String> = out.iter().enumerate().filter(|(_, s)| **s != [0; 3]).map(|(i, s)| format!("{}: {}", i + 1, s[1])).collect();
     eprintln!("OEM flesh: {} of {} frames shifted ({})", found.len(), mapped_imgs.len(), found.join(", "));
     Ok(out)
@@ -717,38 +763,53 @@ fn auto_tone(
     shifts: &[[f32; 3]],
     max_px: usize,
 ) -> Result<(Vec<Box<[f32; 4096]>>, Vec<u8>), String> {
-    use rayon::prelude::*;
-    use std::cell::RefCell;
-    thread_local! {
-        static CNA_VM: RefCell<Option<(PathBuf, PathBuf, usize, pakon_oem::cna::Cna)>> = const { RefCell::new(None) };
-    }
     let cna_dpi = pakon_oem::cna::cna_dpi(&env.repo);
-    let frames_res: Vec<Result<(pakon_oem::cna::CnaLut, Vec<u32>, Vec<u32>, u8), String>> = mapped_imgs
-        .par_iter()
-        .zip(shifts.par_iter())
-        .map(|(img, s)| {
-            CNA_VM.with(|cell| {
-                let mut slot = cell.borrow_mut();
-                let need_new = match slot.as_ref() {
-                    Some((d, dp, cap, _)) => d != dll || dp != &cna_dpi || *cap < max_px,
-                    None => true,
-                };
-                if need_new {
-                    let cap = max_px.max(sba::ANALYSIS_H * sba::ANALYSIS_W);
-                    let vm = pakon_oem::cna::Cna::new(dll, &cna_dpi, cap)?;
-                    *slot = Some((dll.to_path_buf(), cna_dpi.clone(), cap, vm));
-                }
-                let c = &mut slot.as_mut().unwrap().3;
-                let lut = c.lut(img.view(), s.map(|v| v.round() as i16))?;
-                let (lum, edge) = c.histograms();
-                // resolveContrastAggressiveNess: ToneHelper's level, capped low by CNA's ELMO test
-                // (userContrast is never set by Pakon, so 0: the tree decides).
-                let a = if c.elmo() { 1 } else { tone_helper_aggr(&lum[..4096]) };
-                Ok((lut, lum, edge, a))
-            })
-        })
-        .collect();
-    let frames = frames_res.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let n = mapped_imgs.len();
+    let workers = analysis_vm_workers(n);
+    let run_one = |c: &mut pakon_oem::cna::Cna, img: &Array3<i16>, s: &[f32; 3]| -> Result<(pakon_oem::cna::CnaLut, Vec<u32>, Vec<u32>, u8), String> {
+        let lut = c.lut(img.view(), s.map(|v| v.round() as i16))?;
+        let (lum, edge) = c.histograms();
+        // resolveContrastAggressiveNess: ToneHelper's level, capped low by CNA's ELMO test
+        // (userContrast is never set by Pakon, so 0: the tree decides).
+        let a = if c.elmo() { 1 } else { tone_helper_aggr(&lum[..4096]) };
+        Ok((lut, lum, edge, a))
+    };
+    let frames: Vec<(pakon_oem::cna::CnaLut, Vec<u32>, Vec<u32>, u8)> = if workers <= 1 {
+        let mut c = pakon_oem::cna::Cna::new(dll, &cna_dpi, max_px)?;
+        let mut frames = Vec::with_capacity(n);
+        for (img, s) in mapped_imgs.iter().zip(shifts) {
+            frames.push(run_one(&mut c, img, s)?);
+        }
+        frames
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<(pakon_oem::cna::CnaLut, Vec<u32>, Vec<u32>, u8), String>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                let next = &next;
+                let slots = &slots;
+                let cna_dpi = &cna_dpi;
+                sc.spawn(move || {
+                    let mut vm = pakon_oem::cna::Cna::new(dll, cna_dpi, max_px);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let r = match &mut vm {
+                            Ok(c) => run_one(c, &mapped_imgs[i], &shifts[i]),
+                            Err(e) => Err(e.clone()),
+                        };
+                        *lock(&slots[i]) = Some(r);
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("slot filled"))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let mut d = if env.dra {
         pakon_oem::dra::Dra::new(dll, &pakon_oem::dra::dra_dpi(&env.repo)).map_err(|e| eprintln!("WARNING: OEM DRA off ({e})")).ok()
     } else {
@@ -1813,21 +1874,9 @@ pub fn export_frames_with<T: Send>(
     emit(progress, &format!("Exporting {n} frames{what}"), 0.0);
     let done = std::sync::atomic::AtomicUsize::new(0);
     let results: Vec<Result<T, String>> = if use_dice {
-        // Reuse persistent pools per worker count so thread-local `Dice` VMs + TCG caches stay warm across exports.
-        use std::sync::{Arc, OnceLock};
-        static DICE_POOLS: OnceLock<Mutex<HashMap<usize, Arc<rayon::ThreadPool>>>> = OnceLock::new();
-        let pools = DICE_POOLS.get_or_init(|| Mutex::new(HashMap::new()));
-        let pool = {
-            let mut map = lock(pools);
-            match map.get(&workers) {
-                Some(p) => p.clone(),
-                None => {
-                    let p = Arc::new(rayon::ThreadPoolBuilder::new().num_threads(workers).build().map_err(|e| e.to_string())?);
-                    map.insert(workers, p.clone());
-                    p
-                }
-            }
-        };
+        // Dedicated pool dropped on return so all thread-local `Dice` VMs and their memory are
+        // released back to the OS immediately once export finishes.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().map_err(|e| e.to_string())?;
         pool.install(|| {
             use rayon::prelude::*;
             (0..n)
@@ -2394,9 +2443,21 @@ mod tests {
     #[test]
     fn frames_at_once_by_memory() {
         let gb = |n: u64| n << 30;
-        // (RAM, cores, without ICE, with ICE)
+        // (RAM, cores, without ICE, with ICE) on Unix
         for (ram, cpus, plain, ice) in [(4, 8, 4, 2), (8, 8, 8, 5), (16, 10, 10, 10), (48, 14, 14, 14), (8, 4, 4, 4), (2, 8, 2, 2)] {
-            assert_eq!((workers_for(gb(ram), false, cpus), workers_for(gb(ram), true, cpus)), (plain, ice), "{ram} GB, {cpus} cores");
+            assert_eq!(
+                (workers_for_platform(gb(ram), false, cpus, false), workers_for_platform(gb(ram), true, cpus, false)),
+                (plain, ice),
+                "unix {ram} GB, {cpus} cores"
+            );
+        }
+        // Windows: higher per-worker ICE commit budget (1.0 GB) and floor of 1 for low-RAM ICE
+        for (ram, cpus, plain, ice) in [(2, 8, 2, 1), (4, 8, 4, 2), (8, 8, 8, 4), (16, 10, 10, 8), (32, 12, 12, 12)] {
+            assert_eq!(
+                (workers_for_platform(gb(ram), false, cpus, true), workers_for_platform(gb(ram), true, cpus, true)),
+                (plain, ice),
+                "windows {ram} GB, {cpus} cores"
+            );
         }
     }
 
