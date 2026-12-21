@@ -128,18 +128,61 @@ fn tiff16_header(pic: &Picture16, film: Option<&Film>) -> Vec<u8> {
     out
 }
 
+/// Write a contiguous `u16` slice as little-endian bytes (zero-copy on little-endian hosts).
+fn write_u16_slice(out: &mut impl Write, sl: &[u16], scratch: &mut Vec<u8>) -> std::io::Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        let _ = scratch;
+        // SAFETY: `&[u16]` is valid to view as `&[u8]` of twice the length; little-endian matches TIFF `II`.
+        let bytes = unsafe { std::slice::from_raw_parts(sl.as_ptr().cast::<u8>(), std::mem::size_of_val(sl)) };
+        out.write_all(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        scratch.clear();
+        scratch.reserve(sl.len() * 2);
+        for &v in sl {
+            scratch.extend_from_slice(&v.to_le_bytes());
+        }
+        out.write_all(scratch)
+    }
+}
+
 /// The pixels of [`tiff16_bytes`] onto `out`, a row at a time (ndarray's logical, row-major order whatever
 /// the layout).
 fn write_tiff16_pixels(out: &mut impl Write, pic: &Picture16) -> std::io::Result<()> {
     let mut row = vec![];
-    let mut put = |out: &mut dyn Write, vals: &mut dyn Iterator<Item = u16>| {
-        row.clear();
-        vals.for_each(|v| row.extend_from_slice(&v.to_le_bytes()));
-        out.write_all(&row)
-    };
     match pic {
-        Picture16::Rgb(a) => a.outer_iter().try_for_each(|r| put(out, &mut r.iter().copied())),
-        Picture16::Grey(a) => a.outer_iter().try_for_each(|r| put(out, &mut r.iter().copied())),
+        Picture16::Rgb(a) => {
+            if let Some(sl) = a.as_slice() {
+                return write_u16_slice(out, sl, &mut row);
+            }
+            for r in a.outer_iter() {
+                if let Some(sl) = r.as_slice() {
+                    write_u16_slice(out, sl, &mut row)?;
+                } else {
+                    row.clear();
+                    r.iter().for_each(|&v| row.extend_from_slice(&v.to_le_bytes()));
+                    out.write_all(&row)?;
+                }
+            }
+            Ok(())
+        }
+        Picture16::Grey(a) => {
+            if let Some(sl) = a.as_slice() {
+                return write_u16_slice(out, sl, &mut row);
+            }
+            for r in a.outer_iter() {
+                if let Some(sl) = r.as_slice() {
+                    write_u16_slice(out, sl, &mut row)?;
+                } else {
+                    row.clear();
+                    r.iter().for_each(|&v| row.extend_from_slice(&v.to_le_bytes()));
+                    out.write_all(&row)?;
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -382,9 +425,25 @@ pub fn write_jpeg(path: &Path, img: ArrayView3<u8>, quality: u8, film: Option<&F
 
 /// 16-bit positive -> 8-bit (`pos >> 8`), (H, W, 3) or (H, W, 1).
 pub fn to_u8(pic: &Picture16) -> Array3<u8> {
+    use rayon::prelude::*;
     match pic {
-        Picture16::Rgb(a) => a.mapv(|v| (v >> 8) as u8),
-        Picture16::Grey(a) => a.mapv(|v| (v >> 8) as u8).insert_axis(Axis(2)),
+        Picture16::Rgb(a) => {
+            if let Some(sl) = a.as_slice() {
+                let data: Vec<u8> = sl.par_iter().map(|&v| (v >> 8) as u8).collect();
+                Array3::from_shape_vec(a.dim(), data).expect("shape matches")
+            } else {
+                a.mapv(|v| (v >> 8) as u8)
+            }
+        }
+        Picture16::Grey(a) => {
+            let (h, w) = a.dim();
+            if let Some(sl) = a.as_slice() {
+                let data: Vec<u8> = sl.par_iter().map(|&v| (v >> 8) as u8).collect();
+                Array3::from_shape_vec((h, w, 1), data).expect("shape matches")
+            } else {
+                a.mapv(|v| (v >> 8) as u8).insert_axis(Axis(2))
+            }
+        }
     }
 }
 

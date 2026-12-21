@@ -31,26 +31,38 @@ const zoom = ref(1);              // strip px per preview px
 
 watch(meta, m => { if (m) format.value = m.format || 'full'; });
 
-// The strip is drawn `zoom` times the preview JPEG, so it fills most of the
-// window height whatever the preview's own size. It starts at its largest
-// and shrinks by whatever then runs past the window, so Frames fits without
-// scrolling.
-async function fitStrip() {
+// The strip is drawn `zoom` times the preview JPEG, sized in a single pass
+// from the strip container's top edge to the bottom bar so Frames fits
+// without scrolling and without a double full-strip layout reflow.
+async function fitStrip(resetScroll = true) {
   const m = meta.value;
   if (!m || !shown.value) return;
+  await nextTick();
+  const el = wrap.value;
+  if (!el) return;
   const MIN = 160, MAX = 560;
-  zoom.value = MAX / m.preview_h;
+  const top = el.getBoundingClientRect().top + window.scrollY;
+  const below = parseFloat(getComputedStyle(document.body).paddingBottom) || 0;
+  // Reserve padding/borders/scrollbar inside `.strip` (~52 px) + card bottom (~28 px).
+  const avail = Math.floor(window.innerHeight - top - below - 80);
+  zoom.value = Math.max(MIN, Math.min(MAX, avail)) / m.preview_h;
   await nextTick();
-  const over = document.documentElement.scrollHeight - window.innerHeight;
-  if (over > 0) zoom.value = Math.max(MIN, MAX - over) / m.preview_h;
-  await nextTick();
-  if (wrap.value) wrap.value.scrollLeft = 0;
-  keepInView();
-  wrap.value?.focus({ preventScroll: true });
+  if (resetScroll) {
+    el.scrollLeft = 0;
+    keepInView();
+    el.focus({ preventScroll: true });
+  }
 }
 // measured once it is on screen: a new roll, or coming back to Frames
-watch(() => (shown.value ? meta.value : null), m => { if (m) fitStrip(); });
-const onResize = () => { if (shown.value) fitStrip(); };
+watch(() => (shown.value ? meta.value : null), m => { if (m) fitStrip(true); });
+let resizeRaf = 0;
+const onResize = () => {
+  if (!shown.value || resizeRaf) return;
+  resizeRaf = requestAnimationFrame(() => {
+    resizeRaf = 0;
+    fitStrip(false);
+  });
+};
 
 const pxPerRow = () => (meta.value ? meta.value.scale * zoom.value : 1);   // full row -> strip px
 const stripW = computed(() => (meta.value ? Math.round(meta.value.preview_w * zoom.value) : 0));
@@ -92,7 +104,11 @@ const leadStart = computed(() => {
   const m = meta.value;
   return m?.first_frame != null ? Math.max(0, m.first_frame - Math.round(m.pitch / 4)) : 0;
 });
-const viewStart = computed(() => Math.max(0, Math.min(leadStart.value, ...roll.crops.map(cp => cp.c - cp.w / 2))));
+const frozenStart = ref<number | null>(null);
+const viewStart = computed(() => {
+  if (frozenStart.value != null) return frozenStart.value;
+  return Math.max(0, Math.min(leadStart.value, ...roll.crops.map(cp => cp.c - cp.w / 2)));
+});
 const hiddenPx = computed(() => Math.round(viewStart.value * pxPerRow()));
 
 const boxes = computed(() => roll.crops.map((cp, i) => {
@@ -163,24 +179,20 @@ function stripClick(e: MouseEvent) {
 type DragMode = 'move' | 'left' | 'right';
 let drag: { mode: DragMode; i: number; x0: number; c0: number; w0: number } | null = null;
 const dragging = ref<DragMode | null>(null);
+let dragRaf = 0;
+let pendingClientX = 0;
 // narrowest box: a tenth of the frame pitch (full rows)
 const minWidth = () => Math.max(16, Math.round((meta.value?.pitch ?? 0) * 0.1));
 
-function dragStart(e: PointerEvent, i: number, mode: DragMode) {
-  if (e.button !== 0) return;
-  const cp = roll.crops[i];
-  if (!cp) return;
-  select(i);
-  drag = { mode, i, x0: e.clientX, c0: cp.c, w0: cp.w };
-  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-  e.preventDefault();
-}
-function dragMove(e: PointerEvent) {
+function applyDrag(clientX: number) {
   const m = meta.value, cp = drag && roll.crops[drag.i];
   if (!drag || !m || !cp) return;
-  const px = e.clientX - drag.x0;
+  const px = clientX - drag.x0;
   if (!dragging.value && Math.abs(px) < 3) return;   // a click, not a drag
-  dragging.value = drag.mode;
+  if (!dragging.value) {
+    dragging.value = drag.mode;
+    frozenStart.value = viewStart.value;
+  }
   const d = px / pxPerRow();
   const l0 = drag.c0 - drag.w0 / 2, r0 = drag.c0 + drag.w0 / 2;
   if (drag.mode === 'move') {
@@ -194,9 +206,34 @@ function dragMove(e: PointerEvent) {
   cp.w = Math.round(r - l);
   cp.c = Math.round(l + cp.w / 2);
 }
+
+function dragStart(e: PointerEvent, i: number, mode: DragMode) {
+  if (e.button !== 0) return;
+  const cp = roll.crops[i];
+  if (!cp) return;
+  select(i);
+  drag = { mode, i, x0: e.clientX, c0: cp.c, w0: cp.w };
+  (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+  e.preventDefault();
+}
+function dragMove(e: PointerEvent) {
+  if (!drag) return;
+  pendingClientX = e.clientX;
+  if (dragRaf) return;
+  dragRaf = requestAnimationFrame(() => {
+    dragRaf = 0;
+    applyDrag(pendingClientX);
+  });
+}
 function dragEnd() {
+  if (dragRaf) {
+    cancelAnimationFrame(dragRaf);
+    dragRaf = 0;
+    applyDrag(pendingClientX);
+  }
   drag = null;
   dragging.value = null;
+  frozenStart.value = null;
 }
 
 // Auto-frame: the OEM framing in the selected format replaces the boxes
@@ -240,7 +277,12 @@ function onKey(e: KeyboardEvent) {
   e.preventDefault();
 }
 onMounted(() => { window.addEventListener('keydown', onKey); window.addEventListener('resize', onResize); });
-onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); window.removeEventListener('resize', onResize); });
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey);
+  window.removeEventListener('resize', onResize);
+  if (resizeRaf) cancelAnimationFrame(resizeRaf);
+  if (dragRaf) cancelAnimationFrame(dragRaf);
+});
 
 </script>
 

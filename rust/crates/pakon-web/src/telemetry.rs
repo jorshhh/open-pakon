@@ -43,6 +43,11 @@ fn version() -> String {
     env("PAKON_VERSION").unwrap_or_else(|| "dev".into())
 }
 
+fn ram_gb() -> Option<u64> {
+    static RAM: OnceLock<Option<u64>> = OnceLock::new();
+    *RAM.get_or_init(|| pakon_roll::total_ram().map(|b| (b + (1u64 << 29)) >> 30))
+}
+
 /// No home folder, no scanner serials; the tail when it is too long.
 pub fn scrub(text: &str, limit: usize) -> String {
     static SERIAL: OnceLock<[Regex; 2]> = OnceLock::new();
@@ -91,17 +96,21 @@ fn windows_version() -> Option<String> {
 
 /// Rybbit reads the OS from the user agent: a Mac's, Linux's (X11, as
 /// WebKitGTK sends it, with the machine's architecture) or Windows' (10 and
-/// 11 both say NT 10.0).
-fn user_agent() -> String {
-    let arch = std::env::consts::ARCH;
-    let os = if cfg!(target_os = "linux") {
-        format!("X11; Linux {arch}")
-    } else if cfg!(windows) {
-        format!("Windows NT 10.0; {}", if arch == "aarch64" { "ARM64" } else { "Win64; x64" })
-    } else {
-        format!("Macintosh; Intel Mac OS X {}", mac_version().unwrap_or_else(|| "10.15.7".into()).replace('.', "_"))
-    };
-    format!("Mozilla/5.0 ({os}) AppleWebKit/605.1.15 (KHTML, like Gecko) Pakon/{}", version())
+/// 11 both say NT 10.0). Cached once per process so `sw_vers` / `cmd /C ver`
+/// is never spawned repeatedly on async worker threads.
+fn user_agent() -> &'static str {
+    static UA: OnceLock<String> = OnceLock::new();
+    UA.get_or_init(|| {
+        let arch = std::env::consts::ARCH;
+        let os = if cfg!(target_os = "linux") {
+            format!("X11; Linux {arch}")
+        } else if cfg!(windows) {
+            format!("Windows NT 10.0; {}", if arch == "aarch64" { "ARM64" } else { "Win64; x64" })
+        } else {
+            format!("Macintosh; Intel Mac OS X {}", mac_version().unwrap_or_else(|| "10.15.7".into()).replace('.', "_"))
+        };
+        format!("Mozilla/5.0 ({os}) AppleWebKit/605.1.15 (KHTML, like Gecko) Pakon/{}", version())
+    })
 }
 
 impl Telemetry {
@@ -160,12 +169,12 @@ impl Telemetry {
         self.consent()
     }
 
-    fn allowed(&self, kind: &str) -> bool {
-        self.available() && self.stored().get(kind).and_then(Value::as_bool).unwrap_or(false)
-    }
-
     fn send(&self, kind: &str, payload: Value) {
-        if !self.allowed(kind) {
+        if !self.available() {
+            return;
+        }
+        let stored = self.stored();
+        if !stored.get(kind).and_then(Value::as_bool).unwrap_or(false) {
             return;
         }
         let mut sender = crate::lock(&self.sender);
@@ -188,7 +197,7 @@ impl Telemetry {
             "site_id": self.site_id,
             "hostname": self.hostname,
             "pathname": "/",
-            "user_id": self.stored().get("install_id"),
+            "user_id": stored.get("install_id"),
             "user_agent": user_agent(),
             "language": "en",
         });
@@ -208,6 +217,9 @@ impl Telemetry {
     pub fn event(&self, name: &str, page: &str, props: Value) {
         let mut props = props.as_object().cloned().unwrap_or_default();
         props.insert("version".into(), json!(version()));
+        if let Some(gb) = ram_gb() {
+            props.insert("ram_gb".into(), json!(gb));
+        }
         self.send(
             "usage",
             json!({
@@ -222,7 +234,10 @@ impl Telemetry {
     /// A crash or failure report: Rybbit keeps 500 chars of message and
     /// 2000 of stack (here a backtrace, or the tail of a scanner log).
     pub fn error(&self, kind: &str, message: &str, stack: &str, page: &str) {
-        let props = json!({"message": scrub(message, 500), "stack": scrub(stack, 2000), "version": version()});
+        let mut props = json!({"message": scrub(message, 500), "stack": scrub(stack, 2000), "version": version()});
+        if let Some(gb) = ram_gb() {
+            props["ram_gb"] = json!(gb);
+        }
         self.send(
             "crashes",
             json!({

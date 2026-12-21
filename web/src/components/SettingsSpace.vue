@@ -12,6 +12,19 @@ import MsgLine from '../ui/MsgLine.vue';
 const t = computed(() => app.status?.telemetry);
 const on = computed(() => !!t.value?.available);
 const saved = ref(msg());
+const lowMemory = computed(() => !!app.status?.low_memory);
+const perfMsg = ref(msg());
+
+async function setLowMemory(value: boolean) {
+  perfMsg.value = msg();
+  try {
+    const d = await postJSON('/api/settings/performance', { low_memory: value }).then(r => r.json());
+    if (app.status) app.status.low_memory = !!d.low_memory;
+    perfMsg.value = msg('Saved', 'ok');
+  } catch {
+    perfMsg.value = msg('Could not save setting', 'err');
+  }
+}
 
 async function setReport(key: 'usage' | 'crashes', value: boolean) {
   const cur = t.value;
@@ -45,6 +58,26 @@ const note = 'mb-2 max-w-[72ch] text-small leading-snug text-muted';
 </script>
 
 <template>
+  <Card title="Performance">
+    <template #info>
+      <InfoTip label="About performance"
+               tip="Auto scales workers and caches to your machine's RAM. Low-memory mode processes one frame at a time with smaller caches." />
+    </template>
+    <div class="mb-3.5 grid max-w-[480px] gap-2.5">
+      <div class="flex items-center gap-2.5">
+        <label class="flex flex-1 cursor-pointer items-center gap-3 border-2 border-ink bg-surface-2 px-3.5 py-3">
+          <input type="checkbox" :checked="lowMemory"
+                 @change="setLowMemory(($event.target as HTMLInputElement).checked)">
+          <strong class="font-mono text-small uppercase">Low-memory mode</strong>
+        </label>
+        <InfoTip label="About low-memory mode"
+                 tip="Uses 1 Digital ICE worker, serial analysis, and smaller preview caches. Helpful on 4–8 GB machines or alongside heavy apps." />
+      </div>
+    </div>
+    <p :class="note">Keeps RAM usage low on lower-spec machines. Slower previews and exports; leave off for automatic scaling.</p>
+    <MsgLine :msg="perfMsg" />
+  </Card>
+
   <Card title="Privacy">
     <template #info>
       <InfoTip label="About reports"

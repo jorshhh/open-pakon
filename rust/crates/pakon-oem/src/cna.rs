@@ -161,8 +161,12 @@ impl Cna {
         }
         self.e.uc.get_data_mut().set_heap(self.heap_mark);
         let e = &mut self.e;
-        let px: Vec<i16> = img.iter().copied().collect();
-        e.write(self.data, &le_i16s(&px))?;
+        if let Some(sl) = img.as_slice() {
+            e.write_i16s(self.data, sl)?;
+        } else {
+            let px: Vec<i16> = img.iter().copied().collect();
+            e.write_i16s(self.data, &px)?;
+        }
         let mut s = vec![0u32; 16];
         s[3] = w as u32;
         s[4] = h as u32;

@@ -43,10 +43,10 @@ impl Loads {
         Loads { path, lock: Mutex::new(LoadsCache::default()) }
     }
 
-    fn read_cached(&self, cache: &mut LoadsCache) -> Vec<Value> {
+    fn refresh_cache(&self, cache: &mut LoadsCache) {
         let stamp = file_stamp(&self.path);
         if cache.loaded && cache.stamp == stamp {
-            return cache.entries.clone();
+            return;
         }
         let entries = std::fs::read_to_string(&self.path)
             .ok()
@@ -55,15 +55,20 @@ impl Loads {
             .unwrap_or_default();
         cache.loaded = true;
         cache.stamp = stamp;
-        cache.entries = entries.clone();
-        entries
+        cache.entries = entries;
+    }
+
+    fn matches(entry: &Value, dev: &DevInfo) -> bool {
+        entry.get("bus").and_then(Value::as_str) == Some(dev.bus.as_str())
+            && entry.get("address").and_then(Value::as_u64) == Some(dev.address as u64)
     }
 
     /// Note a scanner Pakon just loaded (best effort).
     pub fn record(&self, dev: &DevInfo) {
         let mut cache = crate::lock(&self.lock);
-        let mut loads = self.read_cached(&mut cache);
-        loads.retain(|l| !(l["bus"] == json!(dev.bus) && l["address"] == json!(dev.address)));
+        self.refresh_cache(&mut cache);
+        let mut loads = cache.entries.clone();
+        loads.retain(|l| !Self::matches(l, dev));
         loads.push(json!({"bus": dev.bus, "address": dev.address, "at": chrono::Local::now().to_rfc3339()}));
         let skip = loads.len().saturating_sub(KEEP);
         let loads: Vec<Value> = loads.into_iter().skip(skip).collect();
@@ -84,7 +89,8 @@ impl Loads {
     /// Whether Pakon loaded this warm scanner's firmware.
     pub fn ours(&self, dev: &DevInfo) -> bool {
         let mut cache = crate::lock(&self.lock);
-        self.read_cached(&mut cache).iter().any(|l| l["bus"] == json!(dev.bus) && l["address"] == json!(dev.address))
+        self.refresh_cache(&mut cache);
+        cache.entries.iter().any(|l| Self::matches(l, dev))
     }
 
     /// Whether an already-discovered warm scanner was started by other software.

@@ -87,27 +87,34 @@ const view = rememberedRef<View>('pakon-adjust-view', 'roll', VIEWS);
 const area = ref<HTMLElement | null>(null);
 const box = ref({ w: 800, h: 500 });
 const GAP = 8, PAD = 10, STRIP = 72, ARROW = 54, STATUS = 36;
+let measureRaf = 0;
 function measure() {
+  measureRaf = 0;
   const el = area.value;
   if (!el || !shown.value) return;
   // the status line goes under the frames
   box.value = { w: el.clientWidth, h: fitHeight(el, STATUS) };
 }
+function scheduleMeasure() {
+  if (!shown.value || measureRaf) return;
+  measureRaf = requestAnimationFrame(measure);
+}
 let ro: ResizeObserver | null = null;
 onMounted(() => {
-  window.addEventListener('resize', measure);
+  window.addEventListener('resize', scheduleMeasure);
   window.addEventListener('keydown', onKey);
 });
 onBeforeUnmount(() => {
-  window.removeEventListener('resize', measure);
+  window.removeEventListener('resize', scheduleMeasure);
   window.removeEventListener('keydown', onKey);
   ro?.disconnect();
+  if (measureRaf) cancelAnimationFrame(measureRaf);
+  clearTimeout(stripTimer);
 });
 watch(area, el => {
   ro?.disconnect();
-  if (el) { ro = new ResizeObserver(measure); ro.observe(el); }
+  if (el) { ro = new ResizeObserver(scheduleMeasure); ro.observe(el); }
 });
-watch(shown, on => { if (on) nextTick(measure); }, { immediate: true });
 
 // cells: c across, r down, cw × ch px each, fitted into w × h
 function fit(c: number, r: number, w: number, h: number) {
@@ -205,9 +212,34 @@ function src(i: number, size: number, colour = true) {
 
 // ── Selection: click one, Shift a run, ⌘/Ctrl one more, ⌘/Ctrl-A all ───
 const { sel, pick, selectAll } = useSelection(() => n.value, toRef(roll, 'cur'));
+const selSet = computed(() => new Set(sel.value));
 // a selection is of positions: boxes added, removed or moved in Frames
-// start it over at the current frame
-watch(boxKey, () => { sel.value = [cur.value]; });
+// start it over at the current frame when Adjust becomes visible (avoiding
+// JSON.stringify work on every pointermove while Adjust is hidden via v-show)
+let lastBoxKey = '';
+watch(shown, on => {
+  if (!on) return;
+  const k = boxKey();
+  if (lastBoxKey && k !== lastBoxKey) sel.value = [cur.value];
+  lastBoxKey = k;
+  nextTick(scheduleMeasure);
+}, { immediate: true });
+
+// Filmstrip URLs: updated immediately when views/stamps change, and debounced
+// during rapid slider edits so the main pane keeps full server priority.
+const stripUrls = ref<string[]>([]);
+let stripTimer = 0;
+function syncStripUrls() {
+  clearTimeout(stripTimer);
+  if (!showImgs.value || view.value === 'roll') return;
+  stripUrls.value = roll.crops.map((_, i) => src(i, 1000));
+}
+watch([showImgs, view, stamp, n], syncStripUrls, { immediate: true });
+watch(() => (shown.value && view.value !== 'roll' ? roll.crops.map(c => c.e) : null), v => {
+  if (!v || !showImgs.value) return;
+  clearTimeout(stripTimer);
+  stripTimer = window.setTimeout(syncStripUrls, 220);
+}, { deep: true });
 function go(d: number) { pick(Math.max(0, Math.min(n.value - 1, cur.value + d))); }
 const panelTitle = computed(() => (sel.value.length === 1 ? `Frame ${sel.value[0] + 1}` : `${sel.value.length} frames`));
 
@@ -403,11 +435,11 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
             <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
           </button>
           <div class="grid content-center justify-center gap-2" :style="{ gridTemplateColumns: `repeat(${grid.c}, ${grid.cw}px)`, gridAutoRows: grid.ch + 'px' }">
-            <button v-for="i in visible" :key="i" type="button" :aria-label="`Frame ${i + 1}`" :aria-pressed="sel.includes(i)"
+            <button v-for="i in visible" :key="i" type="button" :aria-label="`Frame ${i + 1}`" :aria-pressed="selSet.has(i)"
                     @click="pick(i, $event)" @dblclick="pick(i); view = '1'"
-                    :class="['relative cursor-pointer overflow-hidden bg-black p-0', sel.includes(i) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
+                    :class="['relative cursor-pointer overflow-hidden bg-black p-0', selSet.has(i) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
               <LatestImg v-if="showImgs" :src="src(i, px, !(view === '1' && original))" :alt="`Frame ${i + 1}`" class="size-full object-contain" />
-              <span :class="['absolute top-1 left-1 border border-black px-1.5 font-mono text-tiny font-bold', sel.includes(i) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ i + 1 }}</span>
+              <span :class="['absolute top-1 left-1 border border-black px-1.5 font-mono text-tiny font-bold', selSet.has(i) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ i + 1 }}</span>
               <span v-if="edited(roll.crops[i]?.e)" class="absolute top-1 right-1 size-2.5 border border-black bg-accent" title="Adjusted"></span>
             </button>
           </div>
@@ -426,9 +458,9 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
         <!-- the roll under the page views -->
         <div v-if="view !== 'roll'" ref="strip" class="flex shrink-0 gap-1.5 overflow-x-auto [scrollbar-color:var(--color-muted)_transparent] [scrollbar-width:thin]" :style="{ height: STRIP - GAP + 'px' }" aria-label="Roll">
           <button v-for="(_, i) in roll.crops" :key="i" type="button" :aria-label="`Frame ${i + 1}`" @click="pick(i, $event)"
-                  :class="['relative aspect-[3/2] h-full shrink-0 cursor-pointer overflow-hidden bg-black p-0', sel.includes(i) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
-            <LatestImg v-if="showImgs" :src="src(i, 1000)" class="size-full object-contain" />
-            <span :class="['absolute top-0.5 left-0.5 border border-black px-1 font-mono text-tiny font-bold', sel.includes(i) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ i + 1 }}</span>
+                  :class="['relative aspect-[3/2] h-full shrink-0 cursor-pointer overflow-hidden bg-black p-0', selSet.has(i) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
+            <LatestImg v-if="showImgs" lazy :src="stripUrls[i] ?? ''" class="size-full object-contain" />
+            <span :class="['absolute top-0.5 left-0.5 border border-black px-1 font-mono text-tiny font-bold', selSet.has(i) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ i + 1 }}</span>
           </button>
         </div>
       </div>

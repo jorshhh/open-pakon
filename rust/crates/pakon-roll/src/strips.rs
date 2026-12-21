@@ -178,6 +178,19 @@ fn npy_header(shape: &[usize]) -> Vec<u8> {
     h
 }
 
+fn write_u16_slice(w: &mut impl Write, sl: &[u16]) -> std::io::Result<()> {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `&[u16]` is valid to view as `&[u8]` of twice the length; little-endian matches `<u2`.
+        let bytes = unsafe { std::slice::from_raw_parts(sl.as_ptr().cast::<u8>(), std::mem::size_of_val(sl)) };
+        w.write_all(bytes)
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        write_u16s(w, sl.iter())
+    }
+}
+
 fn write_u16s<'a>(w: &mut impl Write, it: impl Iterator<Item = &'a u16>) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(1 << 16);
     for &v in it {
@@ -196,12 +209,12 @@ pub fn write_rows3(path: &Path, a: ArrayView3<u16>, ranges: &[Range<usize>]) -> 
     let (_, c, k) = a.dim();
     let rows: usize = ranges.iter().map(|r| r.len()).sum();
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut w = std::io::BufWriter::new(std::fs::File::create(path).map_err(err)?);
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path).map_err(err)?);
     w.write_all(&npy_header(&[rows, c, k])).map_err(err)?;
     for r in ranges {
         let part = a.slice(s![r.clone(), .., ..]);
         match part.as_slice() {
-            Some(sl) => write_u16s(&mut w, sl.iter()),
+            Some(sl) => write_u16_slice(&mut w, sl),
             None => write_u16s(&mut w, part.iter()),
         }
         .map_err(err)?;
@@ -214,12 +227,12 @@ pub fn write_rows2(path: &Path, a: ArrayView2<u16>, ranges: &[Range<usize>]) -> 
     let (_, c) = a.dim();
     let rows: usize = ranges.iter().map(|r| r.len()).sum();
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
-    let mut w = std::io::BufWriter::new(std::fs::File::create(path).map_err(err)?);
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(path).map_err(err)?);
     w.write_all(&npy_header(&[rows, c])).map_err(err)?;
     for r in ranges {
         let part = a.slice(s![r.clone(), ..]);
         match part.as_slice() {
-            Some(sl) => write_u16s(&mut w, sl.iter()),
+            Some(sl) => write_u16_slice(&mut w, sl),
             None => write_u16s(&mut w, part.iter()),
         }
         .map_err(err)?;

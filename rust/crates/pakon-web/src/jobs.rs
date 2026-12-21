@@ -192,39 +192,54 @@ pub(crate) fn is_planar_roll(raw: &Path) -> bool {
 /// raws the roll (every planar raw in it, one frame each; nothing else in it).
 pub async fn api_open(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let f = fields(&body);
-    let Some(path) = f.get("path").and_then(Value::as_str) else { return missing("path") };
-    let raw = expand_user(path);
-    if raw.is_dir() {
-        if pakon_folder::planar_files(&raw).is_empty() {
-            return error(StatusCode::BAD_REQUEST, format!("no planar RAWs in {}", raw.display()));
+    let Some(path) = f.get("path").and_then(Value::as_str).map(str::to_string) else { return missing("path") };
+    let root = app.paths.root.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        let raw = expand_user(&path);
+        if raw.is_dir() {
+            if pakon_folder::planar_files(&raw).is_empty() {
+                return Err(format!("no planar RAWs in {}", raw.display()));
+            }
+        } else {
+            let is_raw = raw.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw"));
+            if !is_raw || !raw.is_file() {
+                return Err(format!("not a .raw file: {}", raw.display()));
+            }
+            if pakon_folder::is_planar(&raw) {
+                return Err("That is a planar RAW: open its folder with Open planar RAWs".into());
+            }
         }
-    } else {
-        let is_raw = raw.extension().is_some_and(|e| e.eq_ignore_ascii_case("raw"));
-        if !is_raw || !raw.is_file() {
-            return error(StatusCode::BAD_REQUEST, format!("not a .raw file: {}", raw.display()));
+        let raw = resolve(&raw);
+        // an older build left one file per kind of metadata beside the raw
+        match sidecar::consolidate(&raw) {
+            Ok(0) => {}
+            Ok(n) => println!("{n} metadata files folded into {}", sidecar::path(&raw).display()),
+            Err(e) => println!("metadata files not folded: {e}"),
         }
-        if pakon_folder::is_planar(&raw) {
-            return error(StatusCode::BAD_REQUEST, "That is a planar RAW: open its folder with Open planar RAWs");
-        }
-    }
-    let raw = resolve(&raw);
-    // an older build left one file per kind of metadata beside the raw
-    match sidecar::consolidate(&raw) {
-        Ok(0) => {}
-        Ok(n) => println!("{n} metadata files folded into {}", sidecar::path(&raw).display()),
-        Err(e) => println!("metadata files not folded: {e}"),
-    }
+        let film = raw_film(&raw);
+        let format = raw_format(&raw);
+        let planar = is_planar_roll(&raw);
+        let dx = film_json(pakon_roll::dx_for_raw(&root, &raw));
+        Ok((raw, film, format, planar, dx))
+    })
+    .await;
+    let (raw, film, format, planar, dx) = match checked {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return error(StatusCode::BAD_REQUEST, e),
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "open failed"),
+    };
+    app.preview_cache_clear();
     let mut roll = app.roll();
     roll.scan_path = Some(raw.clone());
     roll.forget_outputs();
     drop(roll);
     Json(json!({
         "path": raw.to_string_lossy(),
-        "film": raw_film(&raw),
-        "format": raw_format(&raw),
+        "film": film,
+        "format": format,
         // a folder of planar raws: the page asks for the film before processing
-        "planar": is_planar_roll(&raw),
-        "dx": film_json(pakon_roll::dx_for_raw(&app.paths.root, &raw)),
+        "planar": planar,
+        "dx": dx,
     }))
     .into_response()
 }
@@ -247,6 +262,7 @@ pub async fn api_process(State(app): State<Arc<App>>, body: Bytes) -> Response {
         roll.processing = true;
         raw
     };
+    app.preview_cache_clear();
     let film = match f.get("film").and_then(Value::as_str) {
         None => raw_film(&raw),
         Some(f) if !FILMS.contains(&f) => "c41".to_string(),
@@ -346,13 +362,19 @@ pub async fn api_autoframe(State(app): State<Arc<App>>, body: Bytes) -> Response
     Json(found).into_response()
 }
 
-fn jpeg(path: &Path) -> Option<Response> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(([(CONTENT_TYPE, "image/jpeg")], bytes).into_response())
+async fn jpeg_response(path: PathBuf, immutable: bool) -> Option<Response> {
+    let bytes = tokio::task::spawn_blocking(move || std::fs::read(&path).ok()).await.ok().flatten()?;
+    if immutable {
+        Some(([(CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "private, max-age=86400, immutable")], bytes).into_response())
+    } else {
+        Some(([(CONTENT_TYPE, "image/jpeg")], bytes).into_response())
+    }
 }
 
-pub async fn api_preview(State(app): State<Arc<App>>) -> Response {
-    jpeg(&app.env().preview_path()).unwrap_or_else(|| error(StatusCode::NOT_FOUND, "no preview"))
+pub async fn api_preview(State(app): State<Arc<App>>, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let path = app.env().preview_path();
+    let immutable = q.get("t").is_some_and(|v| !v.is_empty());
+    jpeg_response(path, immutable).await.unwrap_or_else(|| error(StatusCode::NOT_FOUND, "no preview"))
 }
 
 /// The colour engines, the default first, for `?film=` (default c41):
@@ -360,11 +382,15 @@ pub async fn api_preview(State(app): State<Arc<App>>) -> Response {
 /// whether the adjustments render with it here (the scanner's archive or a
 /// raw's). None for slide film, which has its own path.
 pub async fn api_engines(State(app): State<Arc<App>>, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
-    let film = q.get("film").map_or("c41", String::as_str);
-    if !FILMS.contains(&film) {
+    let film = q.get("film").map_or("c41", String::as_str).to_string();
+    if !FILMS.contains(&film.as_str()) {
         return error(StatusCode::BAD_REQUEST, format!("unknown film: {film}"));
     }
-    Json(pakon_roll::engines(&app.env(), film_kind(film))).into_response()
+    let me = app.clone();
+    match tokio::task::spawn_blocking(move || pakon_roll::engines(&me.env(), film_kind(&film))).await {
+        Ok(list) => Json(list).into_response(),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "engines check failed"),
+    }
 }
 
 /// One box's edits from the page: colour, brightness, contrast and
@@ -429,13 +455,17 @@ pub async fn api_adjust_open(State(app): State<Arc<App>>, body: Bytes) -> Respon
             Err(why) => return refuse(why),
         };
         roll.previews = None;
-        let kept = roll.previews_kept.iter().find(|(k, _)| *k == key).map(|(_, p)| p.clone());
+        roll.previews_id = 0;
+        let kept = roll.previews_kept.iter().find(|(k, _, _)| *k == key).map(|(_, id, p)| (*id, p.clone()));
         (meta, roll.scan_path.clone(), kept)
     };
     let color_engine = color_engine_of(meta.film);
     let cached = kept.is_some();
-    let req = export_request(&app, &meta, raw.as_deref(), centres, widths, false, color_engine);
-    let env = app.env();
+    let work_inputs = if kept.is_none() {
+        Some((export_request(&app, &meta, raw.as_deref(), centres, widths, false, color_engine), app.env(), app.alloc_preview_id()))
+    } else {
+        None
+    };
     // Not the roll's `processing` flag: previews must not refuse a scan's
     // processing or an auto-frame. The job lock still runs jobs one at a
     // time, so a roll processed meanwhile waits for these; processing
@@ -446,22 +476,24 @@ pub async fn api_adjust_open(State(app): State<Arc<App>>, body: Bytes) -> Respon
         "adjust",
         "adjust",
         false,
-        move |progress| match kept {
-            Some(p) => Ok(p),
-            None => pakon_roll::previewer(&env, &req, Some(progress)).map(Arc::new),
+        move |progress| match (kept, work_inputs) {
+            (Some(pair), _) => Ok(pair),
+            (None, Some((req, env, id))) => pakon_roll::previewer(&env, &req, Some(progress)).map(|p| (id, Arc::new(p))),
+            _ => unreachable!(),
         },
-        move |app, p| {
+        move |app, (id, p)| {
             let n = p.len();
             let mut roll = app.roll();
             if roll.prescan.is_some() {
                 // newest first; the others give back what they keep beyond their crops
-                roll.previews_kept.retain(|(k, _)| *k != key);
-                for (_, old) in &roll.previews_kept {
+                roll.previews_kept.retain(|(k, _, _)| *k != key);
+                for (_, _, old) in &roll.previews_kept {
                     old.release_kept();
                 }
-                roll.previews_kept.insert(0, (key, p.clone()));
-                roll.previews_kept.truncate(crate::PREVIEWS_KEPT);
+                roll.previews_kept.insert(0, (key, id, p.clone()));
+                roll.previews_kept.truncate(if app.low_memory() { 1 } else { crate::PREVIEWS_KEPT });
                 roll.previews = Some(p);
+                roll.previews_id = id;
             }
             (json!({"type": "done", "frames": n, "cached": cached}), json!({"frames": n, "film": meta.film, "color_engine": color_engine, "cached": cached}))
         },
@@ -472,7 +504,11 @@ pub async fn api_adjust_open(State(app): State<Arc<App>>, body: Bytes) -> Respon
 /// (`frame_edit`'s keys) and the roll's `sharpen`, its long side at `px`
 /// or under, as a JPEG.
 pub async fn api_adjust_preview(State(app): State<Arc<App>>, UrlPath(n): UrlPath<usize>, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
-    let Some(p) = app.roll().previews.clone() else { return error(StatusCode::NOT_FOUND, "Open Adjust first") };
+    let (p, pid) = {
+        let roll = app.roll();
+        let Some(p) = roll.previews.clone() else { return error(StatusCode::NOT_FOUND, "Open Adjust first") };
+        (p, roll.previews_id)
+    };
     if n == 0 || n > p.len() {
         return error(StatusCode::NOT_FOUND, "not found");
     }
@@ -480,9 +516,25 @@ pub async fn api_adjust_preview(State(app): State<Arc<App>>, UrlPath(n): UrlPath
     let adj = with_sharpen(adj, sharpen_amount(q.get("sharpen").map(String::as_str)));
     // the long side wanted, within reason
     let px = q.get("px").and_then(|v| v.parse::<usize>().ok()).unwrap_or(pakon_roll::PREVIEW_PX).clamp(200, 4000);
+    let key = (pid, n, adj, (orient.rotate, orient.flip_h, orient.flip_v), px);
+    if let Some(bytes) = app.preview_cache_get(&key) {
+        return ([(CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "private, max-age=86400, immutable")], bytes).into_response();
+    }
+    let low_memory = app.low_memory();
+    let sem = if low_memory { app.preview_sem_low.clone() } else { app.preview_sem.clone() };
+    let Ok(_permit) = sem.acquire_owned().await else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "preview queue closed");
+    };
+    if let Some(bytes) = app.preview_cache_get(&key) {
+        return ([(CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "private, max-age=86400, immutable")], bytes).into_response();
+    }
     match tokio::task::spawn_blocking(move || p.jpeg(n - 1, adj.as_ref(), orient, px)).await {
         // the query names the picture fully (the page's `t` names the preview set), so the browser may keep it
-        Ok(Ok(bytes)) => ([(CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "private, max-age=86400, immutable")], bytes).into_response(),
+        Ok(Ok(bytes)) => {
+            let bytes = Bytes::from(bytes);
+            app.preview_cache_insert(key, bytes.clone(), low_memory);
+            ([(CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "private, max-age=86400, immutable")], bytes).into_response()
+        }
         Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the app's log"),
     }
@@ -542,12 +594,25 @@ pub async fn api_export_frames(State(app): State<Arc<App>>, body: Bytes) -> Resp
 }
 
 pub async fn api_frames(State(app): State<Arc<App>>) -> Response {
-    let roll = app.roll();
+    let (scan_path, frames) = {
+        let roll = app.roll();
+        (roll.scan_path.clone(), roll.frames.iter().map(|f| json!({"index": f.index})).collect::<Vec<_>>())
+    };
+    let settings = app.settings.clone();
+    let Ok((folder, details)) = tokio::task::spawn_blocking(move || {
+        let folder = scan_path.as_ref().map(|raw| settings.export_dir(raw).to_string_lossy().into_owned());
+        let details = scan_path.as_ref().and_then(|raw| details_for_page(raw));
+        (folder, details)
+    })
+    .await
+    else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "frames check failed");
+    };
     Json(json!({
-        "folder": roll.scan_path.as_ref().map(|raw| app.settings.export_dir(raw).to_string_lossy().into_owned()),
+        "folder": folder,
         "reveal": reveal_label(), // /api/reveal works
-        "frames": roll.frames.iter().map(|f| json!({"index": f.index})).collect::<Vec<_>>(),
-        "details": roll.scan_path.as_ref().and_then(|raw| details_for_page(raw)),
+        "frames": frames,
+        "details": details,
     }))
     .into_response()
 }
@@ -597,44 +662,53 @@ fn details_for_page(raw: &Path) -> Option<Value> {
 pub async fn api_details(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let f = fields(&body);
     let Some(raw) = app.roll().scan_path.clone() else { return error(StatusCode::CONFLICT, "No roll open") };
-    let text = text_of;
-    let boxes = export_boxes(&raw);
-    // this export's frames, by where they sit
-    let mut dates: Vec<(i64, String)> = f
-        .get("dates")
-        .and_then(Value::as_object)
-        .map(|m| {
-            m.iter()
-                .filter_map(|(k, v)| Some((boxes.get(k.parse::<usize>().ok()?.checked_sub(1)?)?.0, text(Some(v))?)))
-                .collect()
-        })
-        .unwrap_or_default();
-    // and the dates of pictures no box covers now (a box taken away for a while)
-    let old = sidecar::get(&raw, Section::Details).unwrap_or(Value::Null);
-    dates.extend(placed_dates(&old).into_iter().filter(|(at, _)| frame_at(&boxes, *at).is_none()));
-    dates.sort();
-    let mut out = json!({"dates": dates.into_iter().map(|(at, date)| json!({"at": at, "date": date})).collect::<Vec<_>>()});
-    for key in ["film", "notes"] {
-        if let Some(v) = text(f.get(key)) {
-            out[key] = Value::from(v);
+    let saved = tokio::task::spawn_blocking(move || {
+        let text = text_of;
+        let boxes = export_boxes(&raw);
+        // this export's frames, by where they sit
+        let mut dates: Vec<(i64, String)> = f
+            .get("dates")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| Some((boxes.get(k.parse::<usize>().ok()?.checked_sub(1)?)?.0, text(Some(v))?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        // and the dates of pictures no box covers now (a box taken away for a while)
+        let old = sidecar::get(&raw, Section::Details).unwrap_or(Value::Null);
+        dates.extend(placed_dates(&old).into_iter().filter(|(at, _)| frame_at(&boxes, *at).is_none()));
+        dates.sort();
+        let mut out = json!({"dates": dates.into_iter().map(|(at, date)| json!({"at": at, "date": date})).collect::<Vec<_>>()});
+        for key in ["film", "notes"] {
+            if let Some(v) = text(f.get(key)) {
+                out[key] = Value::from(v);
+            }
         }
-    }
-    // the roll's one date, and whether dates are set per frame instead
-    if let Some(date) = text(f.get("date")) {
-        out["date"] = Value::from(date);
-    }
-    if f.get("per_frame").and_then(Value::as_bool) == Some(true) {
-        out["per_frame"] = Value::from(true);
-    }
-    match sidecar::set(&raw, Section::Details, out) {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        // the roll's one date, and whether dates are set per frame instead
+        if let Some(date) = text(f.get("date")) {
+            out["date"] = Value::from(date);
+        }
+        if f.get("per_frame").and_then(Value::as_bool) == Some(true) {
+            out["per_frame"] = Value::from(true);
+        }
+        sidecar::set(&raw, Section::Details, out)
+    })
+    .await;
+    match saved {
+        Ok(Ok(())) => Json(json!({"ok": true})).into_response(),
+        Ok(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "details save failed"),
     }
 }
 
-pub async fn api_thumb(State(app): State<Arc<App>>, UrlPath(n): UrlPath<usize>) -> Response {
+pub async fn api_thumb(State(app): State<Arc<App>>, UrlPath(n): UrlPath<usize>, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
     let thumb = app.roll().frames.iter().find(|f| f.index == n).map(|f| f.thumb.clone());
-    thumb.and_then(|p| jpeg(&p)).unwrap_or_else(|| error(StatusCode::NOT_FOUND, "not found"))
+    let immutable = q.get("t").is_some_and(|v| !v.is_empty());
+    match thumb {
+        Some(p) => jpeg_response(p, immutable).await.unwrap_or_else(|| error(StatusCode::NOT_FOUND, "not found")),
+        None => error(StatusCode::NOT_FOUND, "not found"),
+    }
 }
 
 // ── Save ─────────────────────────────────────────────────────────────────────
@@ -657,13 +731,12 @@ fn text_of(v: Option<&Value>) -> Option<String> {
     v.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-/// The photo details the page sends with a save: `{"camera", "lens", "film",
-/// "notes", "dates": {"<frame index>": "YYYY-MM-DD"}}`, for one frame.
-fn photo_info(v: &Value, index: usize) -> pakon_image::meta::PhotoInfo {
+/// The roll-level photo details (parsed once; per-frame `date` is overlaid for each frame).
+fn base_photo_info(v: &Value) -> pakon_image::meta::PhotoInfo {
     let s = |x: &Value| text_of(Some(x));
     let camera = s(&v["camera"]);
     pakon_image::meta::PhotoInfo {
-        date: s(&v["dates"][index.to_string()]),
+        date: None,
         make: camera.as_deref().and_then(|c| c.split_whitespace().next()).map(str::to_string),
         model: camera,
         film: s(&v["film"]),
@@ -691,34 +764,69 @@ fn save_frames(env: &pakon_roll::Env, out: &Path, frames: &[FrameFiles], fmt: &s
     let folder = out.join(sub);
     std::fs::create_dir_all(&folder).map_err(io)?;
     let n = frames.len();
-    let mut written = std::collections::HashSet::with_capacity(n);
-    for (i, f) in frames.iter().enumerate() {
-        progress(&format!("Saving frame {}/{n}", i + 1), i as f64 / n as f64);
-        let name = format!("frame_{:02}.{ext}", f.index);
-        let to = folder.join(&name);
-        let part = folder.join(format!("{name}.part"));
-        let res: Result<(), String> = if fmt == "planar" {
-            let negative = pakon_image::output::read_tiff16_rgb(&f.raw_tiff)?;
-            pakon_image::output::write_planar_raw(&part, negative.view())
-        } else {
-            let from = match fmt {
-                "jpeg" => &f.jpg,
-                "tiff" => &f.tiff,
-                _ => &f.raw_tiff,
-            };
-            let pi = photo_info(info, f.index);
-            if pi.is_empty() || !matches!(fmt, "jpeg" | "tiff") {
-                std::fs::copy(from, &part).map(|_| ()).map_err(io)
-            } else {
-                pakon_image::meta::copy_with_info(from, &part, &pi)
-            }
-        };
-        if let Err(e) = res.and_then(|()| std::fs::rename(&part, &to).map_err(io)) {
-            let _ = std::fs::remove_file(&part);
-            return Err(e);
+    let base_info = base_photo_info(info);
+    let dates_map = info.get("dates").and_then(Value::as_object);
+    let workers = if env.low_memory {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(2, |c| c.get()).min(4).min(n.max(1))
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let failed = std::sync::atomic::AtomicBool::new(false);
+    let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let written: std::sync::Mutex<std::collections::HashSet<String>> = std::sync::Mutex::new(std::collections::HashSet::with_capacity(n));
+
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| loop {
+                if failed.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if i >= n {
+                    break;
+                }
+                let f = &frames[i];
+                let name = format!("frame_{:02}.{ext}", f.index);
+                let to = folder.join(&name);
+                let part = folder.join(format!("{name}.part"));
+                let res: Result<(), String> = if fmt == "planar" {
+                    pakon_image::output::read_tiff16_rgb(&f.raw_tiff)
+                        .and_then(|negative| pakon_image::output::write_planar_raw(&part, negative.view()))
+                } else {
+                    let from = match fmt {
+                        "jpeg" => &f.jpg,
+                        "tiff" => &f.tiff,
+                        _ => &f.raw_tiff,
+                    };
+                    let date = dates_map.and_then(|m| text_of(m.get(&f.index.to_string())));
+                    let pi = pakon_image::meta::PhotoInfo { date, ..base_info.clone() };
+                    if pi.is_empty() || !matches!(fmt, "jpeg" | "tiff") {
+                        std::fs::copy(from, &part).map(|_| ()).map_err(io)
+                    } else {
+                        pakon_image::meta::copy_with_info(from, &part, &pi)
+                    }
+                };
+                if let Err(e) = res.and_then(|()| std::fs::rename(&part, &to).map_err(io)) {
+                    let _ = std::fs::remove_file(&part);
+                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let mut err_slot = crate::lock(&first_err);
+                    if err_slot.is_none() {
+                        *err_slot = Some(e);
+                    }
+                    break;
+                }
+                crate::lock(&written).insert(name);
+                let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                progress(&format!("Saving frame {d}/{n}"), d as f64 / n.max(1) as f64);
+            });
         }
-        written.insert(name);
+    });
+    if let Some(e) = first_err.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        return Err(e);
     }
+    let written = written.into_inner().unwrap_or_else(|e| e.into_inner());
     // Remove leftover files from an earlier save that had more frames, only after all new frames succeed.
     let suffix = format!(".{ext}");
     for old in std::fs::read_dir(&folder).map_err(io)?.flatten() {

@@ -95,6 +95,23 @@ impl Pe {
         let p = path.as_ref();
         Pe::parse(&std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()))?).map_err(|e| format!("{}: {e}", p.display()))
     }
+
+    /// Like [`Pe::read`], cached process-wide by path so repeated VM creations
+    /// (SBA, Flesh, CNA, DRA, Contrast, DICE) parse each DLL once.
+    pub fn read_cached(path: impl AsRef<std::path::Path>) -> Result<std::sync::Arc<Pe>, String> {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+        use std::sync::{Arc, Mutex, OnceLock};
+        static CACHE: OnceLock<Mutex<HashMap<PathBuf, Arc<Pe>>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = path.as_ref().to_path_buf();
+        if let Some(pe) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+            return Ok(pe);
+        }
+        let pe = Arc::new(Pe::read(&key)?);
+        cache.lock().unwrap_or_else(|e| e.into_inner()).insert(key, pe.clone());
+        Ok(pe)
+    }
 }
 
 pub fn align(x: u64, a: u64) -> u64 {

@@ -48,7 +48,7 @@ const CMD_DEFAULTS: [u8; 20] =
 // -- emulator & CRT/stdio stubs -------------------------------------------------
 
 struct VirtualFile {
-    data: Vec<u8>,
+    data: std::rc::Rc<Vec<u8>>,
     pos: usize,
 }
 
@@ -81,13 +81,26 @@ fn read_cstr(uc: &Unicorn<State>, addr: u32) -> String {
     }
     let mut out = Vec::new();
     let mut cur = addr;
-    for _ in 0..4096 {
-        let mut b = [0u8; 1];
-        if uc.mem_read(cur as u64, &mut b).is_err() || b[0] == 0 {
+    let mut chunk = [0u8; 64];
+    for _ in 0..64 {
+        if uc.mem_read(cur as u64, &mut chunk).is_err() {
+            // Fall back to byte reads at page boundary if chunk crosses unmapped memory.
+            for _ in 0..64 {
+                let mut b = [0u8; 1];
+                if uc.mem_read(cur as u64, &mut b).is_err() || b[0] == 0 {
+                    return String::from_utf8_lossy(&out).into_owned();
+                }
+                out.push(b[0]);
+                cur += 1;
+            }
             break;
         }
-        out.push(b[0]);
-        cur += 1;
+        if let Some(i) = chunk.iter().position(|&b| b == 0) {
+            out.extend_from_slice(&chunk[..i]);
+            break;
+        }
+        out.extend_from_slice(&chunk);
+        cur += 64;
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -319,7 +332,7 @@ fn stub(uc: &mut Unicorn<State>, addr: u32) {
             match std::fs::read(&host_path) {
                 Ok(data) => match bump(uc, 32, None) {
                     Ok(fp) => {
-                        uc.get_data_mut().files.insert(fp, VirtualFile { data, pos: 0 });
+                        uc.get_data_mut().files.insert(fp, VirtualFile { data: std::rc::Rc::new(data), pos: 0 });
                         fp
                     }
                     Err(e) => return fail(uc, e),
@@ -431,27 +444,25 @@ fn stub(uc: &mut Unicorn<State>, addr: u32) {
         "fscanf" => {
             let fp = arg(uc, 0);
             let fmt = read_cstr(uc, arg(uc, 1));
-            let remaining = uc
-                .get_data()
-                .files
-                .get(&fp)
-                .map(|f| if f.pos < f.data.len() { f.data[f.pos..].to_vec() } else { Vec::new() })
-                .unwrap_or_default();
-            if remaining.is_empty() {
-                set_eof_flag(uc, fp, true);
-                u32::MAX // EOF (-1)
-            } else {
-                let (n, consumed) = scan_from_slice(uc, &remaining, &fmt, 2);
-                let hit_eof = if let Some(f) = uc.get_data_mut().files.get_mut(&fp) {
-                    f.pos = (f.pos + consumed).min(f.data.len());
-                    f.pos >= f.data.len()
-                } else {
-                    true
-                };
-                if hit_eof {
-                    set_eof_flag(uc, fp, true);
+            let file_slice = uc.get_data().files.get(&fp).map(|f| (f.data.clone(), f.pos));
+            match file_slice {
+                Some((data, pos)) if pos < data.len() => {
+                    let (n, consumed) = scan_from_slice(uc, &data[pos..], &fmt, 2);
+                    let hit_eof = if let Some(f) = uc.get_data_mut().files.get_mut(&fp) {
+                        f.pos = (f.pos + consumed).min(f.data.len());
+                        f.pos >= f.data.len()
+                    } else {
+                        true
+                    };
+                    if hit_eof {
+                        set_eof_flag(uc, fp, true);
+                    }
+                    if n == 0 && hit_eof { u32::MAX } else { n }
                 }
-                if n == 0 && hit_eof { u32::MAX } else { n }
+                _ => {
+                    set_eof_flag(uc, fp, true);
+                    u32::MAX // EOF (-1)
+                }
             }
         }
         "strncmp" => {
@@ -528,6 +539,7 @@ pub struct KcdfsRollResult {
     pub scp_luts: Option<Box<[[u16; 4096]; 3]>>,
 }
 
+#[derive(Clone, Copy)]
 struct FrameSlot {
     alg: u32,
     dens: u32,
@@ -917,9 +929,27 @@ impl Kcdfs {
 
         let pref_mode: u32 = if pref_flag { 5 } else { 0 };
         let pref_out = self.e.alloc(0x1A0, None)?;
+        let mut used = vec![false; roll_slots.len()];
         let mut shifts = Vec::with_capacity(frame_work.len());
-        for f in &frame_work {
-            let slot = self.step1(f.view(), cur_dmin)?;
+        for (i, f) in frame_work.iter().enumerate() {
+            // Reuse the matching `roll_slots` entry (already step1'd with `cur_dmin`) instead of re-running step1.
+            let reused = if !used.get(i).copied().unwrap_or(true) && roll_work.get(i).is_some_and(|r| r == f) {
+                used[i] = true;
+                Some(roll_slots[i])
+            } else {
+                roll_work
+                    .iter()
+                    .enumerate()
+                    .find(|&(j, r)| !used[j] && r == f)
+                    .map(|(j, _)| {
+                        used[j] = true;
+                        roll_slots[j]
+                    })
+            };
+            let slot = match reused {
+                Some(s) => s,
+                None => self.step1(f.view(), cur_dmin)?,
+            };
             check(
                 self.e.call(
                     F_SBA,
@@ -974,20 +1004,39 @@ fn estimate_roll_dmin(frames: &[Array3<i16>]) -> [i16; 3] {
     if frames.is_empty() {
         return [0, 0, 0];
     }
-    let mut out = [0i16; 3];
-    for (c, slot) in out.iter_mut().enumerate() {
-        let mut vals: Vec<i16> = Vec::with_capacity(frames.len() * frames[0].dim().0 * frames[0].dim().1);
-        for im in frames {
-            vals.extend(im.index_axis(Axis(2), c).iter().copied());
+    let mut hists = [[0u32; 4096]; 3];
+    let mut total = 0usize;
+    for im in frames {
+        if let Some(sl) = im.as_slice() {
+            for px in sl.chunks_exact(3) {
+                hists[0][px[0].clamp(0, 4095) as usize] += 1;
+                hists[1][px[1].clamp(0, 4095) as usize] += 1;
+                hists[2][px[2].clamp(0, 4095) as usize] += 1;
+            }
+            total += sl.len() / 3;
+        } else {
+            for px in im.lanes(Axis(2)) {
+                hists[0][px[0].clamp(0, 4095) as usize] += 1;
+                hists[1][px[1].clamp(0, 4095) as usize] += 1;
+                hists[2][px[2].clamp(0, 4095) as usize] += 1;
+                total += 1;
+            }
         }
-        if vals.is_empty() {
-            continue;
-        }
-        let idx = vals.len() / 200; // 0.5th percentile
-        vals.select_nth_unstable(idx);
-        *slot = vals[idx].clamp(0, 4095);
     }
-    out
+    if total == 0 {
+        return [0, 0, 0];
+    }
+    let idx = total / 200; // 0.5th percentile
+    std::array::from_fn(|c| {
+        let mut acc = 0usize;
+        for (v, &cnt) in hists[c].iter().enumerate() {
+            acc += cnt as usize;
+            if acc > idx {
+                return v as i16;
+            }
+        }
+        4095
+    })
 }
 
 /// Like [`roll_balance`], balancing `frames` against a separate `roll` slice

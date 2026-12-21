@@ -182,6 +182,7 @@ async fn eeprom_sync_events(app: &Arc<App>, em: &mut Emitter) {
     let before = app.eeprom.status();
     let me = app.clone();
     let Some(st) = blocking(move || me.eeprom.sync()).await else { return };
+    app.invalidate_eeprom_dir_cache();
     if st["created"] == true && st["archive"] != before["archive"] {
         em.log(format!(
             "EEPROM read from {} serial {} and archived as backups/eeprom/{}",
@@ -235,6 +236,8 @@ where
     // fails, since the reason is often one of them (a calibration that could
     // not align its lines, an image read that timed out).
     let mut unshown: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+    let mut last_size: Option<u64> = None;
+    let mut last_pseq: u64 = 0;
     let ok = loop {
         // a scan polls faster, so its live preview moves smoothly
         let poll = Duration::from_millis(if scan { 250 } else { 500 });
@@ -273,12 +276,16 @@ where
         }
         if let Some(p) = out_path {
             let size = file_size(p);
-            let mut ev = json!({"type": "progress", "bytes": size, "mb": mb(size)});
             let pseq = app.live_preview_seq();
-            if pseq > 0 {
-                ev["preview"] = json!(pseq);
+            if last_size != Some(size) || pseq != last_pseq {
+                last_size = Some(size);
+                last_pseq = pseq;
+                let mut ev = json!({"type": "progress", "bytes": size, "mb": mb(size)});
+                if pseq > 0 {
+                    ev["preview"] = json!(pseq);
+                }
+                em.emit(ev);
             }
-            em.emit(ev);
         }
         if let Some(ok) = done {
             break ok;

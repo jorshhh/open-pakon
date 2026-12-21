@@ -1020,7 +1020,6 @@ fn black_print_hq(f: &mut FPlanes, m: f64) {
     let lt = ((m * BP_LUMA + 0.5) as i32).clamp(1, BP_LUMA_MAX as i32) as f32;
     let ct = ((m * BP_CHROMA + 0.5) as i32).clamp(1, BP_CHROMA_MAX as i32) as f32;
     let blur: [Vec<f32>; 3] = std::array::from_fn(|c| blur_bp_f(&f.p[c], w, h));
-    let raw = f.p.clone();
     let [pr, pg, pb] = &mut f.p;
     pr.par_chunks_mut(w).zip(pg.par_chunks_mut(w)).zip(pb.par_chunks_mut(w)).enumerate().for_each(|(y, ((r, g), b))| {
         for x in 0..w {
@@ -1030,13 +1029,15 @@ fn black_print_hq(f: &mut FPlanes, m: f64) {
             if wgt == 0.0 {
                 continue;
             }
-            let e: f32 = (0..3).map(|c| (l - raw[c][i]).abs()).sum();
+            let orig = [r[x], g[x], b[x]];
+            let e = (l - orig[0]).abs() + (l - orig[1]).abs() + (l - orig[2]).abs();
             let q = ((ct - e) / (ct * BP_RATIO as f32)).clamp(0.0, 1.0);
             let i13 = (1.0 - q) * wgt;
             let s2 = q * l * wgt;
-            for (c, d) in [&mut r[x], &mut g[x], &mut b[x]].into_iter().enumerate() {
-                *d = (raw[c][i] * (1.0 - wgt) + s2 + blur[c][i] * i13).clamp(0.0, 255.0);
-            }
+            let inv_wgt = 1.0 - wgt;
+            r[x] = (orig[0] * inv_wgt + s2 + blur[0][i] * i13).clamp(0.0, 255.0);
+            g[x] = (orig[1] * inv_wgt + s2 + blur[1][i] * i13).clamp(0.0, 255.0);
+            b[x] = (orig[2] * inv_wgt + s2 + blur[2][i] * i13).clamp(0.0, 255.0);
         }
     });
 }

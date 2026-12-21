@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use ndarray::{Array2, Array3, ArrayView2, ArrayView3, Axis, Zip};
+use ndarray::{Array2, Array3, ArrayView2, ArrayView3, Axis};
 use unicorn_engine::{Arch, Mode, Prot, RegisterX86, Unicorn};
 
 use crate::emu::{self, arg, fail, set_eax, u32_at, uc_err, Host};
@@ -32,16 +32,17 @@ const F_PROCESS: u32 = 0x1002_B6F0;
 const F_COUNT: u32 = 0x1002_B780;
 
 const STACK_TOP: u32 = 0x0F00_0000;
-const STACK_SIZE: u32 = 0x0080_0000;
+const STACK_SIZE: u32 = 0x0040_0000; // 4 MiB (headroom for WaitForSingleObject running threads on the same stack)
 const TEB: u32 = 0x0F10_0000;
 const GDT: u32 = 0x0F11_0000;
 const STUB_BASE: u32 = 0x0E00_0000;
-const STUB_SPAN: u32 = 0x0080_0000;
+const STUB_SPAN: u32 = 0x0001_0000; // 64 KiB
 const HEAP_BASE: u32 = 0x2000_0000;
-const HEAP_SIZE: u32 = 0x6000_0000; // 1.5 GB, committed lazily
-const RET_MAGIC: u32 = 0x0E7F_FFF0;
+const HEAP_SIZE: u32 = 0x6000_0000; // 1.5 GiB ceiling, mapped on demand in HEAP_CHUNK increments
+const HEAP_CHUNK: u32 = 0x0100_0000; // 16 MiB on-demand commit granularity
+const RET_MAGIC: u32 = STUB_BASE + 0xFFF0;
 /// Where a thread function run by a wait returns.
-const THREAD_RET: u32 = 0x0E7F_FF00;
+const THREAD_RET: u32 = STUB_BASE + 0xFF00;
 
 /// stdcall argument counts of the KERNEL32 imports.
 fn stdcall_args(name: &str) -> u16 {
@@ -70,13 +71,18 @@ pub fn default_dll(repo: &Path) -> PathBuf {
 
 #[derive(Default)]
 struct State {
-    stubs: HashMap<u32, String>,
+    stubs_vec: Vec<emu::StubName>,
     heap: u32,
+    /// End of currently mapped guest heap (`HEAP_BASE..heap_mapped_end`); grows in `HEAP_CHUNK`
+    /// increments so Windows only commits what DICE actually allocates.
+    heap_mapped_end: u32,
     sizes: HashMap<u32, u32>,
-    free_lists: HashMap<u32, Vec<u32>>,
+    /// Coalesced free blocks keyed by base address -> size (prevents fragmentation on mixed widths).
+    free_blocks: std::collections::BTreeMap<u32, u32>,
     tls: HashMap<u32, u32>,
     /// handle -> (proc, param, ran)
     threads: HashMap<u32, (u32, u32, bool)>,
+    next_thread: u32,
     /// ESP at each wait running a thread
     waits: Vec<u32>,
     wait_stub: u32,
@@ -107,31 +113,71 @@ fn gdt_entry(base: u32, limit: u32, access: u8, flags: u8) -> [u8; 8] {
 
 fn alloc(uc: &mut Unicorn<State>, n: u32, data: Option<&[u8]>) -> Result<u32, String> {
     let n = align(n.max(1) as u64, 16) as u32;
-    let st = uc.get_data_mut();
-    let p = match st.free_lists.get_mut(&n).and_then(|l| l.pop()) {
-        Some(p) => p,
-        None => {
-            let p = st.heap;
-            if (p as u64 + n as u64) > HEAP_BASE as u64 + HEAP_SIZE as u64 {
-                return Err("emulated heap exhausted".into());
+    let (p, fresh) = {
+        let st = uc.get_data_mut();
+        // First-fit from coalesced free blocks; split if surplus >= 64 bytes.
+        let reused = st.free_blocks.iter().find(|&(_, &sz)| sz >= n).map(|(&addr, &sz)| (addr, sz));
+        match reused {
+            Some((addr, sz)) => {
+                st.free_blocks.remove(&addr);
+                let rem = sz - n;
+                if rem >= 64 {
+                    st.free_blocks.insert(addr + n, rem);
+                    st.sizes.insert(addr, n);
+                } else {
+                    st.sizes.insert(addr, sz);
+                }
+                (addr, false)
             }
-            st.heap += n;
-            p
+            None => {
+                let p = st.heap;
+                let end = p as u64 + n as u64;
+                if end > HEAP_BASE as u64 + HEAP_SIZE as u64 {
+                    return Err("emulated heap exhausted".into());
+                }
+                let end = end as u32;
+                let old_mapped = st.heap_mapped_end;
+                if end > old_mapped {
+                    let new_mapped = align(end as u64, HEAP_CHUNK as u64).min(HEAP_BASE as u64 + HEAP_SIZE as u64) as u32;
+                    uc.mem_map(old_mapped as u64, (new_mapped - old_mapped) as u64, Prot::ALL).map_err(uc_err)?;
+                    uc.get_data_mut().heap_mapped_end = new_mapped;
+                }
+                let st = uc.get_data_mut();
+                st.heap = end;
+                st.sizes.insert(p, n);
+                (p, true)
+            }
         }
     };
-    st.sizes.insert(p, n);
     match data {
         Some(d) => uc.mem_write(p as u64, d).map_err(uc_err)?,
-        None => uc.mem_write(p as u64, &vec![0u8; n as usize]).map_err(uc_err)?,
+        None => {
+            // Fresh Unicorn pages are OS-zeroed; only zero recycled blocks (chunked, no host alloc).
+            if !fresh {
+                emu::write_zeros(uc, p, n as usize)?;
+            }
+        }
     }
     Ok(p)
 }
 
 fn free(uc: &mut Unicorn<State>, p: u32) {
     let st = uc.get_data_mut();
-    if let Some(n) = st.sizes.remove(&p) {
-        st.free_lists.entry(n).or_default().push(p);
+    let Some(mut size) = st.sizes.remove(&p) else { return };
+    let mut base = p;
+    // Coalesce with immediate successor.
+    if let Some(next_sz) = st.free_blocks.remove(&(base + size)) {
+        size += next_sz;
     }
+    // Coalesce with immediate predecessor.
+    if let Some((&prev_base, &prev_sz)) = st.free_blocks.range(..base).next_back() {
+        if prev_base + prev_sz == base {
+            st.free_blocks.remove(&prev_base);
+            base = prev_base;
+            size += prev_sz;
+        }
+    }
+    st.free_blocks.insert(base, size);
 }
 
 /// One KERNEL32 call (or a thread coming back to its wait).
@@ -143,7 +189,11 @@ fn stub(uc: &mut Unicorn<State>, addr: u32) {
         let _ = uc.reg_write(RegisterX86::EIP, eip as u64);
         return;
     }
-    let Some(name) = uc.get_data().stubs.get(&addr).cloned() else { return };
+    let Some(off) = addr.checked_sub(STUB_BASE) else { return };
+    if (off & 0xF) != 0 {
+        return;
+    }
+    let Some(name) = uc.get_data().stubs_vec.get((off >> 4) as usize).cloned() else { return };
     let a = |uc: &Unicorn<State>, i| arg(uc, i);
     let w = |uc: &mut Unicorn<State>, p: u32, b: &[u8]| {
         let _ = uc.mem_write(p as u64, b);
@@ -188,7 +238,12 @@ fn stub(uc: &mut Unicorn<State>, addr: u32) {
             1
         }
         "HeapCreate" => 0x00AB_0000,
-        "HeapDestroy" | "SetHandleCount" | "SetStdHandle" | "FlushFileBuffers" | "CloseHandle" | "SetThreadPriority"
+        "CloseHandle" => {
+            let h = a(uc, 0);
+            uc.get_data_mut().threads.remove(&h);
+            1
+        }
+        "HeapDestroy" | "SetHandleCount" | "SetStdHandle" | "FlushFileBuffers" | "SetThreadPriority"
         | "SetPriorityClass" | "TlsFree" => 1,
         "GetVersion" => 0x0A28_0105, // Windows XP
         "GetCommandLineA" => uc.get_data().strings,
@@ -261,7 +316,8 @@ fn stub(uc: &mut Unicorn<State>, addr: u32) {
         "CreateThread" => {
             let (proc_, param, id) = (a(uc, 2), a(uc, 3), a(uc, 5));
             let st = uc.get_data_mut();
-            let h = 0x7000 + 4 * st.threads.len() as u32;
+            let h = 0x7000 + 4 * st.next_thread;
+            st.next_thread = st.next_thread.wrapping_add(1);
             st.threads.insert(h, (proc_, param, false));
             if id != 0 {
                 w(uc, id, &h.to_le_bytes());
@@ -302,13 +358,13 @@ pub type Counts = (u32, u32);
 
 impl Dice {
     pub fn new(dll: &Path) -> Result<Dice, String> {
-        let pe = Pe::read(dll)?;
+        let pe = Pe::read_cached(dll)?;
         let mut uc: Uc = Unicorn::new_with_data(Arch::X86, Mode::MODE_32, State::default()).map_err(uc_err)?;
+        emu::set_tcg_buffer_size(&mut uc, emu::TCG_BUFFER_SIZE)?;
         emu::map_image(&mut uc, &pe)?;
         let map = |uc: &mut Uc, a: u32, n: u32| uc.mem_map(a as u64, n as u64, Prot::ALL).map_err(uc_err);
         map(&mut uc, STACK_TOP - STACK_SIZE, STACK_SIZE)?;
         map(&mut uc, TEB, 0x20000)?;
-        map(&mut uc, HEAP_BASE, HEAP_SIZE)?;
         map(&mut uc, STUB_BASE, STUB_SPAN)?;
         // fs -> the thread block: an exception list end, stack range, self
         let teb: Vec<u8> =
@@ -329,16 +385,24 @@ impl Dice {
         }
         uc.reg_write(RegisterX86::FS, 3 << 3).map_err(uc_err)?;
 
-        let stubs = emu::bind_imports(&mut uc, &pe, STUB_BASE, |name| {
+        let mut stubs_vec = Vec::with_capacity(pe.imports.len());
+        let mut wait_stub = 0u32;
+        for (n, (name, iat)) in pe.imports.iter().enumerate() {
+            let addr = STUB_BASE + 0x10 * n as u32;
             let k = 4 * stdcall_args(name);
-            vec![0xC2, k as u8, (k >> 8) as u8] // ret 4k
-        })?;
-        let wait_stub = stubs.iter().find(|(_, n)| *n == "WaitForSingleObject").map(|(a, _)| *a).unwrap_or(0);
+            uc.mem_write(*iat as u64, &addr.to_le_bytes()).map_err(uc_err)?;
+            uc.mem_write(addr as u64, &[0xC2, k as u8, (k >> 8) as u8]).map_err(uc_err)?;
+            if name == "WaitForSingleObject" {
+                wait_stub = addr;
+            }
+            stubs_vec.push(emu::StubName::from_str(name));
+        }
         {
             let st = uc.get_data_mut();
-            st.stubs = stubs;
+            st.stubs_vec = stubs_vec;
             st.wait_stub = wait_stub;
             st.heap = HEAP_BASE;
+            st.heap_mapped_end = HEAP_BASE;
         }
         let mut s = b"dice\0\0\0C:\\DMLDICELib.dll\0".to_vec();
         s.resize(0x100, 0);
@@ -368,55 +432,113 @@ impl Dice {
         &self.uc.get_data().out
     }
 
-    /// rgb14 (H, W, 3), ir14 (H, W): 14-bit. Returns the cleaned rgb14 and
-    /// the defect counts.
-    pub fn process(&mut self, rgb14: ArrayView3<u16>, ir14: ArrayView2<u16>, negative: bool) -> Result<(Array3<u16>, Counts), String> {
-        let (h, w) = ir14.dim();
-        let mut planes = Vec::with_capacity(8 * h * w);
-        for c in 0..3 {
-            for v in rgb14.index_axis(Axis(2), c).iter() {
-                planes.extend_from_slice(&v.to_le_bytes());
-            }
-        }
-        for v in ir14.iter() {
-            planes.extend_from_slice(&v.to_le_bytes());
-        }
-        let n = planes.len() as u32;
-        let buf = alloc(&mut self.uc, n, Some(&planes))?;
-        drop(planes);
+    /// Run `DMLDICEProcess` on `planes` (`4 * h * w` u16s: R, G, B, IR planes) and read the
+    /// cleaned 3 RGB planes back into `planes[..3 * h * w]`.
+    fn run_planes(&mut self, planes: &mut [u16], h: usize, w: usize, negative: bool, count_defects: bool) -> Result<Counts, String> {
+        let plane = h * w;
+        debug_assert_eq!(planes.len(), 4 * plane);
+        let n = (8 * plane) as u32;
+        let buf = {
+            #[cfg(target_endian = "little")]
+            let bytes = unsafe { std::slice::from_raw_parts(planes.as_ptr().cast::<u8>(), 8 * plane) };
+            #[cfg(not(target_endian = "little"))]
+            let bytes_owned: Vec<u8> = planes.iter().flat_map(|v| v.to_le_bytes()).collect();
+            #[cfg(not(target_endian = "little"))]
+            let bytes = bytes_owned.as_slice();
+            alloc(&mut self.uc, n, Some(bytes))?
+        };
         let (d0, d1) = (w as u32, h as u32);
         let dynamic = [0x30, buf, d0, d1, 300, negative as u32, 0, 0, 0, d0 - 1, d1 - 1, 0];
         self.uc.get_data_mut().out.clear();
-        let mut args = vec![self.handle];
+        let mut args = Vec::with_capacity(15);
+        args.push(self.handle);
         args.extend_from_slice(&dynamic);
         let rc = self.call(F_PROCESS, &args)?;
         if rc != 0 {
             free(&mut self.uc, buf);
             return Err(format!("DMLDICEProcess returned {}", rc as i32));
         }
-        let counts = alloc(&mut self.uc, 8, None)?;
-        args.extend_from_slice(&[counts, counts + 4]);
-        self.call(F_COUNT, &args)?;
-        let n_counts = (u32_at(&self.uc, counts), u32_at(&self.uc, counts + 4));
-        free(&mut self.uc, counts);
-        let raw = self.uc.mem_read_as_vec(buf as u64, 6 * h * w).map_err(uc_err)?;
+        let n_counts = if count_defects {
+            let counts = alloc(&mut self.uc, 8, None)?;
+            args.extend_from_slice(&[counts, counts + 4]);
+            self.call(F_COUNT, &args)?;
+            let c = (u32_at(&self.uc, counts), u32_at(&self.uc, counts + 4));
+            free(&mut self.uc, counts);
+            c
+        } else {
+            (0, 0)
+        };
+        #[cfg(target_endian = "little")]
+        {
+            let dst = unsafe { std::slice::from_raw_parts_mut(planes.as_mut_ptr().cast::<u8>(), 6 * plane) };
+            self.uc.mem_read(buf as u64, dst).map_err(uc_err)?;
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            let raw = self.uc.mem_read_as_vec(buf as u64, 6 * plane).map_err(uc_err)?;
+            for (o, b) in planes[..3 * plane].iter_mut().zip(raw.chunks_exact(2)) {
+                *o = u16::from_le_bytes([b[0], b[1]]);
+            }
+        }
         free(&mut self.uc, buf);
+        Ok(n_counts)
+    }
+
+    /// rgb14 (H, W, 3), ir14 (H, W): 14-bit. Returns the cleaned rgb14 and
+    /// the defect counts.
+    pub fn process(&mut self, rgb14: ArrayView3<u16>, ir14: ArrayView2<u16>, negative: bool) -> Result<(Array3<u16>, Counts), String> {
+        let (h, w) = ir14.dim();
         let plane = h * w;
-        let out = Array3::from_shape_fn((h, w, 3), |(y, x, c)| {
-            let i = 2 * (c * plane + y * w + x);
-            u16::from_le_bytes([raw[i], raw[i + 1]])
-        });
+        let mut planes = vec![0u16; 4 * plane];
+        {
+            let (p0, rest) = planes.split_at_mut(plane);
+            let (p1, rest) = rest.split_at_mut(plane);
+            let (p2, p3) = rest.split_at_mut(plane);
+            if let Some(sl) = rgb14.as_slice() {
+                for (i, px) in sl.chunks_exact(3).enumerate() {
+                    p0[i] = px[0];
+                    p1[i] = px[1];
+                    p2[i] = px[2];
+                }
+            } else {
+                for (i, px) in rgb14.lanes(Axis(2)).into_iter().enumerate() {
+                    p0[i] = px[0];
+                    p1[i] = px[1];
+                    p2[i] = px[2];
+                }
+            }
+            if let Some(sl) = ir14.as_slice() {
+                p3.copy_from_slice(sl);
+            } else {
+                for (o, &v) in p3.iter_mut().zip(ir14.iter()) {
+                    *o = v;
+                }
+            }
+        }
+        let n_counts = self.run_planes(&mut planes, h, w, negative, true)?;
+        let (p0, rest) = planes.split_at(plane);
+        let (p1, rest) = rest.split_at(plane);
+        let p2 = &rest[..plane];
+        let mut out_vec = vec![0u16; 3 * plane];
+        for (i, dst) in out_vec.chunks_exact_mut(3).enumerate() {
+            dst[0] = p0[i];
+            dst[1] = p1[i];
+            dst[2] = p2[i];
+        }
+        let out = Array3::from_shape_vec((h, w, 3), out_vec).expect("shape matches");
         Ok((out, n_counts))
     }
 }
 
 /// 16-bit samples (black at 300) -> the 14-bit values TLB hands DICE.
+#[inline]
 pub fn to14(v: u16) -> u16 {
-    ((v as f32 - 300.0) / 4.0).clamp(0.0, 16383.0) as u16
+    v.saturating_sub(300) >> 2
 }
 
+#[inline]
 pub fn from14(v: u16) -> u16 {
-    (v as f32 * 4.0 + 300.0 + 0.5).clamp(0.0, 65535.0) as u16
+    (v as u32 * 4 + 300).min(65535) as u16
 }
 
 /// `pakon_ice::clean_frame`'s interface: raw (H, W, 3) registered,
@@ -424,20 +546,71 @@ pub fn from14(v: u16) -> u16 {
 /// (cleaned frame, mask of rebuilt pixels). Rebuilt pixels come from DICE,
 /// every other one is raw as it was. `negative = false` for slides.
 pub fn clean_frame(dice: &mut Dice, raw: ArrayView3<u16>, ir: ArrayView2<u16>, negative: bool) -> Result<(Array3<u16>, Array2<bool>), String> {
-    let rgb14 = raw.mapv(to14);
-    // Python: to14(ir as f32 + 300); exact for u16
-    let ir14 = ir.mapv(|v| (((v as f32 + 300.0) - 300.0) / 4.0).clamp(0.0, 16383.0) as u16);
-    let (out14, _) = dice.process(rgb14.view(), ir14.view(), negative)?;
-    let mut mask = Array2::<bool>::from_elem(ir.dim(), false);
-    Zip::from(&mut mask).and(out14.lanes(Axis(2))).and(rgb14.lanes(Axis(2))).for_each(|m, o, r| *m = o != r);
-    let mut out = raw.to_owned();
-    Zip::from(out.lanes_mut(Axis(2))).and(out14.lanes(Axis(2))).and(&mask).for_each(|mut d, o, &m| {
-        if m {
-            for c in 0..3 {
-                d[c] = from14(o[c]);
+    let (h, w) = ir.dim();
+    let plane = h * w;
+    let mut planes = vec![0u16; 4 * plane];
+    {
+        let (p0, rest) = planes.split_at_mut(plane);
+        let (p1, rest) = rest.split_at_mut(plane);
+        let (p2, p3) = rest.split_at_mut(plane);
+        if let Some(sl) = raw.as_slice() {
+            for (i, px) in sl.chunks_exact(3).enumerate() {
+                p0[i] = to14(px[0]);
+                p1[i] = to14(px[1]);
+                p2[i] = to14(px[2]);
+            }
+        } else {
+            for (i, px) in raw.lanes(Axis(2)).into_iter().enumerate() {
+                p0[i] = to14(px[0]);
+                p1[i] = to14(px[1]);
+                p2[i] = to14(px[2]);
             }
         }
-    });
+        if let Some(sl) = ir.as_slice() {
+            for (o, &v) in p3.iter_mut().zip(sl) {
+                *o = v >> 2;
+            }
+        } else {
+            for (o, &v) in p3.iter_mut().zip(ir.iter()) {
+                *o = v >> 2;
+            }
+        }
+    }
+    let _ = dice.run_planes(&mut planes, h, w, negative, false)?;
+    let (p0, rest) = planes.split_at(plane);
+    let (p1, rest) = rest.split_at(plane);
+    let p2 = &rest[..plane];
+    let mut out_vec = vec![0u16; 3 * plane];
+    let mut mask_vec = vec![false; plane];
+    if let Some(sl) = raw.as_slice() {
+        for (i, (dst, src)) in out_vec.chunks_exact_mut(3).zip(sl.chunks_exact(3)).enumerate() {
+            let (o0, o1, o2) = (p0[i], p1[i], p2[i]);
+            if o0 != to14(src[0]) || o1 != to14(src[1]) || o2 != to14(src[2]) {
+                dst[0] = from14(o0);
+                dst[1] = from14(o1);
+                dst[2] = from14(o2);
+                mask_vec[i] = true;
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+    } else {
+        for (i, (dst, src)) in out_vec.chunks_exact_mut(3).zip(raw.lanes(Axis(2))).enumerate() {
+            let (o0, o1, o2) = (p0[i], p1[i], p2[i]);
+            if o0 != to14(src[0]) || o1 != to14(src[1]) || o2 != to14(src[2]) {
+                dst[0] = from14(o0);
+                dst[1] = from14(o1);
+                dst[2] = from14(o2);
+                mask_vec[i] = true;
+            } else {
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+            }
+        }
+    }
+    let out = Array3::from_shape_vec((h, w, 3), out_vec).expect("shape matches");
+    let mask = Array2::from_shape_vec((h, w), mask_vec).expect("shape matches");
     Ok((out, mask))
 }
 

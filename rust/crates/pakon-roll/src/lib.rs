@@ -152,15 +152,48 @@ const PREVIEW_H: f64 = 500.0;
 /// largest), 0.35 GB without ICE; upper bounds, as they include the cached
 /// ribbon being paged in. (The Python app budgets 0.5 / 1.5 GB.)
 const FRAME_RAM: [f64; 2] = [0.5 * (1u64 << 30) as f64, 0.75 * (1u64 << 30) as f64];
+/// On Windows, Unicorn's guest heap + TCG code cache count against the OS commit
+/// charge up front rather than demand-paging lazily, so ICE workers budget 1.0 GB
+/// each and may drop to 1 worker on low-RAM machines.
+const FRAME_RAM_WINDOWS: [f64; 2] = [0.5 * (1u64 << 30) as f64, 1.0 * (1u64 << 30) as f64];
 
 /// Frames exported at once with `ram` bytes of physical memory and `cpus`
 /// cores: as many as there are cores, while each frame's budget fits in
-/// half the memory; at least 2. A frame runs on one core (Digital ICE is
-/// one emulated thread), so the cores are the ceiling: on a 14-core M4 Pro
-/// 36 ICE frames take 16.1 s 6 at once, 10.6 s 10, 8.5 s 12, 8.6 s 14.
+/// half the memory; at least 2 (or 1 on low-RAM Windows with ICE).
 fn workers_for(ram: u64, ice: bool, cpus: usize) -> usize {
-    let fit = (ram as f64 / 2.0 / FRAME_RAM[ice as usize]).floor() as usize;
-    fit.min(cpus).max(2)
+    workers_for_platform(ram, ice, cpus, cfg!(windows))
+}
+
+fn workers_for_platform(ram: u64, ice: bool, cpus: usize, windows: bool) -> usize {
+    let budget = if windows { FRAME_RAM_WINDOWS } else { FRAME_RAM };
+    let fit = (ram as f64 / 2.0 / budget[ice as usize]).floor() as usize;
+    let floor = if windows && ice { 1 } else { 2 };
+    fit.min(cpus).max(floor).min(cpus.max(1))
+}
+
+/// Concurrent analysis VMs (Flesh / CNA) bounded by RAM and never retained past the call:
+/// 1 in low-memory mode or on <=4 GB (or unknown), 2 on <=8 GB, 3 on <=12 GB, at most 4 on >=16 GB.
+fn analysis_vm_workers(env: &Env, n_frames: usize) -> usize {
+    if n_frames <= 1 || env.low_memory {
+        return n_frames.min(1);
+    }
+    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let by_ram = match total_ram() {
+        None => 1,
+        Some(b) => {
+            let gb = b >> 30;
+            if gb <= 4 {
+                1
+            } else if gb <= 8 {
+                2
+            } else if gb <= 12 {
+                3
+            } else {
+                4
+            }
+        }
+    };
+    n_frames.min(cpus).min(by_ram).max(1)
 }
 
 /// Where things are and which optional stages run.
@@ -204,6 +237,9 @@ pub struct Env {
     pub dice: bool,
     pub dice_dll: PathBuf,
     pub export_threads: Option<usize>,
+    /// Low-memory mode: keeps RAM usage low on lower-spec machines (1 ICE worker / 2 non-ICE,
+    /// serial analysis VMs, and 1 cached Adjust RPD field instead of scaling with total RAM).
+    pub low_memory: bool,
     /// Without an EEPROM archive, every engine takes the generic PSI 2.4 negative matrix (other scanners'
     /// files and camera photos of film; off: only the engines that have a generic matrix render without one).
     pub generic_matrix: bool,
@@ -311,6 +347,11 @@ pub fn find_eeprom_dir(repo: &Path, connected_serial: Option<u64>) -> Option<Pat
 impl Env {
     /// The Python app's configuration from the environment.
     pub fn from_env(repo: &Path, connected_serial: Option<u64>) -> Env {
+        Self::from_env_with_eeprom(repo, find_eeprom_dir(repo, connected_serial))
+    }
+
+    /// Like [`Self::from_env`], reusing a caller-supplied (e.g. cached) `eeprom_dir`.
+    pub fn from_env_with_eeprom(repo: &Path, eeprom_dir: Option<PathBuf>) -> Env {
         let var = |k: &str| std::env::var(k).ok();
         let layout = var("PAKON_LINEWIDTH").and_then(|v| v.parse::<usize>().ok()).map(|lw| Layout {
             row_samples: lw,
@@ -322,7 +363,7 @@ impl Env {
         Env {
             repo: repo.to_path_buf(),
             work_dir: default_work_dir(),
-            eeprom_dir: find_eeprom_dir(repo, connected_serial),
+            eeprom_dir,
             layout,
             no_flat: var("PAKON_FLAT").as_deref() == Some("0"),
             sba: var("PAKON_OEM_SBA").as_deref() != Some("0"),
@@ -341,6 +382,7 @@ impl Env {
             dice: var("PAKON_OEM_DICE").as_deref() != Some("0"),
             dice_dll: dice::default_dll(repo),
             export_threads: var("PAKON_EXPORT_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
+            low_memory: var("PAKON_LOW_MEMORY").as_deref() == Some("1"),
             generic_matrix: false,
         }
     }
@@ -440,10 +482,14 @@ impl Env {
     }
 
     /// Frames exported at once: one per core, as many as fit in half the
-    /// physical memory ([`workers_for`]); PAKON_EXPORT_THREADS overrides it.
+    /// physical memory ([`workers_for`]); PAKON_EXPORT_THREADS overrides it,
+    /// and [`Self::low_memory`] caps to 1 (ICE) / 2 (no ICE).
     pub fn export_workers(&self, ice: bool) -> usize {
         if let Some(n) = self.export_threads {
             return n;
+        }
+        if self.low_memory {
+            return if ice { 1 } else { 2 };
         }
         match total_ram() {
             None => 2,
@@ -597,20 +643,119 @@ fn tone_helper_aggr(lum: &[u32]) -> u8 {
     if var.max(0.0).sqrt() > 1.0 { 2 } else { 1 }
 }
 
-/// Flesh: one exposure shift per frame from its skin, to add to the balance (PSI 3's
-/// analyzePostBalance adds it to the SBA shifts before anything reads them).
-fn flesh_shifts(env: &Env, dll: &Path, imgs: &[Array3<i16>], shifts: &[[f32; 3]], mapped: &dyn Fn(&Array3<i16>) -> Array3<i16>, max_px: usize) -> Result<Vec<[i16; 3]>, String> {
-    let mut f = pakon_oem::flesh::Flesh::new(dll, &pakon_oem::flesh::flesh_dir(&env.repo), max_px)?;
-    let mut out = Vec::with_capacity(imgs.len());
-    let mut found = Vec::new();
-    for (i, (img, s)) in imgs.iter().zip(shifts).enumerate() {
-        let r = f.analyze(mapped(img).view(), s.map(|v| v.round() as i16))?;
-        if r.shift != [0; 3] {
-            found.push(format!("{}: {}", i + 1, r.shift[1]));
-        }
-        out.push(r.shift);
+/// Compute analysis images for `crops` and optional `roll` in parallel, deduplicating identical
+/// ribbon slices (e.g. full-roll previews/exports where `roll` equals `crops`). When `roll` is
+/// element-for-element identical to `crops`, returns `None` for `roll` so OEM balancers take their
+/// fast self-roll path without redundant `pass1`/`step1` passes.
+pub(crate) fn analysis_images_dedup<'a, 'b>(
+    crops: &[ArrayView3<'a, u16>],
+    roll: Option<&[ArrayView3<'b, u16>]>,
+    make: impl Fn(ArrayView3<'_, u16>) -> Array3<i16> + Sync + Send,
+) -> (Vec<Array3<i16>>, Option<Vec<Array3<i16>>>) {
+    use rayon::prelude::*;
+    type Key = (usize, (usize, usize, usize), [isize; 3]);
+    fn key_of(v: &ArrayView3<'_, u16>) -> Key {
+        let s = v.strides();
+        (v.as_ptr() as usize, v.dim(), [s[0], s[1], s[2]])
     }
-    eprintln!("OEM flesh: {} of {} frames shifted ({})", found.len(), imgs.len(), found.join(", "));
+    enum Src<'a, 'b> {
+        Crop(ArrayView3<'a, u16>),
+        Roll(ArrayView3<'b, u16>),
+    }
+    let same_roll = roll.is_some_and(|r| r.len() == crops.len() && r.iter().zip(crops).all(|(a, b)| key_of(a) == key_of(b)));
+    let mut index_of: HashMap<Key, usize> = HashMap::with_capacity(crops.len());
+    let mut unique: Vec<Src<'a, 'b>> = Vec::with_capacity(crops.len());
+    let crop_idx: Vec<usize> = crops
+        .iter()
+        .map(|&c| {
+            let k = key_of(&c);
+            *index_of.entry(k).or_insert_with(|| {
+                let idx = unique.len();
+                unique.push(Src::Crop(c));
+                idx
+            })
+        })
+        .collect();
+    let roll_idx: Option<Vec<usize>> = if same_roll {
+        None
+    } else {
+        roll.map(|r| {
+            r.iter()
+                .map(|&c| {
+                    let k = key_of(&c);
+                    *index_of.entry(k).or_insert_with(|| {
+                        let idx = unique.len();
+                        unique.push(Src::Roll(c));
+                        idx
+                    })
+                })
+                .collect()
+        })
+    };
+    let computed: Vec<Array3<i16>> = unique
+        .into_par_iter()
+        .map(|s| match s {
+            Src::Crop(v) => make(v),
+            Src::Roll(v) => make(v),
+        })
+        .collect();
+    if let Some(r_idx) = roll_idx {
+        let crop_imgs = crop_idx.into_iter().map(|i| computed[i].clone()).collect();
+        let roll_imgs = r_idx.into_iter().map(|i| computed[i].clone()).collect();
+        (crop_imgs, Some(roll_imgs))
+    } else if crop_idx.len() == computed.len() && crop_idx.iter().enumerate().all(|(i, &k)| i == k) {
+        (computed, None)
+    } else {
+        (crop_idx.into_iter().map(|i| computed[i].clone()).collect(), None)
+    }
+}
+
+/// Flesh: one exposure shift per frame from its skin, to add to the balance (PSI 3's
+/// analyzePostBalance adds it to the SBA shifts before anything reads them). Runs on a
+/// RAM-bounded number of scoped worker threads (1..=4) and drops every VM on return so no
+/// emulator memory is retained between rolls.
+fn flesh_shifts(env: &Env, dll: &Path, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]], max_px: usize) -> Result<Vec<[i16; 3]>, String> {
+    let dir = pakon_oem::flesh::flesh_dir(&env.repo);
+    let n = mapped_imgs.len();
+    let workers = analysis_vm_workers(env, n);
+    let out: Vec<[i16; 3]> = if workers <= 1 {
+        let mut f = pakon_oem::flesh::Flesh::new(dll, &dir, max_px)?;
+        let mut out = Vec::with_capacity(n);
+        for (img, s) in mapped_imgs.iter().zip(shifts) {
+            out.push(f.analyze(img.view(), s.map(|v| v.round() as i16))?.shift);
+        }
+        out
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<[i16; 3], String>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                let next = &next;
+                let slots = &slots;
+                let dir = &dir;
+                sc.spawn(move || {
+                    let mut vm = pakon_oem::flesh::Flesh::new(dll, dir, max_px);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let r = match &mut vm {
+                            Ok(f) => f.analyze(mapped_imgs[i].view(), shifts[i].map(|v| v.round() as i16)).map(|r| r.shift),
+                            Err(e) => Err(e.clone()),
+                        };
+                        *lock(&slots[i]) = Some(r);
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("slot filled"))
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    let found: Vec<String> = out.iter().enumerate().filter(|(_, s)| **s != [0; 3]).map(|(i, s)| format!("{}: {}", i + 1, s[1])).collect();
+    eprintln!("OEM flesh: {} of {} frames shifted ({})", found.len(), mapped_imgs.len(), found.join(", "));
     Ok(out)
 }
 
@@ -627,21 +772,57 @@ enum Refine {
 fn auto_tone(
     env: &Env,
     dll: &Path,
-    imgs: &[Array3<i16>],
+    mapped_imgs: &[Array3<i16>],
     shifts: &[[f32; 3]],
-    mapped: &dyn Fn(&Array3<i16>) -> Array3<i16>,
     max_px: usize,
 ) -> Result<(Vec<Box<[f32; 4096]>>, Vec<u8>), String> {
-    let mut c = pakon_oem::cna::Cna::new(dll, &pakon_oem::cna::cna_dpi(&env.repo), max_px)?;
-    let mut frames = Vec::with_capacity(imgs.len());
-    for (img, s) in imgs.iter().zip(shifts) {
-        let lut = c.lut(mapped(img).view(), s.map(|v| v.round() as i16))?;
+    let cna_dpi = pakon_oem::cna::cna_dpi(&env.repo);
+    let n = mapped_imgs.len();
+    let workers = analysis_vm_workers(env, n);
+    let run_one = |c: &mut pakon_oem::cna::Cna, img: &Array3<i16>, s: &[f32; 3]| -> Result<(pakon_oem::cna::CnaLut, Vec<u32>, Vec<u32>, u8), String> {
+        let lut = c.lut(img.view(), s.map(|v| v.round() as i16))?;
         let (lum, edge) = c.histograms();
         // resolveContrastAggressiveNess: ToneHelper's level, capped low by CNA's ELMO test
         // (userContrast is never set by Pakon, so 0: the tree decides).
         let a = if c.elmo() { 1 } else { tone_helper_aggr(&lum[..4096]) };
-        frames.push((lut, lum, edge, a));
-    }
+        Ok((lut, lum, edge, a))
+    };
+    let frames: Vec<(pakon_oem::cna::CnaLut, Vec<u32>, Vec<u32>, u8)> = if workers <= 1 {
+        let mut c = pakon_oem::cna::Cna::new(dll, &cna_dpi, max_px)?;
+        let mut frames = Vec::with_capacity(n);
+        for (img, s) in mapped_imgs.iter().zip(shifts) {
+            frames.push(run_one(&mut c, img, s)?);
+        }
+        frames
+    } else {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<(pakon_oem::cna::CnaLut, Vec<u32>, Vec<u32>, u8), String>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|sc| {
+            for _ in 0..workers {
+                let next = &next;
+                let slots = &slots;
+                let cna_dpi = &cna_dpi;
+                sc.spawn(move || {
+                    let mut vm = pakon_oem::cna::Cna::new(dll, cna_dpi, max_px);
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let r = match &mut vm {
+                            Ok(c) => run_one(c, &mapped_imgs[i], &shifts[i]),
+                            Err(e) => Err(e.clone()),
+                        };
+                        *lock(&slots[i]) = Some(r);
+                    }
+                });
+            }
+        });
+        slots
+            .into_iter()
+            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("slot filled"))
+            .collect::<Result<Vec<_>, _>>()?
+    };
     let mut d = if env.dra {
         pakon_oem::dra::Dra::new(dll, &pakon_oem::dra::dra_dpi(&env.repo)).map_err(|e| eprintln!("WARNING: OEM DRA off ({e})")).ok()
     } else {
@@ -734,7 +915,15 @@ pub fn oem_strip(
     let bal = balance::roll_balance(small, &o.negmat, &o.lut, balance::OEM_BALANCE);
     let crops: Vec<ArrayView3<u16>> =
         centres.iter().map(|&c| measured(rgb.slice(s![(c - fw / 2).max(0) as usize..((c + fw / 2).max(0) as usize).min(rows), .., ..]), inset)).collect();
-    let oemb = sba_shifts(env, &crops, Some(o), None, sba_dpi, scene_dmin);
+    // Preview strip uses only the roll's mean balance and SCP LUTs, never per-frame AutoTone.
+    let strip_env;
+    let strip_env = if env.cna {
+        strip_env = Env { cna: false, ..env.clone() };
+        &strip_env
+    } else {
+        env
+    };
+    let oemb = sba_shifts(strip_env, &crops, Some(o), None, sba_dpi, scene_dmin);
     let (shifts, scp) = match oemb {
         Some(b) => (Some(b.shifts), b.scp),
         None => (None, None),
@@ -760,7 +949,6 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
     if crops.is_empty() || !env.sba_on() {
         return None;
     }
-    let analysis = |c: &ArrayView3<u16>| sba::analysis_image(c.view(), &oem.negmat, &oem.lut);
     let dir = sba::sba_dir(&env.repo);
     let scp = if env.scp {
         match sba::ScpParams::read(&sba::scp_dpi(&dir)) {
@@ -774,8 +962,7 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
         None
     };
     let run = || -> Result<OemBalance, String> {
-        let imgs: Vec<Array3<i16>> = crops.iter().map(analysis).collect();
-        let roll: Option<Vec<Array3<i16>>> = roll.map(|r| r.iter().map(analysis).collect());
+        let (imgs, roll) = analysis_images_dedup(crops, roll, |c| sba::analysis_image(c, &oem.negmat, &oem.lut));
         let dpi = match dpi {
             Some(d) => d.to_string(),
             None => sba::dpi_for(&dir, None, None, sba::SOURCE_NEGATIVE_35)?,
@@ -783,19 +970,24 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
         let dll = sba::default_dll(&env.repo);
         let (mut shifts, scp) = sba::roll_balance(&dll, &dir, &imgs, &dpi, roll.as_deref(), dmin, scp.as_ref())?;
         let max_px = imgs.iter().map(|i| i.len() / 3).max().unwrap_or(0);
-        // The analysis images as the balance saw them (after the SCP LUTs).
-        let mapped = |img: &Array3<i16>| match &scp {
-            Some(l) => sba::apply_scp(img.view(), l),
-            None => img.clone(),
+        // The analysis images as the balance saw them (after the SCP LUTs), mapped once for Flesh & AutoTone.
+        let mapped_storage: Option<Vec<Array3<i16>>> = if env.flesh || env.cna {
+            scp.as_ref().map(|l| {
+                use rayon::prelude::*;
+                imgs.par_iter().map(|img| sba::apply_scp(img.view(), l)).collect()
+            })
+        } else {
+            None
         };
+        let mapped_imgs: &[Array3<i16>] = mapped_storage.as_deref().unwrap_or(&imgs);
         if env.flesh {
-            match flesh_shifts(env, &dll, &imgs, &shifts, &mapped, max_px) {
+            match flesh_shifts(env, &dll, mapped_imgs, &shifts, max_px) {
                 Ok(f) => shifts.iter_mut().zip(f).for_each(|(s, d)| s.iter_mut().zip(d).for_each(|(v, d)| *v += d as f32)),
                 Err(e) => eprintln!("WARNING: OEM flesh off ({e})"),
             }
         }
         let (tones, aggr) = if env.cna {
-            match auto_tone(env, &dll, &imgs, &shifts, &mapped, max_px) {
+            match auto_tone(env, &dll, mapped_imgs, &shifts, max_px) {
                 Ok((t, a)) => (Some(t), Some(a)),
                 Err(e) => {
                     eprintln!("WARNING: OEM CNA off ({e})");
@@ -874,7 +1066,7 @@ impl Npy {
 
 fn write_npy<A: WriteNpyExt>(path: &Path, a: &A) -> Result<(), String> {
     let f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    a.write_npy(std::io::BufWriter::new(f)).map_err(|e| format!("{}: {e}", path.display()))
+    a.write_npy(std::io::BufWriter::with_capacity(1 << 20, f)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Stage 1: build the ribbon, measure the film base, find the frames, cache
@@ -934,13 +1126,13 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
 
     emit(progress, "Caching ribbon", 0.75);
     if reorder.is_none() {
-        write_npy(&env.ribbon_path(), &rgb)?;
+        strips::write_rows3(&env.ribbon_path(), rgb.view(), &[0..rows])?;
     }
     match &ice_plane {
         Some((ir, flat)) => {
             match reorder {
                 Some(p) => strips::write_rows2(&env.ir_ribbon_path(), ir.view(), &p.ranges)?,
-                None => write_npy(&env.ir_ribbon_path(), ir)?,
+                None => strips::write_rows2(&env.ir_ribbon_path(), ir.view(), &[0..ir.nrows()])?,
             }
             write_npy(&env.ir_noise_path(), &ndarray::Array1::from(ice::ir_noise_factor(flat, cols)))?;
         }
@@ -1526,13 +1718,23 @@ impl Renderer {
         let colour_adj = adj.and_then(|a| a.without_levels());
         let (mut pos, mut u8s) = self.render_colour(i, part, colour_adj.as_ref(), decisions)?;
         if let Some(f) = adj.and_then(|a| a.levels()) {
+            use rayon::prelude::*;
             let t16: Vec<u16> = (0..=65535u32).map(|v| (f(v as f32 / 65535.0) * 65535.0).round() as u16).collect();
             let t8: Vec<u8> = (0..=255u32).map(|v| (f(v as f32 / 255.0) * 255.0).round() as u8).collect();
             match &mut pos {
-                Picture16Owned::Rgb(a) => a.mapv_inplace(|v| t16[v as usize]),
-                Picture16Owned::Grey(a) => a.mapv_inplace(|v| t16[v as usize]),
+                Picture16Owned::Rgb(a) => match a.as_slice_memory_order_mut() {
+                    Some(sl) => sl.par_iter_mut().for_each(|v| *v = t16[*v as usize]),
+                    None => a.mapv_inplace(|v| t16[v as usize]),
+                },
+                Picture16Owned::Grey(a) => match a.as_slice_memory_order_mut() {
+                    Some(sl) => sl.par_iter_mut().for_each(|v| *v = t16[*v as usize]),
+                    None => a.mapv_inplace(|v| t16[v as usize]),
+                },
             }
-            u8s.mapv_inplace(|v| t8[v as usize]);
+            match u8s.as_slice_memory_order_mut() {
+                Some(sl) => sl.par_iter_mut().for_each(|v| *v = t8[*v as usize]),
+                None => u8s.mapv_inplace(|v| t8[v as usize]),
+            }
         }
         Ok((pos, u8s))
     }
@@ -1654,13 +1856,17 @@ pub fn export_frames_with<T: Send>(
     let roll = req.roll_rows(rgb.len_of(Axis(0))).map(|r| row_views(rgb, &r));
     let renderer = Renderer::new(env, req, &crops, roll.as_deref(), progress)?;
 
-    // frame `i` with its dust removed (when there is an IR plane), None without
-    let clean = |i: usize, part: ArrayView3<u16>| -> Result<Option<Array3<u16>>, String> {
+    // frame `i` with its dust removed (when there is an IR plane), None without.
+    // When `use_dice`, the caller supplies its worker-local owned `Dice` VM so it drops cleanly on exit.
+    let clean = |i: usize, part: ArrayView3<u16>, dice_vm: &mut Option<dice::Dice>| -> Result<Option<Array3<u16>>, String> {
         let Some(ir_rib) = &ir_rib else { return Ok(None) };
         let (a, b) = frame_rows[i];
         let ir = ir_rib.slice(s![a..b, ..]);
         let (out, mask) = if use_dice {
-            dice::with_thread_dice(&env.dice_dll, |d| dice::clean_frame(d, part, ir, req.film != FilmKind::Slide))?
+            if dice_vm.is_none() {
+                *dice_vm = Some(dice::Dice::new(&env.dice_dll)?);
+            }
+            dice::clean_frame(dice_vm.as_mut().unwrap(), part, ir, req.film != FilmKind::Slide)?
         } else {
             ice::clean_frame(part, ir, &ir_noise, dpi)
         };
@@ -1669,10 +1875,10 @@ pub fn export_frames_with<T: Send>(
         Ok(Some(out))
     };
 
-    let render = |i: usize| -> Result<T, String> {
+    let render = |i: usize, dice_vm: &mut Option<dice::Dice>| -> Result<T, String> {
         let orient = req.orient.as_ref().and_then(|o| o.get(i).copied()).unwrap_or_default();
         // one copy of the frame: turned straight from the ribbon (or from the cleaned frame)
-        let part = match clean(i, crops[i])? {
+        let part = match clean(i, crops[i], dice_vm)? {
             Some(cleaned) => orient.apply(cleaned.view(), base_k).as_standard_layout().into_owned(),
             None => orient.apply(crops[i], base_k).as_standard_layout().into_owned(),
         };
@@ -1692,20 +1898,33 @@ pub fn export_frames_with<T: Send>(
     let workers = n.min(cpus).min(env.export_workers(ir_rib.is_some())).max(1);
     let what = if ir_rib.is_some() { " (removing dust)" } else { "" };
     emit(progress, &format!("Exporting {n} frames{what}"), 0.0);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().map_err(|e| e.to_string())?;
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<Result<T, String>> = pool.install(|| {
-        use rayon::prelude::*;
-        (0..n)
-            .into_par_iter()
-            .map(|i| {
-                let r = render(i);
-                let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                emit(progress, &format!("Exported frame {d}/{n}{what}"), d as f64 / n.max(1) as f64);
-                r
-            })
-            .collect()
-    });
+    let results: Vec<Result<T, String>> = {
+        // Each scoped worker owns its `Dice` VM as a local variable so every Unicorn instance
+        // is guaranteed to drop before `export_frames_with` returns.
+        // Without DICE, inner image ops already use Rayon, so cap in-flight frames to <= 4 to limit RAM.
+        let in_flight = if use_dice { workers } else { workers.min(4) }.max(1);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let slots: Vec<Mutex<Option<Result<T, String>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..in_flight {
+                s.spawn(|| {
+                    let mut dice_vm: Option<dice::Dice> = None;
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= n {
+                            break;
+                        }
+                        let r = render(i, &mut dice_vm);
+                        *lock(&slots[i]) = Some(r);
+                        let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        emit(progress, &format!("Exported frame {d}/{n}{what}"), d as f64 / n.max(1) as f64);
+                    }
+                });
+            }
+        });
+        slots.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("slot filled")).collect()
+    };
     let frames = results.into_iter().collect::<Result<Vec<_>, _>>()?;
     emit(progress, "Done", 1.0);
     Ok(frames)
@@ -1725,17 +1944,44 @@ fn shrink(a: ArrayView3<u16>, f: usize) -> Array3<u16> {
         return a.to_owned();
     }
     let (oh, ow) = ((h / f).max(1), (w / f).max(1));
+    let (fh, fw) = (f.min(h), f.min(w));
     // a crop smaller than f in a direction adds up only what it has
-    let area = (f.min(h) * f.min(w)) as u32;
+    let area = (fh * fw) as u32;
     let mut out = Array3::<u16>::zeros((oh, ow, c));
     {
         use rayon::prelude::*;
+        if c == 3 {
+            if let Some(src) = a.as_slice() {
+                let dst = out.as_slice_mut().expect("contiguous");
+                let row_stride = w * 3;
+                dst.par_chunks_exact_mut(ow * 3).enumerate().for_each(|(y, orow)| {
+                    let y0 = y * f;
+                    for x in 0..ow {
+                        let x0 = x * f;
+                        let mut sum = [0u32; 3];
+                        for dy in 0..fh {
+                            let base = (y0 + dy) * row_stride + x0 * 3;
+                            for dx in 0..fw {
+                                let p = base + dx * 3;
+                                sum[0] += src[p] as u32;
+                                sum[1] += src[p + 1] as u32;
+                                sum[2] += src[p + 2] as u32;
+                            }
+                        }
+                        orow[x * 3] = (sum[0] / area) as u16;
+                        orow[x * 3 + 1] = (sum[1] / area) as u16;
+                        orow[x * 3 + 2] = (sum[2] / area) as u16;
+                    }
+                });
+                return out;
+            }
+        }
         out.axis_iter_mut(Axis(0)).into_par_iter().enumerate().for_each(|(y, mut row)| {
             for x in 0..ow {
                 for k in 0..c {
                     let mut sum = 0u32;
-                    for dy in 0..f.min(h) {
-                        for dx in 0..f.min(w) {
+                    for dy in 0..fh {
+                        for dx in 0..fw {
                             sum += a[(y * f + dy, x * f + dx, k)] as u32;
                         }
                     }
@@ -1827,12 +2073,12 @@ pub fn previewer(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> 
         cols: rgb.len_of(Axis(1)),
         rows,
         small,
-        big: Mutex::new(Lru::new(BIG_KEPT)),
+        big: Mutex::new(Lru::new(if env.low_memory { 1 } else { BIG_KEPT })),
         big_busy: InFlight::new(),
         base_k: rot_k(req.rotate),
         decisions: Mutex::new(Lru::new(DECISIONS_KEPT)),
         decisions_busy: InFlight::new(),
-        fields: Mutex::new(Lru::new(fields_kept(total_ram()))),
+        fields: Mutex::new(Lru::new(if env.low_memory { 1 } else { fields_kept(total_ram()) })),
         fields_busy: InFlight::new(),
     })
 }
@@ -2211,10 +2457,28 @@ mod tests {
     #[test]
     fn frames_at_once_by_memory() {
         let gb = |n: u64| n << 30;
-        // (RAM, cores, without ICE, with ICE)
+        // (RAM, cores, without ICE, with ICE) on Unix
         for (ram, cpus, plain, ice) in [(4, 8, 4, 2), (8, 8, 8, 5), (16, 10, 10, 10), (48, 14, 14, 14), (8, 4, 4, 4), (2, 8, 2, 2)] {
-            assert_eq!((workers_for(gb(ram), false, cpus), workers_for(gb(ram), true, cpus)), (plain, ice), "{ram} GB, {cpus} cores");
+            assert_eq!(
+                (workers_for_platform(gb(ram), false, cpus, false), workers_for_platform(gb(ram), true, cpus, false)),
+                (plain, ice),
+                "unix {ram} GB, {cpus} cores"
+            );
         }
+        // Windows: higher per-worker ICE commit budget (1.0 GB) and floor of 1 for low-RAM ICE
+        for (ram, cpus, plain, ice) in [(2, 8, 2, 1), (4, 8, 4, 2), (8, 8, 8, 4), (16, 10, 10, 8), (32, 12, 12, 12)] {
+            assert_eq!(
+                (workers_for_platform(gb(ram), false, cpus, true), workers_for_platform(gb(ram), true, cpus, true)),
+                (plain, ice),
+                "windows {ram} GB, {cpus} cores"
+            );
+        }
+        let mut env = Env::from_env(Path::new("."), None);
+        env.export_threads = None;
+        env.low_memory = true;
+        assert_eq!(env.export_workers(true), 1);
+        assert_eq!(env.export_workers(false), 2);
+        assert_eq!(analysis_vm_workers(&env, 12), 1);
     }
 
     #[test]
