@@ -54,7 +54,7 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
     let update = app.update_status();
     if let Some(latest) = update.as_ref().and_then(|u| u["latest"].as_str()) {
         // once per run and version
-        if app.update_seen.lock().unwrap_or_else(|e| e.into_inner()).insert(latest.to_string()) {
+        if crate::lock(&app.update_seen).insert(latest.to_string()) {
             app.telemetry.event("update_shown", "", json!({"latest": latest}));
         }
     }
@@ -275,7 +275,7 @@ pub async fn api_reveal(State(app): State<Arc<App>>, body: Bytes) -> Response {
 }
 
 pub async fn api_app_focus(State(app): State<Arc<App>>) -> Response {
-    match &*app.focus.lock().unwrap_or_else(|e| e.into_inner()) {
+    match &*crate::lock(&app.focus) {
         Some(focus) => {
             focus();
             Json(json!({"ok": true})).into_response()

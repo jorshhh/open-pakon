@@ -89,7 +89,8 @@ impl Section {
 /// replaces it.
 static LOCK: Mutex<()> = Mutex::new(());
 
-fn beside(raw: &Path, suffix: &str) -> PathBuf {
+/// `raw.with_name(raw.name + suffix)`: a file beside `raw`.
+pub fn beside(raw: &Path, suffix: &str) -> PathBuf {
     let mut s = raw.as_os_str().to_owned();
     s.push(suffix);
     s.into()

@@ -45,7 +45,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::body::Bytes;
-use axum::http::StatusCode;
+use axum::extract::Request;
+use axum::http::header::{CONTENT_TYPE, HOST, ORIGIN};
+use axum::http::{Method, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::handler::HandlerWithoutStateExt;
 use axum::routing::{get, post};
@@ -58,8 +61,12 @@ use crate::paths::Paths;
 /// eject and the firmware load take turns.
 static DEVICE: Mutex<()> = Mutex::new(());
 
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(crate) fn device_lock() -> MutexGuard<'static, ()> {
-    DEVICE.lock().unwrap_or_else(|e| e.into_inner())
+    lock(&DEVICE)
 }
 
 /// What the native dialog picks.
@@ -177,7 +184,7 @@ impl App {
     }
 
     pub(crate) fn roll(&self) -> MutexGuard<'_, Roll> {
-        self.roll.lock().unwrap_or_else(|e| e.into_inner())
+        lock(&self.roll)
     }
 
     /// The image pipeline's configuration, with the connected scanner's
@@ -192,12 +199,12 @@ impl App {
 
     /// What a second launch of the window app calls (POST /api/app/focus).
     pub fn set_focus(&self, focus: impl Fn() + Send + Sync + 'static) {
-        *self.focus.lock().unwrap_or_else(|e| e.into_inner()) = Some(Box::new(focus));
+        *lock(&self.focus) = Some(Box::new(focus));
     }
 
     /// The window app's native dialog for POST /api/pick.
     pub fn set_picker(&self, picker: impl Fn(Pick, Option<PathBuf>) -> Option<PathBuf> + Send + Sync + 'static) {
-        *self.picker.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(picker));
+        *lock(&self.picker) = Some(Arc::new(picker));
     }
 
     /// A scan, firmware load or eject has the scanner (installing an
@@ -209,11 +216,11 @@ impl App {
     /// The window app's in-place update (Sparkle on macOS, WinSparkle on
     /// Windows), for a release with this platform's appcast.
     pub fn set_updater(&self, updater: impl Fn() + Send + Sync + 'static) {
-        *self.updater.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(updater));
+        *lock(&self.updater) = Some(Arc::new(updater));
     }
 
     pub(crate) fn updater(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
-        self.updater.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        lock(&self.updater).clone()
     }
 
     /// The update status for the page: `install` when it installs in place.
@@ -225,19 +232,19 @@ impl App {
     }
 
     pub(crate) fn picker(&self) -> Option<Arc<Picker>> {
-        self.picker.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        lock(&self.picker).clone()
     }
 
     pub fn set_live_preview(&self, handle: Arc<preview::LivePreviewHandle>) {
-        *self.live_preview.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        *lock(&self.live_preview) = Some(handle);
     }
 
     pub fn clear_live_preview(&self) {
-        *self.live_preview.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *lock(&self.live_preview) = None;
     }
 
     pub fn live_preview(&self) -> Option<Arc<preview::LivePreviewHandle>> {
-        self.live_preview.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        lock(&self.live_preview).clone()
     }
 
     pub fn live_preview_seq(&self) -> u64 {
@@ -293,6 +300,60 @@ async fn page_not_built() -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, axum::response::Html(body)).into_response()
 }
 
+/// Extract `host[:port]` from an Origin header (`http://host:port`).
+fn origin_authority(origin: &str) -> Option<&str> {
+    let rest = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://"))?;
+    let auth = rest.split('/').next().unwrap_or(rest);
+    (!auth.is_empty()).then_some(auth)
+}
+
+fn is_loopback(authority: &str) -> bool {
+    let host = if let Some(h) = authority.strip_prefix('[') {
+        h.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host.to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
+}
+
+/// Reject cross-site browser POSTs (CSRF via `no-cors` fetch, `<form>`, or
+/// `sendBeacon`) against the local service. Same-origin requests, local dev
+/// proxies (both Origin and Host loopback with JSON), and non-browser callers
+/// pass through.
+async fn csrf_guard(req: Request, next: Next) -> Response {
+    if req.uri().path().starts_with("/api/") && !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        let headers = req.headers();
+        if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+            if site != "same-origin" && site != "none" {
+                return error(StatusCode::FORBIDDEN, "cross-site request refused");
+            }
+        }
+        let origin = headers.get(ORIGIN).and_then(|v| v.to_str().ok());
+        if let Some(origin) = origin {
+            let host = headers.get(HOST).and_then(|v| v.to_str().ok()).unwrap_or("");
+            let Some(auth) = origin_authority(origin) else {
+                return error(StatusCode::FORBIDDEN, "invalid origin");
+            };
+            let same_host = !host.is_empty() && auth.eq_ignore_ascii_case(host);
+            let dev_loopback = is_loopback(auth) && is_loopback(host);
+            if !same_host && !dev_loopback {
+                return error(StatusCode::FORBIDDEN, "cross-origin request refused");
+            }
+        }
+        let ct = headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
+        // Reject non-JSON content types (text/plain, form-urlencoded, multipart)
+        // which bypass browser CORS preflight, and require JSON whenever Origin is set.
+        let bad_ct = match ct {
+            Some(v) => !v.to_ascii_lowercase().starts_with("application/json"),
+            None => origin.is_some(),
+        };
+        if bad_ct {
+            return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Content-Type must be application/json");
+        }
+    }
+    next.run(req).await
+}
+
 pub fn router(app: Arc<App>) -> Router {
     let static_dir = app.paths.static_dir();
     // Checked per request, so building the page while the service runs is
@@ -334,6 +395,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/telemetry/consent", post(files::api_telemetry_consent))
         .route("/api/telemetry/page", post(files::api_telemetry_page))
         .route("/api/telemetry/error", post(files::api_telemetry_error))
+        .layer(middleware::from_fn(csrf_guard))
         .fallback_service(files)
         .with_state(app)
 }

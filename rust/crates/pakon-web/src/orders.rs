@@ -81,14 +81,14 @@ impl Settings {
     fn load(&self) -> Map<String, Value> {
         let stamp = file_stamp(&self.path);
         {
-            let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let c = crate::lock(&self.cache);
             if c.loaded && c.stamp == stamp {
                 return c.data.clone();
             }
         }
         let data: Map<String, Value> =
             std::fs::read_to_string(&self.path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = crate::lock(&self.cache);
         c.loaded = true;
         c.stamp = stamp;
         c.data = data.clone();
@@ -102,7 +102,7 @@ impl Settings {
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(data).map_err(io)?).map_err(io)?;
         std::fs::rename(&tmp, &self.path).map_err(io)?;
-        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = crate::lock(&self.cache);
         c.loaded = true;
         c.stamp = file_stamp(&self.path);
         c.data = data.clone();
@@ -110,7 +110,7 @@ impl Settings {
     }
 
     fn guard(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.lock.lock().unwrap_or_else(|e| e.into_inner())
+        crate::lock(&self.lock)
     }
 
     fn work_dir_of(data: &Map<String, Value>) -> PathBuf {

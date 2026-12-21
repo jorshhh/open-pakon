@@ -242,7 +242,7 @@ async fn test_live_preview_endpoint(app: &std::sync::Arc<App>, router: &axum::Ro
     assert_eq!(resp.headers().get("content-type").and_then(|v| v.to_str().ok()), Some("image/jpeg"));
     assert_eq!(resp.headers().get("cache-control").and_then(|v| v.to_str().ok()), Some("no-store"));
     let body = resp.into_body().collect().await.unwrap().to_bytes();
-    assert!(body.len() > 3 && &body[..3] == &[0xFF, 0xD8, 0xFF], "expected JPEG SOI magic");
+    assert!(body.len() > 3 && body[..3] == [0xFF, 0xD8, 0xFF], "expected JPEG SOI magic");
 
     // 4. Clearing handle returns to 404
     app.clear_live_preview();
@@ -253,4 +253,101 @@ async fn test_live_preview_endpoint(app: &std::sync::Arc<App>, router: &axum::Ro
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn csrf_guard_and_details_status() {
+    let app = App::new(repo());
+    let router = pakon_web::router(app);
+
+    // /api/details with no roll open returns JSON 409 Conflict (not an SSE stream)
+    let (s, v) = call(&router, "POST", "/api/details", Some(json!({"film": "Portra 400"}))).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert_eq!(v, json!({"error": "No roll open"}));
+
+    // Cross-origin POST is refused
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/mkdir")
+                .header("host", "127.0.0.1:8000")
+                .header("origin", "https://evil.example")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"path":"/tmp","name":"x"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Cross-site Sec-Fetch-Site is refused
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/mkdir")
+                .header("host", "127.0.0.1:8000")
+                .header("sec-fetch-site", "cross-site")
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"path":"/tmp","name":"x"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Non-JSON Content-Type (CORS-safelisted text/plain) is refused
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/mkdir")
+                .header("host", "127.0.0.1:8000")
+                .header("content-type", "text/plain")
+                .body(Body::from(r#"{"path":"/tmp","name":"x"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // Same-origin JSON POST passes the guard (reaches handler -> 409 No roll open)
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/details")
+                .header("host", "127.0.0.1:8000")
+                .header("origin", "http://127.0.0.1:8000")
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    // Loopback dev-proxy JSON POST (Vite on :5173 -> pakon_web on :8000) passes the guard
+    let resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/details")
+                .header("host", "127.0.0.1:8000")
+                .header("origin", "http://localhost:5173")
+                .header("sec-fetch-site", "same-origin")
+                .header("content-type", "application/json")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
 }

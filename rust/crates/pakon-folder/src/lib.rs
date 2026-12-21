@@ -30,13 +30,7 @@ use pakon_image::framing::Format;
 use pakon_image::output::{self, Picture16};
 use pakon_image::fallback;
 use pakon_oem::sba;
-use pakon_roll::{Env, FilmKind, Meta, Npy, Progress};
-
-fn emit(p: Option<Progress>, step: &str, pct: f64) {
-    if let Some(p) = p {
-        p(step, (pct * 1000.0).round_ties_even() / 1000.0);
-    }
-}
+use pakon_roll::{emit_progress as emit, Env, FilmKind, Meta, Npy, Progress};
 
 fn write_npy<A: WriteNpyExt>(path: &Path, a: &A) -> Result<(), String> {
     let f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -138,18 +132,25 @@ fn decode(path: &Path) -> Result<(Array3<u16>, Source), String> {
     }
 }
 
-/// `path` is a Pakon's planar raw (its header and size, [`decode_planar`]); its samples are not read.
-pub fn is_planar(path: &Path) -> bool {
+/// Read and validate a Pakon planar raw's 16-byte header, returning `(width, height)`.
+fn read_planar_header(f: &mut std::fs::File) -> Result<Option<(usize, usize)>, std::io::Error> {
     use std::io::Read;
-    let Ok(mut f) = std::fs::File::open(path) else { return false };
-    let len = f.metadata().map_or(0, |m| m.len());
+    let len = f.metadata()?.len();
     let mut head = [0u8; 16];
     if len < 16 || f.read_exact(&mut head).is_err() {
-        return false;
+        return Ok(None);
     }
     let word = |k: usize| u32::from_le_bytes([head[4 * k], head[4 * k + 1], head[4 * k + 2], head[4 * k + 3]]) as u64;
     let (hs, w, h, bpp) = (word(0), word(1), word(2), word(3));
-    hs == 16 && bpp == 48 && w > 0 && h > 0 && w <= 20000 && h <= 20000 && len == 16 + w * h * 6
+    if hs != 16 || bpp != 48 || w == 0 || h == 0 || w > 20000 || h > 20000 || len != 16 + w * h * 6 {
+        return Ok(None);
+    }
+    Ok(Some((w as usize, h as usize)))
+}
+
+/// `path` is a Pakon's planar raw (its header and size, [`decode_planar`]); its samples are not read.
+pub fn is_planar(path: &Path) -> bool {
+    std::fs::File::open(path).ok().and_then(|mut f| read_planar_header(&mut f).ok().flatten()).is_some()
 }
 
 /// A Pakon's planar raw: a 16-byte header (u32 LE: header size 16, width, height, 48 bits per pixel), then the
@@ -161,17 +162,9 @@ pub fn decode_planar(path: &Path) -> Result<Option<Array3<u16>>, String> {
     use std::io::Read;
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     let mut f = std::fs::File::open(path).map_err(err)?;
-    let len = f.metadata().map_err(err)?.len();
-    let mut head = [0u8; 16];
-    if len < 16 || f.read_exact(&mut head).is_err() {
+    let Some((w, h)) = read_planar_header(&mut f).map_err(err)? else {
         return Ok(None);
-    }
-    let word = |k: usize| u32::from_le_bytes([head[4 * k], head[4 * k + 1], head[4 * k + 2], head[4 * k + 3]]) as u64;
-    let (hs, w, h, bpp) = (word(0), word(1), word(2), word(3));
-    if hs != 16 || bpp != 48 || w == 0 || h == 0 || w > 20000 || h > 20000 || len != 16 + w * h * 6 {
-        return Ok(None);
-    }
-    let (w, h) = (w as usize, h as usize);
+    };
     let black = pakon_image::RAW_BLACK;
     let mut out = Array3::<u16>::zeros((h, w, 3));
     // Stream each plane in row chunks instead of buffering all w*h*6 bytes up front (halves peak RAM).
@@ -1087,7 +1080,7 @@ mod tests {
         let a = Array3::from_shape_fn((h, w, 3), |(y, x, c)| {
             if x >= 1170 || (y >= 720 && (x % 150) < 60) {
                 light[c]
-            } else if y < 120 || y >= 680 {
+            } else if !(120..680).contains(&y) {
                 film[c]
             } else {
                 film[c] / 3 + ((x * 7 + y * 3) % 900) as u16 // the picture
@@ -1110,7 +1103,7 @@ mod tests {
         let a = Array3::from_shape_fn((h, w, 3), |(y, x, c)| {
             if x < 80 && (y % 100) < 50 {
                 light[c]
-            } else if x < 100 || x >= 1060 {
+            } else if !(100..1060).contains(&x) {
                 film[c]
             } else {
                 film[c] / 3 + ((x * 7 + y * 3) % 600) as u16 // the picture

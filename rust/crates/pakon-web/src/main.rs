@@ -1,29 +1,36 @@
-//! `pakon_web`: the web service without a window, as
-//! `uvicorn web.app:app --host 0.0.0.0 --port 8000` was.
+//! `pakon_web`: the web service without a window.
 //!
-//!     pakon_web [--host 0.0.0.0] [--port 8000]
+//!     pakon_web [--host 127.0.0.1] [--port 8000]
 //!
 //! Run from the repo (or set PAKON_ROOT to the folder that holds
-//! `web/static`). Ctrl-C ends a running scan as at the end of the roll and
-//! waits for the teardown before exiting.
+//! `web/static`). Pass `--host 0.0.0.0` explicitly to share on a network.
+//! Ctrl-C ends a running scan as at the end of the roll and waits for the
+//! teardown before exiting.
 
 use pakon_web::{paths, App};
 
-fn usage() -> ! {
-    eprintln!("usage: pakon_web [--host ADDR] [--port N]   (PAKON_ROOT: the folder with web/static)");
-    std::process::exit(2);
+const USAGE: &str = "usage: pakon_web [--host ADDR] [--port N]   (default 127.0.0.1:8000; PAKON_ROOT: the folder with web/static)";
+
+fn usage(code: i32) -> ! {
+    if code == 0 {
+        println!("{USAGE}");
+    } else {
+        eprintln!("{USAGE}");
+    }
+    std::process::exit(code);
 }
 
 #[tokio::main]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (mut host, mut port) = ("0.0.0.0".to_string(), 8000u16);
+    let (mut host, mut port) = ("127.0.0.1".to_string(), 8000u16);
     let mut i = 0;
     while i < args.len() {
         match (args[i].as_str(), args.get(i + 1)) {
+            ("-h" | "--help", _) => usage(0),
             ("--host", Some(v)) => host = v.clone(),
-            ("--port", Some(v)) => port = v.parse().unwrap_or_else(|_| usage()),
-            _ => usage(),
+            ("--port", Some(v)) => port = v.parse().unwrap_or_else(|_| usage(2)),
+            _ => usage(2),
         }
         i += 2;
     }

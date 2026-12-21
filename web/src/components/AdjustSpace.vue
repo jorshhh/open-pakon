@@ -170,23 +170,26 @@ async function openPreviews() {
   prepFailed.value = false;
   status.value = { busy: true, value: null, label: 'Preparing the previews', error: false };
   setBusy('adjust', true);
-  await postSSE('/api/adjust/open', {
-    centres: roll.crops.map(c => Math.round(c.c)),
-    widths: roll.crops.map(c => Math.round(c.w)),
-    color_engine: colorEngine.value,
-  }, ev => {
-    if (ev.type === 'progress') status.value = { busy: true, value: ev.pct, label: ev.step, error: false };
-    else if (ev.type === 'done') {
-      opened.value = key; openedBoxes.value = JSON.stringify(JSON.parse(key).b);
-      stamp.value = (ev.cached && stamps.get(key)) || Date.now();
-      stamps.set(key, stamp.value); status.value = { busy: false, value: null, label: '', error: false }; }
-    else if (ev.type === 'error') {
-      prepFailed.value = true;
-      status.value = { busy: false, value: null, label: ev.message ?? 'Could not prepare the previews', error: true };
-    }
-  });
-  preparing.value = false;
-  setBusy('adjust', false);
+  try {
+    await postSSE('/api/adjust/open', {
+      centres: roll.crops.map(c => Math.round(c.c)),
+      widths: roll.crops.map(c => Math.round(c.w)),
+      color_engine: colorEngine.value,
+    }, ev => {
+      if (ev.type === 'progress') status.value = { busy: true, value: ev.pct, label: ev.step, error: false };
+      else if (ev.type === 'done') {
+        opened.value = key; openedBoxes.value = JSON.stringify(JSON.parse(key).b);
+        stamp.value = (ev.cached && stamps.get(key)) || Date.now();
+        stamps.set(key, stamp.value); status.value = { busy: false, value: null, label: '', error: false }; }
+      else if (ev.type === 'error') {
+        prepFailed.value = true;
+        status.value = { busy: false, value: null, label: ev.message ?? 'Could not prepare the previews', error: true };
+      }
+    });
+  } finally {
+    preparing.value = false;
+    setBusy('adjust', false);
+  }
   // the boxes or colour engine changed while these were made
   if (shown.value && !status.value.error && prepKey() !== opened.value) openPreviews();
 }
@@ -348,22 +351,25 @@ async function exportFrames() {
   setBusy('adjust', true);
   status.value = { busy: true, value: 0, label: 'Exporting', error: false };
   resetExport();
-  await postSSE('/api/export_frames', {
-    centres: roll.crops.map(c => Math.round(c.c)),
-    widths: roll.crops.map(c => Math.round(c.w)),
-    edits: roll.crops.map(c => editJSON(c.e)),
-    ice: ice.value && iceOk.value,
-    sharpen: sharpen.value,
-    color_engine: colorEngine.value,
-  }, ev => {
-    if (ev.type === 'progress') status.value = { busy: true, value: ev.pct, label: ev.step, error: false };
-    else if (ev.type === 'done') {
-      status.value = { busy: true, value: 1, label: 'Done', error: false };
-      loadFrames().then(() => { status.value = { busy: false, value: null, label: '', error: false }; showSpace('export'); });
-    } else if (ev.type === 'error') status.value = { busy: false, value: null, label: ev.message ?? 'Export failed', error: true };
-  });
-  exporting.value = false;
-  setBusy('adjust', false);
+  try {
+    await postSSE('/api/export_frames', {
+      centres: roll.crops.map(c => Math.round(c.c)),
+      widths: roll.crops.map(c => Math.round(c.w)),
+      edits: roll.crops.map(c => editJSON(c.e)),
+      ice: ice.value && iceOk.value,
+      sharpen: sharpen.value,
+      color_engine: colorEngine.value,
+    }, ev => {
+      if (ev.type === 'progress') status.value = { busy: true, value: ev.pct, label: ev.step, error: false };
+      else if (ev.type === 'done') {
+        status.value = { busy: true, value: 1, label: 'Done', error: false };
+        loadFrames().then(() => { status.value = { busy: false, value: null, label: '', error: false }; showSpace('export'); });
+      } else if (ev.type === 'error') status.value = { busy: false, value: null, label: ev.message ?? 'Export failed', error: true };
+    });
+  } finally {
+    exporting.value = false;
+    setBusy('adjust', false);
+  }
 }
 
 const btnCls = 'grid size-11 shrink-0 cursor-pointer place-items-center border-2 border-ink bg-surface hover:bg-accent';

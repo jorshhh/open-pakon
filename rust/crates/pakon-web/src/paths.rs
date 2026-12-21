@@ -30,11 +30,7 @@ pub fn resolve(path: &Path) -> PathBuf {
 }
 
 /// `raw.with_name(raw.name + suffix)`: a file beside the raw.
-pub fn beside(raw: &Path, suffix: &str) -> PathBuf {
-    let mut s = raw.as_os_str().to_owned();
-    s.push(suffix);
-    s.into()
-}
+pub use pakon_sidecar::beside;
 
 #[derive(Debug, Clone)]
 pub struct Paths {
@@ -115,24 +111,6 @@ impl Paths {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expand_user_like_python() {
-        assert_eq!(expand_user("~"), home());
-        assert_eq!(expand_user("~/pakon"), home().join("pakon"));
-        assert_eq!(expand_user("/tmp/~x"), PathBuf::from("/tmp/~x"));
-        assert_eq!(expand_user("~other/x"), PathBuf::from("~other/x"));
-    }
-
-    #[test]
-    fn beside_appends_to_the_name() {
-        assert_eq!(beside(Path::new("/a/scan.raw"), ".film"), PathBuf::from("/a/scan.raw.film"));
-    }
-}
-
 /// A file's size in bytes, 0 when it can't be read.
 pub fn file_size(p: &Path) -> u64 {
     p.metadata().map(|m| m.len()).unwrap_or(0)
@@ -172,5 +150,23 @@ pub fn reveal(path: &Path) {
         spawn("explorer", &[select.as_ref()]);
     } else {
         open(path.parent().unwrap_or(path).as_os_str());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_user_like_python() {
+        assert_eq!(expand_user("~"), home());
+        assert_eq!(expand_user("~/pakon"), home().join("pakon"));
+        assert_eq!(expand_user("/tmp/~x"), PathBuf::from("/tmp/~x"));
+        assert_eq!(expand_user("~other/x"), PathBuf::from("~other/x"));
+    }
+
+    #[test]
+    fn beside_appends_to_the_name() {
+        assert_eq!(beside(Path::new("/a/scan.raw"), ".film"), PathBuf::from("/a/scan.raw.film"));
     }
 }

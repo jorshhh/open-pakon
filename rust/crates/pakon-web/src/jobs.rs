@@ -152,7 +152,7 @@ where
 {
     let (tx, resp) = sse::channel();
     tokio::task::spawn_blocking(move || {
-        let _one = app.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = crate::lock(&app.jobs);
         let t0 = Instant::now();
         let ptx = tx.clone();
         let progress = move |step: &str, pct: f64| {
@@ -204,7 +204,7 @@ pub async fn api_open(State(app): State<Arc<App>>, body: Bytes) -> Response {
             return error(StatusCode::BAD_REQUEST, format!("not a .raw file: {}", raw.display()));
         }
         if pakon_folder::is_planar(&raw) {
-            return error(StatusCode::BAD_REQUEST, "That is a planar RAW: open its folder with Open planar RAWs".to_string());
+            return error(StatusCode::BAD_REQUEST, "That is a planar RAW: open its folder with Open planar RAWs");
         }
     }
     let raw = resolve(&raw);
@@ -323,7 +323,7 @@ pub async fn api_autoframe(State(app): State<Arc<App>>, body: Bytes) -> Response
     };
     let (me, fmt) = (app.clone(), frame_format(&format));
     let found = tokio::task::spawn_blocking(move || {
-        let _one = me.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let _one = crate::lock(&me.jobs);
         pakon_roll::autoframe(&ribbon, film, fmt, &strips)
     })
     .await;
@@ -371,33 +371,10 @@ pub async fn api_engines(State(app): State<Arc<App>>, Query(q): Query<std::colle
 /// saturation in TLX units (`adjust_from_json`) and the turn and flips. Numbers may come as
 /// strings (a preview's query).
 pub(crate) fn frame_edit(v: &Value) -> (Option<Adjust>, Orient) {
-    let flag = |k: &str| match v.get(k) {
-        Some(Value::Bool(b)) => *b,
-        Some(Value::String(s)) => s == "1" || s == "true",
-        Some(Value::Number(n)) => n.as_i64() == Some(1),
-        _ => false,
-    };
-    let rotate = match v.get("rotate") {
-        Some(Value::Number(n)) => n.as_i64().unwrap_or(0),
-        Some(Value::String(s)) => s.trim().parse().unwrap_or(0),
-        _ => 0,
-    };
-    let orient = Orient { rotate: (rotate.div_euclid(90).rem_euclid(4) * 90) as i32, flip_h: flag("flip_h"), flip_v: flag("flip_v") };
-    (pakon_roll::adjust_from_json(v), orient)
+    (pakon_roll::adjust_from_json(v), Orient::from_json(v))
 }
 
-/// The roll's sharpening (`off`, `low`, `medium`, `high`) in TLX units.
-fn sharpen_amount(name: Option<&str>) -> i32 {
-    pakon_roll::SHARPEN_LEVELS.iter().find(|l| Some(l.0) == name).map_or(0, |l| l.1)
-}
-
-/// A frame's adjustments with the roll's sharpening.
-fn with_sharpen(adj: Option<Adjust>, amount: i32) -> Option<Adjust> {
-    if amount == 0 {
-        return adj;
-    }
-    Adjust { sharpness: amount, ..adj.unwrap_or_default() }.clean()
-}
+use pakon_roll::{sharpen_amount, with_sharpen};
 
 /// The boxes of a request body: centres and widths (full rows).
 fn boxes(f: &serde_json::Map<String, Value>) -> Option<(Vec<i64>, Option<Vec<usize>>)> {
@@ -430,29 +407,11 @@ fn export_request(
     ice: bool,
     color_engine: ColorEngine,
 ) -> ExportRequest {
-    let f32s = |v: [f64; 3]| v.map(|x| x as f32);
     ExportRequest {
-        ribbon: PathBuf::from(&meta.ribbon),
-        base: f32s(meta.base),
-        centres,
-        widths,
         // a planar roll's frames are laid as a scan's (pakon_folder::planar_roll)
-        rotate: 90,
-        frame_w: meta.frame_w,
-        rpd_balance: meta.rpd_balance.map(|b| b.map(f32s)),
-        roll_centres: Some(meta.centres.clone()),
-        film: meta.film,
-        flare: meta.flare.map(f32s),
         dx_film: raw.and_then(|r| pakon_roll::dx_for_raw(&app.paths.root, r)),
         ice,
-        sba_dpi: meta.sba_dpi.clone(),
-        scene_dmin: meta.scene_dmin,
-        adjustments: None,
-        orient: None,
-        color_engine,
-        black_point: false,
-        measure_inset: 0.0,
-        colour_lock: None,
+        ..ExportRequest::from_meta(meta, centres, widths, color_engine)
     }
 }
 
@@ -637,7 +596,7 @@ fn details_for_page(raw: &Path) -> Option<Value> {
 /// Keep Export's film, notes and dates in the roll's sidecar.
 pub async fn api_details(State(app): State<Arc<App>>, body: Bytes) -> Response {
     let f = fields(&body);
-    let Some(raw) = app.roll().scan_path.clone() else { return refuse("No roll open") };
+    let Some(raw) = app.roll().scan_path.clone() else { return error(StatusCode::CONFLICT, "No roll open") };
     let text = text_of;
     let boxes = export_boxes(&raw);
     // this export's frames, by where they sit
@@ -720,39 +679,52 @@ fn save_frames(env: &pakon_roll::Env, out: &Path, frames: &[FrameFiles], fmt: &s
         let sheet = pakon_roll::contact_sheet(env, frames)?.ok_or("no rendered frames")?;
         std::fs::create_dir_all(out).map_err(io)?;
         let path = out.join("contact_sheet.jpg");
-        std::fs::copy(&sheet, &path).map_err(io)?;
+        let part = out.join("contact_sheet.jpg.part");
+        if let Err(e) = std::fs::copy(&sheet, &part).and_then(|_| std::fs::rename(&part, &path)) {
+            let _ = std::fs::remove_file(&part);
+            return Err(e.to_string());
+        }
         progress("Saved", 1.0);
         return Ok(json!({"folder": out.to_string_lossy(), "file": path.to_string_lossy(), "count": 1, "what": "contact sheet"}));
     }
     let (sub, ext, what) = save_format_of(fmt).ok_or_else(|| format!("unknown format: {fmt}"))?;
     let folder = out.join(sub);
     std::fs::create_dir_all(&folder).map_err(io)?;
-    // an earlier save of this roll may have had more frames
-    for old in std::fs::read_dir(&folder).map_err(io)?.flatten() {
-        let name = old.file_name().to_string_lossy().into_owned();
-        if name.starts_with("frame_") && name.ends_with(&format!(".{ext}")) {
-            let _ = std::fs::remove_file(old.path());
-        }
-    }
     let n = frames.len();
+    let mut written = std::collections::HashSet::with_capacity(n);
     for (i, f) in frames.iter().enumerate() {
         progress(&format!("Saving frame {}/{n}", i + 1), i as f64 / n as f64);
-        let to = folder.join(format!("frame_{:02}.{ext}", f.index));
-        if fmt == "planar" {
+        let name = format!("frame_{:02}.{ext}", f.index);
+        let to = folder.join(&name);
+        let part = folder.join(format!("{name}.part"));
+        let res: Result<(), String> = if fmt == "planar" {
             let negative = pakon_image::output::read_tiff16_rgb(&f.raw_tiff)?;
-            pakon_image::output::write_planar_raw(&to, negative.view())?;
-            continue;
-        }
-        let from = match fmt {
-            "jpeg" => &f.jpg,
-            "tiff" => &f.tiff,
-            _ => &f.raw_tiff,
-        };
-        let pi = photo_info(info, f.index);
-        if pi.is_empty() || !matches!(fmt, "jpeg" | "tiff") {
-            std::fs::copy(from, to).map_err(io)?;
+            pakon_image::output::write_planar_raw(&part, negative.view())
         } else {
-            pakon_image::meta::copy_with_info(from, &to, &pi)?;
+            let from = match fmt {
+                "jpeg" => &f.jpg,
+                "tiff" => &f.tiff,
+                _ => &f.raw_tiff,
+            };
+            let pi = photo_info(info, f.index);
+            if pi.is_empty() || !matches!(fmt, "jpeg" | "tiff") {
+                std::fs::copy(from, &part).map(|_| ()).map_err(io)
+            } else {
+                pakon_image::meta::copy_with_info(from, &part, &pi)
+            }
+        };
+        if let Err(e) = res.and_then(|()| std::fs::rename(&part, &to).map_err(io)) {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+        written.insert(name);
+    }
+    // Remove leftover files from an earlier save that had more frames, only after all new frames succeed.
+    let suffix = format!(".{ext}");
+    for old in std::fs::read_dir(&folder).map_err(io)?.flatten() {
+        let name = old.file_name().to_string_lossy().into_owned();
+        if name.starts_with("frame_") && name.ends_with(&suffix) && !written.contains(&name) {
+            let _ = std::fs::remove_file(old.path());
         }
     }
     progress("Saved", 1.0);

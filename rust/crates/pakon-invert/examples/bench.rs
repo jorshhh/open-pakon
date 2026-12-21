@@ -17,7 +17,7 @@ extern "C" fn progress(step: *const c_char, pct: f64) {
 
 fn take(p: *mut c_char) -> String {
     let s = unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned();
-    pakon_invert::pf_free_string(p);
+    unsafe { pakon_invert::pf_free_string(p) };
     s
 }
 
@@ -142,7 +142,7 @@ fn main() {
             let mut len = 0usize;
             let p = pakon_invert::pf_scan_preview(i, 1600, &mut len);
             assert!(!p.is_null(), "{}", take(pakon_invert::pf_last_error()));
-            pakon_invert::pf_free_bytes(p, len);
+            unsafe { pakon_invert::pf_free_bytes(p, len) };
         }
         String::new()
     });
@@ -158,7 +158,7 @@ fn main() {
                 if i == 0 && px == 1000 {
                     std::fs::write(out.join("preview_0.jpg"), unsafe { std::slice::from_raw_parts(p, len) }).unwrap();
                 }
-                pakon_invert::pf_free_bytes(p, len);
+                unsafe { pakon_invert::pf_free_bytes(p, len) };
             }
         }
         String::new()

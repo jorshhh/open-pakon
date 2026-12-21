@@ -29,7 +29,7 @@ use crate::orders::Settings;
 use crate::paths::{env, home};
 
 const TIMEOUT: Duration = Duration::from_secs(8);
-const PAGES: [&str; 6] = ["home", "scan", "process", "frames", "export", "settings"];
+const PAGES: [&str; 7] = ["home", "scan", "process", "frames", "adjust", "export", "settings"];
 
 pub struct Telemetry {
     settings: Arc<Settings>,
@@ -168,7 +168,7 @@ impl Telemetry {
         if !self.allowed(kind) {
             return;
         }
-        let mut sender = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sender = crate::lock(&self.sender);
         let tx = sender.get_or_insert_with(|| {
             let (tx, rx) = sync_channel::<Value>(200);
             let endpoint = self.endpoint.clone();

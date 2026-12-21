@@ -81,6 +81,7 @@ const log = (s: string) => lines.value.push(s);
 // say what is wrong before a scan starts.
 function orderProblem(s: string): string {
   if (!s) return '';
+  if (Array.from(s).length > 64) return 'Longer than 64 characters';
   if (/[^\p{L}\p{N} ._-]/u.test(s)) return 'Use letters, digits, spaces, - _ .';
   if (s.startsWith('.') || s.endsWith('.')) return "Can't start or end with “.”";
   const stem = s.split('.')[0].trimEnd().toUpperCase();
@@ -112,45 +113,48 @@ async function scan(ignoreLamp = false) {
     max: Math.round(2200 * { 16: 1, 8: 0.5625, 4: 0.25 }[b] * (film.value === 'bw' ? 0.75 : 1)) };
   const wanted = order.custom;
   const scanFilm = film.value;
-  await postSSE('/api/scan', { film: scanFilm, base: b, strips: stripMode.value, ignore_lamp: ignoreLamp, order: wanted }, ev => {
-    if (ev.type === 'order') {
-      log(`Order ${ev.order}: ${ev.path}`);
-      scanningOrder.value = ev.order ?? '';
-      order.custom = '';
-      if (wanted && ev.order !== wanted) log(`Order ${wanted} already has a folder; this scan is ${ev.order}`);
-    } else if (ev.type === 'log') {
-      log(ev.message ?? '');
-    } else if (ev.type === 'feed') {
-      if (runStrips.value) nextStrip.value = 1;
-      else feed.value = ev.message ?? '';
-      log(ev.message ?? '');
-    } else if (ev.type === 'strip') {
-      onStrip(ev.strip, ev.state);
-    } else if (ev.type === 'progress') {
-      prog.value.value = ev.mb;
-      prog.value.label = `${ev.mb} MB`;
-      if (ev.preview) previewSrc.value = `/api/scan/live-preview?s=${ev.preview}`;
-      app.scanMsg = msg();
-    } else if (ev.type === 'done') {
-      prog.value.show = false;       // the message says it
-      app.scanMsg = msg(`Done · ${ev.mb} MB`, 'ok');
-      if (ev.path) {
-        showRaw(ev.path, ev.dx, ev.film || scanFilm);
-        showSpace('frames');
-        processRaw();
+  try {
+    await postSSE('/api/scan', { film: scanFilm, base: b, strips: stripMode.value, ignore_lamp: ignoreLamp, order: wanted }, ev => {
+      if (ev.type === 'order') {
+        log(`Order ${ev.order}: ${ev.path}`);
+        scanningOrder.value = ev.order ?? '';
+        order.custom = '';
+        if (wanted && ev.order !== wanted) log(`Order ${wanted} already has a folder; this scan is ${ev.order}`);
+      } else if (ev.type === 'log') {
+        log(ev.message ?? '');
+      } else if (ev.type === 'feed') {
+        if (runStrips.value) nextStrip.value = 1;
+        else feed.value = ev.message ?? '';
+        log(ev.message ?? '');
+      } else if (ev.type === 'strip') {
+        onStrip(ev.strip, ev.state);
+      } else if (ev.type === 'progress') {
+        prog.value.value = ev.mb;
+        prog.value.label = `${ev.mb} MB`;
+        if (ev.preview) previewSrc.value = `/api/scan/live-preview?s=${ev.preview}`;
+        app.scanMsg = msg();
+      } else if (ev.type === 'done') {
+        prog.value.show = false;       // the message says it
+        app.scanMsg = msg(`Done · ${ev.mb} MB`, 'ok');
+        if (ev.path) {
+          showRaw(ev.path, ev.dx, ev.film || scanFilm);
+          showSpace('frames');
+          processRaw();
+        }
+      } else if (ev.type === 'error') {
+        // a lamp failure is said once, in its banner
+        if (ev.lamp) { lampFailed.value = true; app.scanMsg = msg(); }
+        else app.scanMsg = msg(ev.message, 'err');
       }
-    } else if (ev.type === 'error') {
-      // a lamp failure is said once, in its banner
-      if (ev.lamp) { lampFailed.value = true; app.scanMsg = msg(); }
-      else app.scanMsg = msg(ev.message, 'err');
-    }
-  });
-  feed.value = '';
-  nextStrip.value = 0;
-  previewSrc.value = '';
-  scanning.value = false;
-  scanningOrder.value = '';
-  setBusy('scan', false);
+    });
+  } finally {
+    feed.value = '';
+    nextStrip.value = 0;
+    previewSrc.value = '';
+    scanning.value = false;
+    scanningOrder.value = '';
+    setBusy('scan', false);
+  }
 }
 
 // End the roll now: the last strip in strip mode, or a strip the
@@ -174,17 +178,20 @@ async function advance() {
   ejecting.value = true;
   app.scanMsg = msg('Advancing film…');
   lines.value = [];
-  await postSSE('/api/eject', {}, ev => {
-    if (ev.type === 'log') {
-      log(ev.message ?? '');
-      if (ev.message?.startsWith('eject:')) app.scanMsg = msg(ev.message.slice(7), 'ok');
-    } else if (ev.type === 'done') {
-      if (app.scanMsg.text === 'Advancing film…') app.scanMsg = msg('Transport stopped', 'ok');
-    } else if (ev.type === 'error') {
-      app.scanMsg = msg(ev.message, 'err');
-    }
-  });
-  ejecting.value = false;
+  try {
+    await postSSE('/api/eject', {}, ev => {
+      if (ev.type === 'log') {
+        log(ev.message ?? '');
+        if (ev.message?.startsWith('eject:')) app.scanMsg = msg(ev.message.slice(7), 'ok');
+      } else if (ev.type === 'done') {
+        if (app.scanMsg.text === 'Advancing film…') app.scanMsg = msg('Transport stopped', 'ok');
+      } else if (ev.type === 'error') {
+        app.scanMsg = msg(ev.message, 'err');
+      }
+    });
+  } finally {
+    ejecting.value = false;
+  }
 }
 
 const pencil = '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/>';
