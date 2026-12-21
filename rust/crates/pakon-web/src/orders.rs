@@ -52,9 +52,21 @@ pub fn custom_order(s: &str) -> Result<Option<String>, String> {
     Ok(Some(s.to_string()))
 }
 
+#[derive(Default)]
+struct SettingsCache {
+    loaded: bool,
+    stamp: Option<(Option<std::time::SystemTime>, u64)>,
+    data: Map<String, Value>,
+}
+
 pub struct Settings {
     path: PathBuf,
     lock: Mutex<()>,
+    cache: Mutex<SettingsCache>,
+}
+
+fn file_stamp(path: &Path) -> Option<(Option<std::time::SystemTime>, u64)> {
+    std::fs::metadata(path).ok().map(|m| (m.modified().ok(), m.len()))
 }
 
 fn io<E: std::fmt::Display>(e: E) -> String {
@@ -63,11 +75,24 @@ fn io<E: std::fmt::Display>(e: E) -> String {
 
 impl Settings {
     pub fn new(path: PathBuf) -> Settings {
-        Settings { path, lock: Mutex::new(()) }
+        Settings { path, lock: Mutex::new(()), cache: Mutex::new(SettingsCache::default()) }
     }
 
     fn load(&self) -> Map<String, Value> {
-        std::fs::read_to_string(&self.path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+        let stamp = file_stamp(&self.path);
+        {
+            let c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            if c.loaded && c.stamp == stamp {
+                return c.data.clone();
+            }
+        }
+        let data: Map<String, Value> =
+            std::fs::read_to_string(&self.path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.loaded = true;
+        c.stamp = stamp;
+        c.data = data.clone();
+        data
     }
 
     fn save(&self, data: &Map<String, Value>) -> Result<(), String> {
@@ -76,7 +101,12 @@ impl Settings {
         }
         let tmp = self.path.with_extension("tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(data).map_err(io)?).map_err(io)?;
-        std::fs::rename(&tmp, &self.path).map_err(io)
+        std::fs::rename(&tmp, &self.path).map_err(io)?;
+        let mut c = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        c.loaded = true;
+        c.stamp = file_stamp(&self.path);
+        c.data = data.clone();
+        Ok(())
     }
 
     fn guard(&self) -> std::sync::MutexGuard<'_, ()> {

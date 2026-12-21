@@ -17,7 +17,7 @@ use axum::Json;
 use pakon_proto::lightcal::Film;
 use pakon_proto::setup::Model;
 use pakon_scan::{replay, scan, session, transport, ScanError};
-use pakon_usb::device::{self, DevClass, Device, UsbError};
+use pakon_usb::device::{self, Device, UsbError};
 use regex::Regex;
 use serde_json::{json, Value};
 
@@ -105,14 +105,30 @@ fn plain(line: &str) -> String {
     line.to_string()
 }
 
+/// ("warm" | "cold" | "disconnected" | "unknown", why it is unknown, and the
+/// single warm device when exactly one is present) from a single USB listing.
+pub(crate) fn scanner_probe() -> (&'static str, Option<String>, Option<device::DevInfo>) {
+    match device::list() {
+        Ok(all) => {
+            let warm: Vec<device::DevInfo> = all.iter().filter(|d| device::is_warm_id(d.vid, d.pid)).cloned().collect();
+            if !warm.is_empty() {
+                let single = <[device::DevInfo; 1]>::try_from(warm).ok().map(|[d]| d);
+                ("warm", None, single)
+            } else if all.iter().any(|d| d.vid == device::VID && d.pid == device::COLD_PID) {
+                ("cold", None, None)
+            } else {
+                ("disconnected", None, None)
+            }
+        }
+        Err(UsbError::NoDevice) => ("disconnected", None, None),
+        Err(e) => ("unknown", Some(format!("USB detection failed: {e}")), None),
+    }
+}
+
 /// ("warm" | "cold" | "disconnected" | "unknown", why it is unknown).
 pub(crate) fn scanner_state() -> (&'static str, Option<String>) {
-    match device::find() {
-        Ok(DevClass::Warm) => ("warm", None),
-        Ok(DevClass::Cold) => ("cold", None),
-        Err(UsbError::NoDevice) => ("disconnected", None),
-        Err(e) => ("unknown", Some(format!("USB detection failed: {e}"))),
-    }
+    let (state, err, _) = scanner_probe();
+    (state, err)
 }
 
 /// The live preview of the scan running, cleared when the scan ends.

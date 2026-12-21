@@ -13,7 +13,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 
 use crate::paths::{self, expand_user, file_size, home, resolve};
-use crate::scanner::scanner_state;
+use crate::scanner::{scanner_probe, scanner_state};
 use crate::{error, fields, missing, update, App};
 
 /// On Windows, the level above the drive roots: the drives, to browse to
@@ -21,11 +21,35 @@ use crate::{error, fields, missing, update, App};
 const DRIVES: &str = "This PC";
 
 pub async fn api_status(State(app): State<Arc<App>>) -> Response {
-    let (state, state_error) = tokio::task::spawn_blocking(scanner_state).await.unwrap_or(("unknown", None));
-    let scan_path = app.roll().scan_path.clone();
-    let (frame_count, processing) = {
-        let roll = app.roll();
-        (roll.frames.len(), roll.processing)
+    let me = app.clone();
+    // Run the single USB probe and status filesystem checks together off the async runtime.
+    let polled = tokio::task::spawn_blocking(move || {
+        let (state, state_error, warm) = scanner_probe();
+        let foreign_firmware = if state == "warm" { me.loads.foreign_for(warm.as_ref()) } else { None };
+        let work_dir = me.settings.work_dir().to_string_lossy().into_owned();
+        let next_order = me.settings.next_order();
+        let eeprom = me.eeprom_dir().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()));
+        let firmware_hex = me.paths.fw_hex_available();
+        let telemetry = me.telemetry.consent();
+        let logs = log_dir().is_some() && reveal_label().is_some();
+        let (scan_file, scan_bytes, frame_count, processing) = {
+            let roll = me.roll();
+            let scan_path = roll.scan_path.clone();
+            let frame_count = roll.frames.len();
+            let processing = roll.processing;
+            drop(roll);
+            (
+                scan_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
+                scan_path.as_deref().map_or(0, file_size),
+                frame_count,
+                processing,
+            )
+        };
+        (state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, logs, scan_file, scan_bytes, frame_count, processing)
+    })
+    .await;
+    let Ok((state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, logs, scan_file, scan_bytes, frame_count, processing)) = polled else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "status check failed");
     };
     let update = app.update_status();
     if let Some(latest) = update.as_ref().and_then(|u| u["latest"].as_str()) {
@@ -37,22 +61,22 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
     Json(json!({
         "state": state,
         "state_error": state_error,
-        "scan_file": scan_path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned()),
-        "scan_bytes": scan_path.as_deref().map_or(0, file_size),
-        "work_dir": app.settings.work_dir().to_string_lossy(),
-        "next_order": app.settings.next_order(),
+        "scan_file": scan_file,
+        "scan_bytes": scan_bytes,
+        "work_dir": work_dir,
+        "next_order": next_order,
         "frame_count": frame_count,
         "processing": processing,
-        "eeprom": app.eeprom_dir().and_then(|d| d.file_name().map(|n| n.to_string_lossy().into_owned())),
+        "eeprom": eeprom,
         "eeprom_unit": app.eeprom.status(),
-        "firmware_hex": app.paths.fw_hex_available(),
+        "firmware_hex": firmware_hex,
         "update": update,                       // a newer release, or null
-        "telemetry": app.telemetry.consent(),
+        "telemetry": telemetry,
         "version": update::current(),           // the app's, null from a checkout
         "native_picker": app.picker().is_some(), // /api/pick shows the system's dialog
-        "logs": log_dir().is_some() && reveal_label().is_some(), // Settings › Show log
+        "logs": logs,                           // Settings › Show log
         // a warm scanner Pakon did not start (TLX, PakonScan, another computer)
-        "foreign_firmware": if state == "warm" { app.loads.foreign() } else { None },
+        "foreign_firmware": foreign_firmware,
     }))
     .into_response()
 }
