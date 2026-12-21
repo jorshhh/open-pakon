@@ -351,8 +351,6 @@ fn stub(uc: &mut Unicorn<State>, addr: u32) {
 pub struct Dice {
     uc: Uc,
     handle: u32,
-    /// Reusable host planar buffer for packing RGB+IR and reading back cleaned RGB.
-    planes: Vec<u16>,
 }
 
 /// Defect counts DMLDICEDefectCount reports.
@@ -414,7 +412,7 @@ impl Dice {
         uc.add_code_hook(STUB_BASE as u64, (STUB_BASE + STUB_SPAN - 1) as u64, |uc, addr, _| stub(uc, addr as u32))
             .map_err(uc_err)?;
 
-        let mut d = Dice { uc, handle: 0, planes: Vec::new() };
+        let mut d = Dice { uc, handle: 0 };
         if d.call(F_DLLMAIN, &[pe.image_base, 1, 0])? == 0 {
             return Err("DMLDICELib DllMain failed".into());
         }
@@ -434,17 +432,17 @@ impl Dice {
         &self.uc.get_data().out
     }
 
-    /// Run `DMLDICEProcess` on `self.planes` (`4 * h * w` u16s: R, G, B, IR planes) and read the
-    /// cleaned 3 RGB planes back into `self.planes[..3 * h * w]`.
-    fn run_planes(&mut self, h: usize, w: usize, negative: bool, count_defects: bool) -> Result<Counts, String> {
+    /// Run `DMLDICEProcess` on `planes` (`4 * h * w` u16s: R, G, B, IR planes) and read the
+    /// cleaned 3 RGB planes back into `planes[..3 * h * w]`.
+    fn run_planes(&mut self, planes: &mut [u16], h: usize, w: usize, negative: bool, count_defects: bool) -> Result<Counts, String> {
         let plane = h * w;
-        debug_assert_eq!(self.planes.len(), 4 * plane);
+        debug_assert_eq!(planes.len(), 4 * plane);
         let n = (8 * plane) as u32;
         let buf = {
             #[cfg(target_endian = "little")]
-            let bytes = unsafe { std::slice::from_raw_parts(self.planes.as_ptr().cast::<u8>(), 8 * plane) };
+            let bytes = unsafe { std::slice::from_raw_parts(planes.as_ptr().cast::<u8>(), 8 * plane) };
             #[cfg(not(target_endian = "little"))]
-            let bytes_owned: Vec<u8> = self.planes.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let bytes_owned: Vec<u8> = planes.iter().flat_map(|v| v.to_le_bytes()).collect();
             #[cfg(not(target_endian = "little"))]
             let bytes = bytes_owned.as_slice();
             alloc(&mut self.uc, n, Some(bytes))?
@@ -472,13 +470,13 @@ impl Dice {
         };
         #[cfg(target_endian = "little")]
         {
-            let dst = unsafe { std::slice::from_raw_parts_mut(self.planes.as_mut_ptr().cast::<u8>(), 6 * plane) };
+            let dst = unsafe { std::slice::from_raw_parts_mut(planes.as_mut_ptr().cast::<u8>(), 6 * plane) };
             self.uc.mem_read(buf as u64, dst).map_err(uc_err)?;
         }
         #[cfg(not(target_endian = "little"))]
         {
             let raw = self.uc.mem_read_as_vec(buf as u64, 6 * plane).map_err(uc_err)?;
-            for (o, b) in self.planes[..3 * plane].iter_mut().zip(raw.chunks_exact(2)) {
+            for (o, b) in planes[..3 * plane].iter_mut().zip(raw.chunks_exact(2)) {
                 *o = u16::from_le_bytes([b[0], b[1]]);
             }
         }
@@ -491,32 +489,34 @@ impl Dice {
     pub fn process(&mut self, rgb14: ArrayView3<u16>, ir14: ArrayView2<u16>, negative: bool) -> Result<(Array3<u16>, Counts), String> {
         let (h, w) = ir14.dim();
         let plane = h * w;
-        self.planes.resize(4 * plane, 0);
-        let (p0, rest) = self.planes.split_at_mut(plane);
-        let (p1, rest) = rest.split_at_mut(plane);
-        let (p2, p3) = rest.split_at_mut(plane);
-        if let Some(sl) = rgb14.as_slice() {
-            for (i, px) in sl.chunks_exact(3).enumerate() {
-                p0[i] = px[0];
-                p1[i] = px[1];
-                p2[i] = px[2];
+        let mut planes = vec![0u16; 4 * plane];
+        {
+            let (p0, rest) = planes.split_at_mut(plane);
+            let (p1, rest) = rest.split_at_mut(plane);
+            let (p2, p3) = rest.split_at_mut(plane);
+            if let Some(sl) = rgb14.as_slice() {
+                for (i, px) in sl.chunks_exact(3).enumerate() {
+                    p0[i] = px[0];
+                    p1[i] = px[1];
+                    p2[i] = px[2];
+                }
+            } else {
+                for (i, px) in rgb14.lanes(Axis(2)).into_iter().enumerate() {
+                    p0[i] = px[0];
+                    p1[i] = px[1];
+                    p2[i] = px[2];
+                }
             }
-        } else {
-            for (i, px) in rgb14.lanes(Axis(2)).into_iter().enumerate() {
-                p0[i] = px[0];
-                p1[i] = px[1];
-                p2[i] = px[2];
+            if let Some(sl) = ir14.as_slice() {
+                p3.copy_from_slice(sl);
+            } else {
+                for (o, &v) in p3.iter_mut().zip(ir14.iter()) {
+                    *o = v;
+                }
             }
         }
-        if let Some(sl) = ir14.as_slice() {
-            p3.copy_from_slice(sl);
-        } else {
-            for (o, &v) in p3.iter_mut().zip(ir14.iter()) {
-                *o = v;
-            }
-        }
-        let n_counts = self.run_planes(h, w, negative, true)?;
-        let (p0, rest) = self.planes.split_at(plane);
+        let n_counts = self.run_planes(&mut planes, h, w, negative, true)?;
+        let (p0, rest) = planes.split_at(plane);
         let (p1, rest) = rest.split_at(plane);
         let p2 = &rest[..plane];
         let mut out_vec = vec![0u16; 3 * plane];
@@ -548,9 +548,9 @@ pub fn from14(v: u16) -> u16 {
 pub fn clean_frame(dice: &mut Dice, raw: ArrayView3<u16>, ir: ArrayView2<u16>, negative: bool) -> Result<(Array3<u16>, Array2<bool>), String> {
     let (h, w) = ir.dim();
     let plane = h * w;
-    dice.planes.resize(4 * plane, 0);
+    let mut planes = vec![0u16; 4 * plane];
     {
-        let (p0, rest) = dice.planes.split_at_mut(plane);
+        let (p0, rest) = planes.split_at_mut(plane);
         let (p1, rest) = rest.split_at_mut(plane);
         let (p2, p3) = rest.split_at_mut(plane);
         if let Some(sl) = raw.as_slice() {
@@ -576,8 +576,8 @@ pub fn clean_frame(dice: &mut Dice, raw: ArrayView3<u16>, ir: ArrayView2<u16>, n
             }
         }
     }
-    let _ = dice.run_planes(h, w, negative, false)?;
-    let (p0, rest) = dice.planes.split_at(plane);
+    let _ = dice.run_planes(&mut planes, h, w, negative, false)?;
+    let (p0, rest) = planes.split_at(plane);
     let (p1, rest) = rest.split_at(plane);
     let p2 = &rest[..plane];
     let mut out_vec = vec![0u16; 3 * plane];

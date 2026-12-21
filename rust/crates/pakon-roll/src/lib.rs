@@ -1873,26 +1873,11 @@ pub fn export_frames_with<T: Send>(
     let what = if ir_rib.is_some() { " (removing dust)" } else { "" };
     emit(progress, &format!("Exporting {n} frames{what}"), 0.0);
     let done = std::sync::atomic::AtomicUsize::new(0);
-    let results: Vec<Result<T, String>> = if use_dice {
-        // Dedicated pool dropped on return so all thread-local `Dice` VMs and their memory are
-        // released back to the OS immediately once export finishes.
-        let pool = rayon::ThreadPoolBuilder::new().num_threads(workers).build().map_err(|e| e.to_string())?;
-        pool.install(|| {
-            use rayon::prelude::*;
-            (0..n)
-                .into_par_iter()
-                .map(|i| {
-                    let r = render(i);
-                    let d = done.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    emit(progress, &format!("Exported frame {d}/{n}{what}"), d as f64 / n.max(1) as f64);
-                    r
-                })
-                .collect()
-        })
-    } else {
-        // Without DICE, inner image ops already saturate the global Rayon pool; cap concurrent
-        // in-flight frames to 2..=4 (overlapping CPU + disk I/O) to avoid holding 14 full-res working sets.
-        let in_flight = workers.min(4).max(1);
+    let results: Vec<Result<T, String>> = {
+        // Scoped worker threads guarantee every thread (and its thread-local `Dice` VM when ICE is on)
+        // is synchronously joined and freed back to the OS before `export_frames_with` returns.
+        // Without DICE, inner image ops already use Rayon, so cap in-flight frames to <= 4 to limit RAM.
+        let in_flight = if use_dice { workers } else { workers.min(4) }.max(1);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let slots: Vec<Mutex<Option<Result<T, String>>>> = (0..n).map(|_| Mutex::new(None)).collect();
         std::thread::scope(|s| {
