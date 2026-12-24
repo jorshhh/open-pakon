@@ -1608,6 +1608,31 @@ fn cached<K: std::hash::Hash + Eq + Copy, V: Clone, E>(cache: &Mutex<Lru<K, V>>,
     Ok(v)
 }
 
+/// [`cached`], but `compute`'s value is kept only while `current` is still at `epoch`: one started before
+/// the cache was cleared for a new setting is not written back into it.
+fn cached_epoch<K: std::hash::Hash + Eq + Copy, V: Clone, E>(
+    cache: &Mutex<Lru<K, V>>,
+    busy: &InFlight<K>,
+    current: &std::sync::atomic::AtomicU64,
+    epoch: u64,
+    k: K,
+    compute: impl FnOnce() -> Result<V, E>,
+) -> Result<V, E> {
+    if let Some(v) = lock(cache).get(&k) {
+        return Ok(v);
+    }
+    let _claim = busy.claim(k);
+    if let Some(v) = lock(cache).get(&k) {
+        return Ok(v);
+    }
+    let v = compute()?;
+    let mut kept = lock(cache);
+    if current.load(std::sync::atomic::Ordering::SeqCst) == epoch {
+        kept.insert(k, v.clone());
+    }
+    Ok(v)
+}
+
 impl Renderer {
     /// `crops`: the frames to render; the scene balance weighs them against
     /// `roll` (the prescan's frames).
@@ -2048,6 +2073,9 @@ pub struct Previewer {
     /// and KCDFS shift: the slow part, and the ribbon read), for the last [`fields_kept`] frames.
     fields: Mutex<Lru<usize, Option<Field>>>,
     fields_busy: InFlight<usize>,
+    /// Counts the [`Previewer::set_colour_lock`] changes: `fields` and `decisions` keep only what was
+    /// computed under the current one.
+    colour_epoch: std::sync::atomic::AtomicU64,
 }
 
 /// The previews of `req`'s frames.
@@ -2080,6 +2108,7 @@ pub fn previewer(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> 
         decisions_busy: InFlight::new(),
         fields: Mutex::new(Lru::new(if env.low_memory { 1 } else { fields_kept(total_ram()) })),
         fields_busy: InFlight::new(),
+        colour_epoch: std::sync::atomic::AtomicU64::new(0),
     })
 }
 
@@ -2100,9 +2129,12 @@ impl Previewer {
     /// Render every frame with the roll's colour balance ([`ExportRequest::colour_lock`]) or each with its own.
     /// What was kept from the other setting is dropped.
     pub fn set_colour_lock(&self, on: bool) {
+        let mut fields = lock(&self.fields);
+        let mut decisions = lock(&self.decisions);
         if self.renderer.colour_locked.swap(on, std::sync::atomic::Ordering::SeqCst) != on {
-            lock(&self.fields).clear();
-            lock(&self.decisions).clear();
+            self.colour_epoch.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            fields.clear();
+            decisions.clear();
         }
     }
 
@@ -2149,16 +2181,17 @@ impl Previewer {
         let key = (i, adj.copied().unwrap_or_default());
         // A decision is ~160 bytes: keep many, and drop the least recently used first (a settled frame stays
         // while drag steps age out). The main pane and the filmstrip ask for the same key at once: one computes.
-        cached(&self.decisions, &self.decisions_busy, key, || {
-            let Some(base) = self.field_for(i)? else { return Ok(None) };
+        let epoch = self.colour_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        cached_epoch(&self.decisions, &self.decisions_busy, &self.colour_epoch, epoch, key, || {
+            let Some(base) = self.field_for(i, epoch)? else { return Ok(None) };
             Ok(self.renderer.decisions_from(&base, adj))
         })
     }
 
     /// Frame `i`'s full-resolution PSI 2.4 RPD field with no adjustment, which [`Previewer::decisions_for`]
     /// shifts by the sliders' offsets: read from the ribbon once per frame (while kept).
-    fn field_for(&self, i: usize) -> Result<Option<Field>, String> {
-        cached(&self.fields, &self.fields_busy, i, || {
+    fn field_for(&self, i: usize, epoch: u64) -> Result<Option<Field>, String> {
+        cached_epoch(&self.fields, &self.fields_busy, &self.colour_epoch, epoch, i, || {
             let (a, b) = self.rows[i];
             let npy = Npy::open(&self.ribbon)?;
             let rgb = npy.view3()?;
@@ -2296,6 +2329,45 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cached_epoch_rejects_stale_insert_after_epoch_bump() {
+        use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+        use std::sync::mpsc;
+
+        let cache = Mutex::new(Lru::new(4));
+        let busy = InFlight::new();
+        let epoch = AtomicU64::new(0);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel();
+
+        let (cache, busy, epoch) = (&cache, &busy, &epoch);
+        std::thread::scope(|s| {
+            let e0 = epoch.load(SeqCst);
+            let h = s.spawn(move || {
+                cached_epoch(cache, busy, epoch, e0, 1usize, || {
+                    started_tx.send(()).unwrap();
+                    go_rx.recv().unwrap();
+                    Ok::<_, String>("stale")
+                })
+            });
+            started_rx.recv().unwrap();
+            // Simulate set_colour_lock bumping the epoch and clearing cache while compute is in flight
+            {
+                let mut g = lock(cache);
+                epoch.fetch_add(1, SeqCst);
+                g.clear();
+            }
+            go_tx.send(()).unwrap();
+            assert_eq!(h.join().unwrap(), Ok("stale"));
+        });
+        assert!(lock(cache).get(&1usize).is_none(), "stale computation must not poison cache");
+
+        // Fresh epoch computes and caches normally
+        let e1 = epoch.load(SeqCst);
+        assert_eq!(cached_epoch(cache, busy, epoch, e1, 1usize, || Ok::<_, String>("fresh")), Ok("fresh"));
+        assert_eq!(lock(cache).get(&1usize), Some("fresh"));
+    }
+
     /// A PSI 2.4 renderer on made-up OEM data (a curved matrix, SCP LUTs, per-frame KCDFS shifts), enough
     /// to run its field and decisions.
     pub(crate) fn psi24_test_renderer(frames: usize) -> Renderer {
@@ -2374,6 +2446,7 @@ mod tests {
             decisions_busy: InFlight::new(),
             fields: Mutex::new(Lru::new(2)),
             fields_busy: InFlight::new(),
+            colour_epoch: std::sync::atomic::AtomicU64::new(0),
         };
         let adjs = [
             None,
