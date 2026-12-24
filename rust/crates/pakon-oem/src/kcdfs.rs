@@ -650,7 +650,8 @@ impl Kcdfs {
 
         // createAlgData(image, &alg_ptr, 0, 0, out_stats, G_GEOMETRY, G_SETUP_REC, dmin_b, zero_dmin, 0, info[1], G_MINDMIN)
         // Matching exact push order at 10001a1c..10001a9b (dmin_a is NOT passed here; it is read untouched by _sbaCalcDens).
-        let out_stats = e.alloc(16, None)?;
+        // Eight channels of minimum, maximum and mean (shorts), sum of squares and variance (floats).
+        let out_stats = e.alloc(0x70, None)?;
         check(
             e.call(
                 F_CREATE_ALG,
@@ -1096,5 +1097,33 @@ mod tests {
             }
             assert!(ours.iter().any(|lut| lut.iter().enumerate().any(|(i, &v)| v as usize != i)), "{p:?}: identity");
         }
+    }
+
+    /// A frame that is not one of the roll's prepared slots (here: a second copy) goes through `step1` after
+    /// them, and balances as it does in the roll.
+    #[test]
+    fn a_frame_balances_the_same_outside_the_roll() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let dll = default_dll(&root);
+        if !dll.is_file() {
+            eprintln!("skipped: no OEM DLL");
+            return;
+        }
+        let frame = |f: usize| {
+            let f = f as f32;
+            Array3::from_shape_fn((sba::KCDFS_H, sba::KCDFS_W, 3), |(y, x, c)| {
+                let (y, x) = (y as f32 / 250.0, x as f32 / 375.0);
+                let waves = 400.0 * (x * 5.0 + f).sin() * (y * 4.0 + f * 0.3).cos() + 150.0 * (x * 41.0 + f).sin() * (y * 37.0).cos();
+                let scene = 650.0 + f * 7.0 + waves + [120.0, 0.0, 90.0][c] * (x * 9.0 + f * 1.7).sin();
+                ([350.0, 750.0, 1000.0][c] + scene.max(0.0)) as i16
+            })
+        };
+        let roll: Vec<_> = (30..42).map(frame).collect();
+        let twice: Vec<_> = roll.iter().chain(&roll).cloned().collect();
+        let new = || Kcdfs::new(&dll, &kcdfs_dir(&root), [0, 0, 0]).unwrap();
+        let want = new().balance_roll(&roll, [350, 750, 1000], true, false).unwrap().shifts;
+        let got = new().balance_frames(&twice, Some(&roll), [350, 750, 1000], true, false).unwrap().shifts;
+        assert_eq!(got[..12], want, "the roll's slots");
+        assert_eq!(got[12..], want, "prepared again");
     }
 }
