@@ -1,5 +1,5 @@
 //! Gated: renders the PakonX PSI 2.4 reference strip (real `PakonIMAu.dll`
-//! output) and checks the mean absolute error. Set `PAKON_PSI24_REF` to the
+//! output) and checks that the pictures are identical, sample for sample. Set `PAKON_PSI24_REF` to the
 //! reference's `1.look` folder (needs `psiNN.raw`, `scp_lut.u16`,
 //! `lookNN.rgb`); skipped otherwise.
 //!
@@ -9,8 +9,12 @@
 use pakon_image::{ebp::Gamma, psi24};
 
 const SH: [[f32; 3]; 4] = [[714.0, 312.0, -101.0], [562.0, 162.0, -236.0], [796.0, 405.0, 3.0], [810.0, 434.0, 45.0]];
-// Measured with the DLL's own CMM grid + EBP: at most 0.01 (mean over R, G, B, 8-bit levels), plus a margin.
-const MAX_MAE: [f64; 4] = [0.02; 4];
+
+/// Samples of the finished 8-bit picture that differ from the DLL's planar one.
+fn differing(out: &ndarray::Array3<u16>, real: &[u8], w: usize, h: usize) -> usize {
+    assert_eq!(real.len(), 3 * w * h);
+    out.indexed_iter().filter(|&((y, x, c), &v)| ((v as u32 + 128) / 257) as u8 != real[c * w * h + y * w + x]).count()
+}
 
 fn u16s(p: &str) -> Vec<u16> {
     std::fs::read(p).unwrap().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
@@ -29,16 +33,7 @@ fn reference_frames_match_the_real_dll() {
             .collect();
         let (out, _) = psi24::render(&rpd, Gamma::Auto { cap: psi24::GAMMA_CAP });
         let real = std::fs::read(format!("{dir}/look0{f}.rgb")).unwrap();
-        let mut sum = 0f64;
-        for y in 0..h {
-            for x in 0..w {
-                for c in 0..3 {
-                    sum += (((out[(y, x, c)] as u32 + 128) / 257) as f64 - real[c * w * h + y * w + x] as f64).abs();
-                }
-            }
-        }
-        let mae = sum / (3 * w * h) as f64;
-        assert!(mae < MAX_MAE[f - 1], "frame {f}: MAE {mae}");
+        assert_eq!(differing(&out, &real, w, h), 0, "frame {f}: samples that differ from the DLL's picture");
     }
 }
 
@@ -67,10 +62,8 @@ fn film_frames_match_the_real_dll() {
         assert_eq!(wrong, 0, "frame {f}: samples that differ from the DLL's CMM output");
         let (out, _) = psi24::render(&rpd, Gamma::Auto { cap: psi24::GAMMA_CAP });
         let real = std::fs::read(format!("{base}_look.rgb")).unwrap();
-        let sum: f64 = out.indexed_iter().map(|((y, x, c), &v)| (((v as u32 + 128) / 257) as f64 - real[c * w * h + y * w + x] as f64).abs()).sum();
-        let mae = sum / (3 * w * h) as f64;
-        println!("frame {f}: MAE {mae:.3}");
-        assert!(mae < 0.02, "frame {f}: MAE {mae}");
+        assert_eq!(differing(&out, &real, w, h), 0, "frame {f}: samples that differ from the DLL's picture");
+        println!("frame {f}: identical");
         frames += 1;
     }
     assert!(frames > 0, "no frames with stage dumps in {dir}");

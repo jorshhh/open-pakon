@@ -514,13 +514,14 @@ mod tests {
 
     /// Guards refactors: the exact and HQ outputs of the synthetic fields, bit for bit. A deliberate change of
     /// the maths has to update these values (and say why). Last change: the DLL's own CMM grid and arithmetic
-    /// instead of a 65^3 sampling of it, and its rounding of Gamma's chroma term.
+    /// instead of a 65^3 sampling of it, its rounding in EBP and
+    /// the edges of its Noise Filter.
     #[test]
     fn golden_hashes_of_synthetic_fields() {
         const GOLDEN: [(u64, u64); 3] = [
-            (0xc0f2d2d64304478e, 0x3abb68e65d9a5409),
-            (0xfe1948d7f03e5d86, 0xe3e93774bb7f69cd),
-            (0x720736a1dbf19cf6, 0xe9f4c7c9d5ecbcb6),
+            (0x3670ea04e6772354, 0xcfe502370339934d),
+            (0xc858386a18a65dfe, 0x09c89c9784fff262),
+            (0x9aeaec87c5a1947c, 0xd1a3426bb110cd7e),
         ];
         let mut got = vec![];
         for kind in 0..3 {

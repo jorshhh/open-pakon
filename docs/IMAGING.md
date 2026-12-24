@@ -1209,10 +1209,14 @@ Gamma struct after build: `+0x50` = g1, `+0x58` = g2, `+0x60` = exponent used, `
 helper `psi24::GAMMA_CAP = 2.0` (the DLL's own clamp) caps the estimate for low-resolution previews (the edge statistic depends on
 resolution); the verification tools use an uncapped estimate.
 
+The `0.5` that Gain and Offset, the Noise Filter and Black Print add before truncating is really `0.50000000001` in the DLL
+(`HALF`). It decides exact halves: `106 * 255 / 212 = 127.5` goes to 128 although its f64 value is just below, and the
+Noise Filter's `-1.5 + half` truncates to 0, not to -1.
+
 #### Noise Filter (`ImaEBPNoiseFilterOp<uchar>`, exec `0x1016c830`, vtable `0x10284a04`)
 
 Attributes `+0xc4 = 20.0`, `+0xc8 = 2.0`, `+0xcc = 10.0`. Image-adaptive:
-1. Noise estimate `nv` (float at struct `+0xe4`): `sum((d*d + 32) >> 6) / (n*64 - 64)` over the interior, with
+1. Noise estimate `nv` (float at struct `+0xe4`): `sum((d*d + 32) >> 6) / (n*64 - 64)` over all `n` pixels with the edges replicated, with
    `d = 8c - sum of the 8 neighbours` (3x3 Laplacian) of `R - B`.
 2. `Y = (R + G + B) / 3`. If `nv > 0.25`, `Y` is blurred with `[1 1 1; 1 8 1; 1 1 1] >> 4` (truncating, edges replicated).
 3. Detail `hp3 = Y - lp3(Y) + 128`, `hp5 = Y - lp5(Y) + 128` (byte). `lp5` is `[1 4 6 4 1] >> 4` per axis. `lp3` is
@@ -1226,8 +1230,10 @@ Attributes `+0xc4 = 20.0`, `+0xc8 = 2.0`, `+0xcc = 10.0`. Image-adaptive:
 6. `R = Y' - (4 c1 + 3)/6 - c2`, `G = Y' + (8 c1 + 3)/6`, `B = Y' - (4 c1 + 3)/6 + c2`, clamped (`c1, c2 = chroma - 128`,
    C division).
 
-Real values seen: nv 0.27 to 0.60 on roll 1 (2250 x 1500) and 0.29 to 4.0 at 3000 x 2000. Not modelled: the DLL's first
-column or row of the 5-tap filter weighs 12:3:1 instead of 11:4:1 (no measurable effect).
+Real values seen: nv 0.27 to 0.60 on roll 1 (2250 x 1500) and 0.29 to 4.0 at 3000 x 2000. Two edge quirks are
+reproduced: the first column of `lp5` weighs 12:3:1 instead of 11:4:1, and the last row of `lp3` is
+`(3 v + v0 + a0) / 5` with `v0`, `a0` always from column 0 of that row and the row above (the pointer never advances,
+`0x10170fed`). That shows as single pixels up to 70 levels off in the picture's last row, in the original too.
 
 #### Black Print (`ImaEBPBlackPrintOp<uchar>`, exec near `0x101663ec` / `0x1016643a`)
 
@@ -1250,10 +1256,10 @@ stage on the real previous stage and compares with the real next stage, which is
 |---|---|---|
 | Gain & Offset | `psi24_stage go`, real s0 -> real s1 | 100.0 % exact on all 13 frames with data (roll 1 frames 1-4, roll A 11/12/15/17/21, roll B 17/21/23/26) |
 | Gamma | our exponent against the DLL's `+0x60` | g2 and the blend exact on all frames; `g1` equals the DLL's to 3 digits on all 8 bright frames of both rolls (0.957, 0.910, 1.041, 1.224, 0.944, 1.291, 1.069, 0.971) |
-| Noise Filter | `psi24_stage nf`, real s2 -> real s3 | 99.9 to 100 % exact on the Base 16 frames, including nv 3.5; `noise_level` is within 0.06 % of the DLL's nv at 3000 x 2000 (ratio 1.0002..1.0006) |
+| Noise Filter | `psi24_stage nf`, real s2 -> real s3 (roll 1, three frames; six low-noise renders, nv 0.019 to 0.249) | every sample exact; `noise_level` equals the DLL's nv to the last bit (six frames) |
 | Black Print | `psi24_stage bp` | 100.00 % bit-exact on 8 Base 16 frames (and on roll 1 frames 1, 3, 4) |
 | Gamma, per pixel | `psi24_stage gamma` with the real gain, real s1 -> real s2 (roll 1, three frames) | 100.0 % exact |
-| whole EBP | `psi24_stage all` from the real s0 (roll 1, three frames) | 0.002 to 0.008 MAE, 99.8 to 100.0 % bit-exact |
+| whole render | `psi24_probe`, raw to finished picture: roll 1 (two rolls' LUTs, 7 pictures), rolls A and B (16), low-noise renders (6) | all 29 pictures identical, every sample |
 | pre-EBP CMM | our image against the real s0, 19 frames on three rolls | byte for byte identical |
 
 Known quirks that were settled and are in the code: the Gamma chroma term is rounded and floored with its own sign per channel, the G&O `lo2` window
@@ -1311,11 +1317,12 @@ unchanged and remains the validation reference.
 
 | | roll 1 (4 frames) | roll A (8 frames) | roll B (8 frames) |
 |---|---|---|---|
-| exact path | 0.01 or less | 0.004 | 0.006 |
+| exact path | 0 | 0 | 0 |
 | HQ | 0.64 (3 frames) | 0.550 | 0.549 |
 
-Every frame of rolls A and B is within 0.012 on the exact path (`tests/psi24_ref.rs`, `PAKON_PSI24_FILM`). Before the DLL's
-own CMM grid (a 65^3 sampling) and Gamma rounding it was 0.65 (roll A) and 0.68 (roll B), HQ 0.77 and 0.75. HQ cannot
+The exact path gives the DLL's pictures sample for sample (`tests/psi24_ref.rs`, with `PAKON_PSI24_REF` and
+`PAKON_PSI24_FILM`). Before the DLL's
+own CMM grid (a 65^3 sampling) and its rounding in EBP it was 0.65 (roll A) and 0.68 (roll B), HQ 0.77 and 0.75. HQ cannot
 reach 0: it is not rounded to 8 bit between the stages, which is its purpose. The probe suite was
 last run before both (exact 0.60 / 0.71 for M3 / M4, HQ 0.99 / 0.99) and has not been repeated.
 
@@ -1325,13 +1332,11 @@ sweeps; M3 = shifts off, M4 = shifts and EBP on). Roll 1 (four frames, 2250 x 15
 
 ### Known residuals
 
-- **Noise Filter leftovers.** What is left of the exact path's error (0.012 levels at most). On the real s2 -> s3 of roll 1:
-  the last row of the picture differs in up to a third of its pixels, by up to 70 levels in single ones (frames 1 and
-  4: almost nothing else differs), and on frame 3 the luma of 0.2 % of the pixels is exactly 1 too low. Causes not found.
-- **`m = 2` chroma smoothing never exercised.** The `nv <= 0.25` branch without the luma pre-blur is checked against the
-  real DLL on textured test frames (nv 0.019, 0.048, 0.134: MAE 0.005 or less), but none of them had `m = 2`.
-- **No Base 8 (2250 x 1500) capture of the Base 16 film.** The kernels matched at 3000 x 2000 without change; resolution dependence of
-  anything beyond the Gamma edge statistic is untested.
+- **No Base 8 (2250 x 1500) capture of the Base 16 film.** Both sizes are exact on their own film (roll 1 is Base 8, rolls
+  A and B Base 16), so nothing points to a dependence on size beyond the Gamma edge statistic; the same film at both
+  sizes has not been compared.
+- **Inputs of the scene balance.** All of the above uses the LUT and shifts of the real KCDFS calls. The thumbnails and dmin
+  that PSI 2.4's `TLB.dll` feeds it during a scan have not been captured, so ours are not verified.
 - Tried, worse: coordinate descent directly on end-to-end MAE (overfits: 0.65 / 0.61 in sample, 1.44 / 1.88 held out).
 
 ### Capture harnesses (Windows, offline, real DLLs; not in this repo)
