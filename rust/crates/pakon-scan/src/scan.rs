@@ -490,6 +490,21 @@ fn record(image: &Path, section: Section, json: &str, out: Out) -> Result<(), St
     r
 }
 
+/// The flat section with the unit's colour matrices added (`neg_matrix`, `pos_matrix`, EEPROM section A), so the
+/// roll keeps its own unit's colour wherever it is opened, archive or not. Left out unless section A decoded and
+/// both are finite (an undecoded EEPROM leaves them at zero).
+fn with_matrices(flat: &str, e: &Eeprom) -> String {
+    let finite = |m: &[[f32; 10]; 3]| m.iter().flatten().all(|v| v.is_finite());
+    match serde_json::from_str::<serde_json::Value>(flat) {
+        Ok(serde_json::Value::Object(mut o)) if e.selected[0].is_some() && finite(&e.neg_matrix) && finite(&e.pos_matrix) => {
+            o.insert("neg_matrix".into(), serde_json::json!(e.neg_matrix));
+            o.insert("pos_matrix".into(), serde_json::json!(e.pos_matrix));
+            serde_json::to_string_pretty(&o).unwrap_or_else(|_| flat.to_string())
+        }
+        _ => flat.to_string(),
+    }
+}
+
 /// A code-built scan's options.
 #[derive(Debug, Clone)]
 pub struct ScanOptions {
@@ -554,7 +569,7 @@ fn scan_body(link: &mut dyn Link, s: &crate::session::Session, eeprom_dir: &Path
     let res = calib::scan_calibrate(link, s, t, eeprom_dir, opt.film, opt.recalibrate, out).inspect_err(|_| out("scan-code: calibration failed"))?;
     let density = opt.film.density();
     let scan_duty: [u16; 4] = std::array::from_fn(|c| lc::scan_duty(res.duty[c], density[c], period));
-    let flat = calib::flat_json(s.eeprom.serial, offset, opt.base, opt.film, &res, Some(scan_duty));
+    let flat = with_matrices(&calib::flat_json(s.eeprom.serial, offset, opt.base, opt.film, &res, Some(scan_duty)), &s.eeprom);
     record(image, Section::Flat, &flat, out).map_err(ScanError::Usb)?;
     out(&format!("flat field -> {}", sidecar::path(image).display()));
     // The EEPROM keeps a transport speed per base for IR on and off.
@@ -614,5 +629,24 @@ mod tests {
         assert!(chunk_has_film(&chunk(15000, 0.2)));
         assert!(!chunk_has_film(&chunk(2400, 1.0)));
         assert!(!chunk_is_white(&[], 1, 1));
+    }
+
+    #[test]
+    fn flat_section_carries_the_unit_matrices() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test/fixtures/eeprom/F135-2233");
+        let e = pakon_proto::eeprom::decode(pakon_proto::eeprom::as_refs(&pakon_proto::eeprom::load_dir(dir)));
+        let v: serde_json::Value = serde_json::from_str(&with_matrices(r#"{"serial": 2233, "base": 16}"#, &e)).unwrap();
+        assert_eq!(v["serial"], 2233);
+        let neg: [[f32; 10]; 3] = serde_json::from_value(v["neg_matrix"].clone()).unwrap();
+        let pos: [[f32; 10]; 3] = serde_json::from_value(v["pos_matrix"].clone()).unwrap();
+        assert_eq!((neg, pos), (e.neg_matrix, e.pos_matrix)); // bit for bit
+        // not finite (no EEPROM): left out
+        let mut bad = e.clone();
+        bad.neg_matrix[0][0] = f32::NAN;
+        assert_eq!(with_matrices(r#"{"serial": 2233}"#, &bad), r#"{"serial": 2233}"#);
+        // section A did not decode (all-zero matrices): left out
+        let none = pakon_proto::eeprom::decode([None; 4]);
+        assert!(none.selected[0].is_none());
+        assert_eq!(with_matrices(r#"{"serial": 2233}"#, &none), r#"{"serial": 2233}"#);
     }
 }

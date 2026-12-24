@@ -2,7 +2,7 @@
 // and the ways in (a scan, a raw opened, the work folder).
 import { reactive } from 'vue';
 import { post, postJSON, postSSE } from '../api';
-import { app, browse, msg, remembered, setBusy, showSpace, splitPath, useWorkDir } from './app';
+import { app, browse, msg, pollStatus, remembered, setBusy, showSpace, splitPath, useWorkDir } from './app';
 import { editFrom, type Edit } from './edits';
 import { resetExport } from './exported';
 
@@ -75,6 +75,7 @@ export function showRaw(path: string, dx?: Dx | null, film?: Film | null, planar
   roll.planar = planar;
   roll.dx = dx ?? null;
   if (film) roll.film = film;
+  void pollStatus();   // this raw's EEPROM status now, not at the next poll
 }
 
 // A raw that comes in while another is processing (a scan ends, a raw is

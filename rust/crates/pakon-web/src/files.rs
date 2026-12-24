@@ -33,7 +33,7 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
         let telemetry = me.telemetry.consent();
         let low_memory = me.low_memory();
         let logs = log_dir().is_some() && reveal_label().is_some();
-        let (scan_file, scan_bytes, frame_count, processing) = {
+        let roll = {
             let roll = me.roll();
             let scan_path = roll.scan_path.clone();
             let frame_count = roll.frames.len();
@@ -44,12 +44,14 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
                 scan_path.as_deref().map_or(0, file_size),
                 frame_count,
                 processing,
+                scan_path.as_deref().map(|r| me.roll_eeprom(r)),
             )
         };
-        (state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, low_memory, logs, scan_file, scan_bytes, frame_count, processing)
+        let (scan_file, scan_bytes, frame_count, processing, roll_eeprom) = roll;
+        (state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, low_memory, logs, scan_file, scan_bytes, frame_count, processing, roll_eeprom)
     })
     .await;
-    let Ok((state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, low_memory, logs, scan_file, scan_bytes, frame_count, processing)) = polled else {
+    let Ok((state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, low_memory, logs, scan_file, scan_bytes, frame_count, processing, roll_eeprom)) = polled else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "status check failed");
     };
     let update = app.update_status();
@@ -70,6 +72,9 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
         "processing": processing,
         "eeprom": eeprom,
         "eeprom_unit": app.eeprom.status(),
+        // the open roll's colour matrices: from the scan, else its unit's archive and why; `eeprom` is the scanner's.
+        // `missing`: its unit's archive is not here, so another unit's stands in (or none).
+        "roll_eeprom": roll_eeprom,
         "firmware_hex": firmware_hex,
         "update": update,                       // a newer release, or null
         "telemetry": telemetry,

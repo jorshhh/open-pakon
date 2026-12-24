@@ -251,7 +251,7 @@ missing required field answers 422.
 
 | Route | Method | What it does |
 |---|---|---|
-| `/api/status` | GET | Scanner state, the current raw and its size, frame count, processing state, work folder and next order, the EEPROM archive in use, whether the HEX firmware is present, a newer release |
+| `/api/status` | GET | Scanner state, the current raw and its size, frame count, processing state, work folder and next order, the EEPROM archive in use, where the current raw's colour matrices come from (`roll_eeprom`: `path`, `archive`, `why`, `from_scan`, and `missing` when the unit that scanned it has no archive here or is not known; null without a raw), whether the HEX firmware is present, a newer release |
 | `/api/firmware` | POST, stream | Loads the firmware (HEX files, else `f135.pakfw`) |
 | `/api/scan` | POST, stream | Scans into a new order folder; `film` (`c41`, `bw`, `bwc41`, `slide`), `base` (4, 8, 16), `strips` (true = cut strips into one roll; sends `strip` events: `strip` number, `state` scanning, done, feed, or long = longer than 6 frames, likely two strips with no gap), `ignore_lamp` (true = go on with a cold lamp that reports a fault; a lamp failure ends with an `error` event carrying `lamp: true`), optional `order` (the folder name, e.g. a lab's order number; `-2`, `-3`, ... when taken; blank or the next ID itself = the counter). The raw is `<order>/<order>.raw` |
 | `/api/scan/live-preview` | GET | While a scan runs, a JPEG of the newest film scanned (built in memory from the bytes written to the raw; 404 when idle). `progress` events carry `preview`, a number that changes when it does |
@@ -293,7 +293,7 @@ counts as unset.
 | `PAKON_RESOURCES=DIR` / `PAKON_FIRMWARE=DIR` | Captured scripts / HEX firmware (default `<root>/resources`, `<root>/firmware`) |
 | `PAKON_DATA=DIR` | Settings (`settings.json`) and EEPROM archives (`eeprom/`); also where the window app keeps its single-instance lock |
 | `PAKON_LOGS=DIR` | The log folder (set by the app and the Linux launcher) |
-| `PAKON_EEPROM_DIR=DIR` | Use this EEPROM archive and skip the automatic read |
+| `PAKON_EEPROM_DIR=DIR` | Use this EEPROM archive for every roll, whichever unit scanned it, and skip the automatic read |
 | `PAKON_PAKSCAN=FILE` | Scan with this capture script instead of detecting the model |
 | `PAKON_FLAT=0` | No flat field |
 | `PAKON_LINEWIDTH=N` (+ `PAKON_IR_LANE=0/1`) | Force the row layout (samples per row, IR lane) instead of detecting it per raw |
@@ -361,7 +361,7 @@ one section per kind (`pakon-sidecar`):
 | `version` | The layout of the file (now 1) | every write |
 | `film` | Film type: `c41`, `bw`, `bwc41`, `slide` | at the scan, when Process picks another |
 | `format` | Framing format: `full`, `half`, `pano` | at auto-frame |
-| `flat` | Calibration tables, row layout, scan duties | at the scan |
+| `flat` | Calibration tables, row layout, scan duties; the scanner's serial and its colour matrices (`neg_matrix`, `pos_matrix`, [EEPROM.md](EEPROM.md)) | at the scan |
 | `dx` | Film product code read during the scan | at the scan |
 | `strips` | Strip mode: each strip's rows and DX codes | at the scan |
 | `crops` | Confirmed crops, their Adjust edits, the colour engine | at export |
