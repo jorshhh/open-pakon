@@ -9,9 +9,8 @@
 use pakon_image::{ebp::Gamma, psi24};
 
 const SH: [[f32; 3]; 4] = [[714.0, 312.0, -101.0], [562.0, 162.0, -236.0], [796.0, 405.0, 3.0], [810.0, 434.0, 45.0]];
-// Measured with the DLL's own CMM grid + EBP: 0.11 0.29 0.17 0.17 (mean over R, G, B, 8-bit levels), plus a
-// modest margin.
-const MAX_MAE: [f64; 4] = [0.2, 0.4, 0.25, 0.25];
+// Measured with the DLL's own CMM grid + EBP: at most 0.01 (mean over R, G, B, 8-bit levels), plus a margin.
+const MAX_MAE: [f64; 4] = [0.02; 4];
 
 fn u16s(p: &str) -> Vec<u16> {
     std::fs::read(p).unwrap().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
@@ -71,7 +70,7 @@ fn film_frames_match_the_real_dll() {
         let sum: f64 = out.indexed_iter().map(|((y, x, c), &v)| (((v as u32 + 128) / 257) as f64 - real[c * w * h + y * w + x] as f64).abs()).sum();
         let mae = sum / (3 * w * h) as f64;
         println!("frame {f}: MAE {mae:.3}");
-        assert!(mae < 0.2, "frame {f}: MAE {mae}");
+        assert!(mae < 0.02, "frame {f}: MAE {mae}");
         frames += 1;
     }
     assert!(frames > 0, "no frames with stage dumps in {dir}");

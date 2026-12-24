@@ -517,7 +517,9 @@ pub fn gamma_correction(img: &mut Planes, p: f64, mode: Gamma) -> f64 {
         Gamma::Auto { cap } => estimate_gamma(img).gamma.min(cap),
     };
     {
-        // 256-entry tables, chroma term truncated toward zero (checked against the real stage dumps).
+        // 256-entry tables; the per-pixel arithmetic is the DLL's (0x10175a56): chroma `u = (2 v + 3) / 6` (C
+        // division) with v = 2G - R - B for G, but the negated G + B - 2R and R + G - 2B for R and B, and
+        // `(u * gain) >> 12` (floored) added for G and subtracted for R and B, which so round the other way.
         const M8: i32 = 255;
         let lut8: Vec<i32> = (0..=M8).map(|i| ((M8 as f64 * (i as f64 / M8 as f64).powf(g) + 0.5).floor() as i32).clamp(0, M8)).collect();
         let gain8: Vec<i32> = (0..=M8)
@@ -535,9 +537,10 @@ pub fn gamma_correction(img: &mut Planes, p: f64, mode: Gamma) -> f64 {
             let (r8, g8, b8) = ((*r >> 4) as i32, (*g_ >> 4) as i32, (*b >> 4) as i32);
             let l = ((r8 + g8 + b8) + 1) / 3;
             let (ln, gk) = (lut8[l as usize], gain8[l as usize]);
-            for (v, c) in [(r, r8), (g_, g8), (b, b8)] {
-                *v = ((ln + ((c - l) * gk) / 4096).clamp(0, M8) as u16) << 4;
-            }
+            let term = |v: i32| (((2 * v + 3) / 6) * gk) >> 12;
+            *r = ((ln - term(g8 + b8 - 2 * r8)).clamp(0, M8) as u16) << 4;
+            *g_ = ((ln + term(2 * g8 - r8 - b8)).clamp(0, M8) as u16) << 4;
+            *b = ((ln - term(r8 + g8 - 2 * b8)).clamp(0, M8) as u16) << 4;
         });
     }
     g
@@ -890,13 +893,18 @@ fn gamma_hq(f: &mut FPlanes, p: f64, g: f64, shrink: bool) {
             slope = 1.0;
         }
         let gk = ((slope - 1.0) * cit + 1.0) / p;
-        for v in [r, gg, b] {
-            let mut ch = (*v as f64 - l) * gk;
-            if shrink {
-                // the DLL's chroma term truncates toward zero: pulled toward 0 by up to 0.5 (review #5)
-                ch -= 0.5 * ch.clamp(-1.0, 1.0);
-            }
-            *v = (ln + ch).clamp(0.0, 255.0) as f32;
+        for (v, sign) in [(r, -1.0), (gg, 1.0), (b, -1.0)] {
+            // the DLL's u (see `gamma_correction`): negated chroma for R and B
+            let u = (*v as f64 - l) * sign;
+            let ch = if shrink {
+                // what its integers lose on average: `(2 v + 3) / 6` adds 1 to a negative u, the `>> 12` takes 0.5
+                // off any product but 0
+                let u = u + (-u).clamp(0.0, 1.0);
+                u * gk - 0.5 * u.abs().min(1.0)
+            } else {
+                u * gk
+            };
+            *v = (ln + sign * ch).clamp(0.0, 255.0) as f32;
         }
     });
 }
@@ -1048,7 +1056,7 @@ pub struct HqOptions {
     /// Model the truncation loss of the DLL's integer chain (default). The float chain is *unbiased*; the
     /// DLL's is not (floors and truncations in the Noise Filter, Gamma's chroma term). The terms are derived
     /// from the C code (signed truncation toward zero of `/4`, `/2`, `(4u+3)/6`, `(8u+3)/6`, the blur floors,
-    /// Gamma's chroma term) and applied at full strength; no fitted constants. Off gives the pure float chain.
+    /// the rounding and the floor in Gamma's chroma term) and applied at full strength; no fitted constants. Off gives the pure float chain.
     pub loss_model: bool,
     /// Run the Noise Filter (default). Off: Gain and Offset, Gamma and Black Print only. The filter's strength
     /// follows the noise it measures at the pixel scale, which suits a Pakon scan; a camera's 24 MP photo of
@@ -1194,17 +1202,42 @@ mod tests {
         assert!(im.p[0].iter().all(|&v| v <= 4095));
     }
 
+    /// Pixels before and after the real DLL's Gamma stage (roll 1 frame 3: exponent 0.7). The first ones are off by
+    /// one if the chroma term is truncated toward zero instead of rounded and floored like the DLL's.
     #[test]
-    fn gamma_one_is_identity_for_neutral_and_chroma() {
+    fn gamma_reproduces_the_real_dll() {
+        const REAL: [([u16; 3], [u16; 3]); 7] = [
+            ([11, 12, 8], [26, 28, 24]),
+            ([12, 14, 18], [32, 35, 38]),
+            ([9, 11, 11], [25, 27, 26]),
+            ([10, 14, 11], [28, 32, 29]),
+            ([4, 6, 13], [18, 21, 29]),
+            ([158, 126, 107], [182, 156, 140]),
+            ([14, 14, 14], [33, 33, 33]),
+        ];
+        for (x, want) in REAL {
+            let mut im = Planes { w: 1, h: 1, p: x.map(|v| vec![v << 4]) };
+            gamma_correction(&mut im, 1.245928338762215, Gamma::Fixed(0.7));
+            assert_eq!(im.p.map(|p| p[0] >> 4), want, "{x:?}");
+        }
+    }
+
+    /// Greys pass through unchanged; the DLL's integers can move a coloured sample by one 8-bit level.
+    #[test]
+    fn gamma_one_is_identity_up_to_the_dlls_rounding() {
         let mut im = ramp(64, 48, [100, 500, 900], [3000, 3200, 3400]);
         let before = im.clone();
         let g = gamma_correction(&mut im, 1.0, Gamma::Fixed(1.0));
         assert_eq!(g, 1.0);
         for c in 0..3 {
             for (a, b) in im.p[c].iter().zip(&before.p[c]) {
-                assert!((*a as i32 - *b as i32).abs() <= 1);
+                assert!((*a as i32 - *b as i32).abs() <= 1 << 4);
             }
         }
+        let grey = Planes { w: 256, h: 1, p: std::array::from_fn(|_| (0..256).map(|v| v << 4).collect()) };
+        let mut im = grey.clone();
+        gamma_correction(&mut im, 1.0, Gamma::Fixed(1.0));
+        assert_eq!(im.p, grey.p);
     }
 
     #[test]

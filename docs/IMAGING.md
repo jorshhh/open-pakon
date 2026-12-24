@@ -1183,7 +1183,14 @@ The DLL rounds (`+0.50000000001`) at all three `ftol` sites (`0x101824e0`, `0x10
 
 #### Gamma (`ImaEBPGammaOp`; build `0x10181245..0x10181405`)
 
-Per pixel: `L = (R + G + B + 1) / 3`; `c' = lutL[L] + trunc_toward_zero((c - L) * gainL[L] / 4096)`, with
+Per pixel (8-bit loop `0x101756d0`, arithmetic from `0x10175a56`): `L = (R + G + B + 1) / 3`, chroma `u(v) = (2 v + 3) / 6`
+(C division) and `term(v) = (u(v) * gainL[L]) >> 12` (floored), then
+
+- `R' = lutL[L] - term(G + B - 2R)`
+- `G' = lutL[L] + term(2G - R - B)`
+- `B' = lutL[L] - term(R + G - 2B)`
+
+clamped to 0..255. R and B use the negated chroma, so the floor moves them the other way from G. Tables:
 `lutL[i] = floor(255 * (i / 255)^g + 0.5)` and `gainL[i] = floor(((slope - 1) * 0.5 + 1) / p * 4096 + 0.5)`,
 `slope = (i / (255 p))^(g-1) * p^g * g`.
 
@@ -1245,11 +1252,11 @@ stage on the real previous stage and compares with the real next stage, which is
 | Gamma | our exponent against the DLL's `+0x60` | g2 and the blend exact on all frames; `g1` equals the DLL's to 3 digits on all 8 bright frames of both rolls (0.957, 0.910, 1.041, 1.224, 0.944, 1.291, 1.069, 0.971) |
 | Noise Filter | `psi24_stage nf`, real s2 -> real s3 | 99.9 to 100 % exact on the Base 16 frames, including nv 3.5; `noise_level` is within 0.06 % of the DLL's nv at 3000 x 2000 (ratio 1.0002..1.0006) |
 | Black Print | `psi24_stage bp` | 100.00 % bit-exact on 8 Base 16 frames (and on roll 1 frames 1, 3, 4) |
-| Gamma, per pixel | `psi24_stage gamma` with the real gain, real s1 -> real s2 (roll 1) | 88 to 92 % exact, the rest off by 1 (rarely 2), see Known residuals |
-| whole EBP | `psi24_stage all` from the real s0 | 0.06 to 0.11 MAE on the roll B frames, 90.6 to 95.3 % bit-exact |
+| Gamma, per pixel | `psi24_stage gamma` with the real gain, real s1 -> real s2 (roll 1, three frames) | 100.0 % exact |
+| whole EBP | `psi24_stage all` from the real s0 (roll 1, three frames) | 0.002 to 0.008 MAE, 99.8 to 100.0 % bit-exact |
 | pre-EBP CMM | our image against the real s0, 19 frames on three rolls | byte for byte identical |
 
-Known quirks that were settled and are in the code: the Gamma chroma term truncates toward zero, the G&O `lo2` window
+Known quirks that were settled and are in the code: the Gamma chroma term is rounded and floored with its own sign per channel, the G&O `lo2` window
 is centred (a trailing window was a port bug), the 8-bit knee has one rounding with top 255 (the 12-bit knee rounds
 twice and tops out at 4095), the Noise Filter vertical `lp3` is `[1 2 2] / 5`.
 
@@ -1284,7 +1291,8 @@ unchanged and remains the validation reference.
 - **Analytic loss model** (`HqOptions::loss_model`, default on). A pure float chain sits about +0.5 (R) and +2.3 (G, B)
   levels above the exact chain because the DLL's integer chain floors and truncates. The model subtracts what the C
   code loses; it has no fitted constants:
-  - Gamma chroma term pulled toward 0 by `0.5 * clamp(ch, -1, 1)` (the DLL truncates toward zero);
+  - Gamma chroma `u` (negated for R and B, as in the DLL): `(2 v + 3) / 6` adds 1 to a negative `u`, applied as
+    `clamp(-u, 0, 1)`, and the `>> 12` takes 0.5 off the product, applied as `0.5 * min(|u|, 1)`;
   - Noise Filter chroma `c1`, `c2` pulled toward 0 by `0.375 * clamp(c1, -1, 1)` and `0.25 * clamp(c2, -1, 1)` before
     the blur (the `/4` and `/2` truncate);
   - after the blurs, with texture weight `wt = min(nv / 0.1, 1)` (flat patches lose nothing): luma loses
@@ -1303,13 +1311,13 @@ unchanged and remains the validation reference.
 
 | | roll 1 (4 frames) | roll A (8 frames) | roll B (8 frames) |
 |---|---|---|---|
-| exact path | 0.19 | 0.080 | 0.079 |
-| HQ | 0.67 (3 frames) | 0.550 | 0.554 |
+| exact path | 0.01 or less | 0.004 | 0.006 |
+| HQ | 0.64 (3 frames) | 0.550 | 0.549 |
 
-Per frame, exact path: roll A frames 3/7/10/11/12/15/17/21 = 0.09 0.14 0.06 0.05 0.05 0.05 0.12 0.10; roll B frames
-17/21/23/26/27/28/29/30 = 0.08 0.08 0.08 0.12 0.07 0.07 0.08 0.06. With the 65^3 table before it, the same code gave
-0.65 (roll A) and 0.68 (roll B), HQ 0.77 and 0.75. The probe suite was last run with that table (exact 0.60 / 0.71 for
-M3 / M4, HQ 0.99 / 0.99) and has not been repeated.
+Every frame of rolls A and B is within 0.012 on the exact path (`tests/psi24_ref.rs`, `PAKON_PSI24_FILM`). Before the DLL's
+own CMM grid (a 65^3 sampling) and Gamma rounding it was 0.65 (roll A) and 0.68 (roll B), HQ 0.77 and 0.75. HQ cannot
+reach 0: it is not rounded to 8 bit between the stages, which is its purpose. The probe suite was
+last run before both (exact 0.60 / 0.71 for M3 / M4, HQ 0.99 / 0.99) and has not been repeated.
 
 Rolls A and B are two held-out scans of the same pictures in different KCDFS rolls (Base 16, 3000 x 2000, one 37-frame
 roll and a 25-frame roll with its own LUT and shifts). The probe suite is 21 synthetic probes (flat patches, ramps,
@@ -1317,10 +1325,9 @@ sweeps; M3 = shifts off, M4 = shifts and EBP on). Roll 1 (four frames, 2250 x 15
 
 ### Known residuals
 
-- **Gamma chroma rounding.** What is left of the exact path's error. Grey pixels are exact, so the luma table is right;
-  8 to 12 % of the coloured samples are off by 1. For a given luma the DLL rounds the chroma term differently by channel
-  and sign: R and B above the luma, and G below it, go to the next integer from a fraction of about 0.82 to 0.88 up, the
-  others truncate as the port does. The arithmetic behind that has not been read from `gammaE_exec` yet.
+- **Noise Filter leftovers.** What is left of the exact path's error (0.012 levels at most). On the real s2 -> s3 of roll 1:
+  the last row of the picture differs in up to a third of its pixels, by up to 70 levels in single ones (frames 1 and
+  4: almost nothing else differs), and on frame 3 the luma of 0.2 % of the pixels is exactly 1 too low. Causes not found.
 - **`m = 2` chroma smoothing never exercised.** The `nv <= 0.25` branch without the luma pre-blur is checked against the
   real DLL on textured test frames (nv 0.019, 0.048, 0.134: MAE 0.005 or less), but none of them had `m = 2`.
 - **No Base 8 (2250 x 1500) capture of the Base 16 film.** The kernels matched at 3000 x 2000 without change; resolution dependence of
