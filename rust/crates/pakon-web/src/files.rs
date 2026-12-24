@@ -33,6 +33,8 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
         let telemetry = me.telemetry.consent();
         let low_memory = me.low_memory();
         let logs = log_dir().is_some() && reveal_label().is_some();
+        // may wait on a registered engine's first load (Frontier's bundle), so here and not on the async thread
+        let engines = pakon_roll::engine::offered();
         let (scan_file, scan_bytes, frame_count, processing) = {
             let roll = me.roll();
             let scan_path = roll.scan_path.clone();
@@ -46,10 +48,10 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
                 processing,
             )
         };
-        (state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, low_memory, logs, scan_file, scan_bytes, frame_count, processing)
+        (state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, low_memory, logs, engines, scan_file, scan_bytes, frame_count, processing)
     })
     .await;
-    let Ok((state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, low_memory, logs, scan_file, scan_bytes, frame_count, processing)) = polled else {
+    let Ok((state, state_error, foreign_firmware, work_dir, next_order, eeprom, firmware_hex, telemetry, low_memory, logs, engines, scan_file, scan_bytes, frame_count, processing)) = polled else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "status check failed");
     };
     let update = app.update_status();
@@ -75,6 +77,8 @@ pub async fn api_status(State(app): State<Arc<App>>) -> Response {
         "telemetry": telemetry,
         "low_memory": low_memory,
         "version": update::current(),           // the app's, null from a checkout
+        // colour engines this program registered (pakon_roll::engine), besides the built-in path
+        "engines": engines,
         "native_picker": app.picker().is_some(), // /api/pick shows the system's dialog
         "logs": logs,                           // Settings › Show log
         // a warm scanner Pakon did not start (TLX, PakonScan, another computer)

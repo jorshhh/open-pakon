@@ -26,16 +26,20 @@ Python app and C tools are kept at the git tag `python-final`.
 | `pakon-web` | The web service (axum + tokio): the `/api/*` routes and event streams the page uses, the order folders, EEPROM auto-archive, telemetry, update check. Binary `pakon_web`. |
 | `pakon-app` | The window (tao + wry + muda): WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux, around the service on a free localhost port. Binary `pakon_app` (`Pakon` in the Mac bundle). |
 | `pakon-cli` | `pakon_probe` and `pakon_replay`, for hardware debugging. |
+| `fdia-core` | FDIA's pixel stages (the negative engine of Fuji's Frontier software) in plain Rust, no dependencies; every Fuji table comes from the caller. |
+| `pakon-fdia` | The Frontier colour engine: reads the `oem/fdia` bundle, maps each unit's colour, runs a roll through `fdia-core` and registers with `pakon-roll` ([its README](../rust/crates/pakon-fdia/README.md); the pipeline: [FDIA.md](FDIA.md)). |
 | `pakon-sidecar` | The one JSON file beside each raw (`<raw>.json`) that holds everything recorded about it, versioned; folds an older build's separate files into it ([Raw sidecar](#raw-sidecar)). |
 
 ```
 pakon-app ──► pakon-web ──► pakon-roll ──► pakon-image
                   │              └───────► pakon-oem
+                  ├──► pakon-fdia ──► fdia-core
                   └──► pakon-scan ──► pakon-proto
                             └───────► pakon-usb
 pakon-cli ──► pakon-scan
 ```
 
+`pakon-fdia` also uses `pakon-roll`'s engine API.
 `pakon-sidecar` sits under all of them: `pakon-scan` writes it,
 `pakon-image`, `pakon-roll` and `pakon-web` read and update it.
 
@@ -54,6 +58,21 @@ Rules the layering enforces:
   behind a device lock, and image jobs one at a time on the blocking pool. A
   client that disconnects does not stop a job: a scan always runs to its
   teardown.
+
+### Colour engines from outside the workspace
+
+Besides the built-in engines (PSI 3 and PSI 2.4, `pakon-roll/src/engine/`),
+a program can offer its own. It implements
+`pakon_roll::engine::EngineFactory` (an id, the name the page shows and a
+line about it, whether its data is there, its own controls, and `open` for a roll) and `RollEngine`
+(render one frame), and calls `pakon_roll::engine::register` before it starts
+the service. `/api/status` then lists it in `engines` (`id`, `name`, `about`,
+`controls`), and the page shows it under **Colour**, with its controls
+beside the built-in sliders: control `k`'s value is `Adjust::extra[k]`, saved
+with the roll's edits for that engine, 0 its default. `open` gets the whole
+roll, so an engine can analyse the roll once and render every frame the same
+way. `rust/crates/pakon-web/examples/engine_demo.rs` is a small working
+example; `rust/crates/pakon-fdia` (Frontier) is a full one.
 
 ## The page
 
@@ -265,9 +284,9 @@ missing required field answers 422.
 | `/api/autoframe` | POST, stream | Places a crop on every picture with the OEM framing (`full`, `half`, `pano`) |
 | `/api/preview` | GET | The preview strip (JPEG) |
 | `/api/engines` | GET | The colour engines for `film` (default `c41`; none for `slide`), the default first: `id` (what `color_engine` takes), `name`, `about`, `adjustable` (the edits render with it here). The prescan's `done` event carries the same list as `engines` |
-| `/api/adjust/open` | POST, stream | Adjust: renders the boxes small and works out the roll's scene balance, for the previews; `color_engine` (an engine's `id`: `psi3` (default), `psi3premium`, `psi24`) |
-| `/api/adjust/{n}` | GET | Frame `n`'s preview (JPEG), its long side at `px` or under, with the edits in the query: `red`, `green`, `blue`, `brightness`, `contrast`, `saturation` (TLX units), `rotate` (degrees clockwise), `flip_h`, `flip_v`, and the roll's `sharpen` (`off`, `low`, `medium`, `high`; the page sends none: its previews are for colour) |
-| `/api/export_frames` | POST, stream | Exports the confirmed crops at full resolution, each with its edits (`edits`, one object per box, the preview's keys), the roll's `sharpen` and `ice`, and `color_engine` |
+| `/api/adjust/open` | POST, stream | Adjust: renders the boxes small and works out the roll's scene balance, for the previews; `color_engine` (an engine's `id`: `psi3` (default), `psi3premium`, `psi24`), or `engine`: a registered engine's `id`, which renders instead |
+| `/api/adjust/{n}` | GET | Frame `n`'s preview (JPEG), its long side at `px` or under, with the edits in the query: `red`, `green`, `blue`, `brightness`, `contrast`, `saturation` (TLX units), `rotate` (degrees clockwise), `flip_h`, `flip_v`, `extra` (a registered engine's control values, comma-separated), and the roll's `sharpen` (`off`, `low`, `medium`, `high`; made on the preview, so a rough guide to the export's) |
+| `/api/export_frames` | POST, stream | Exports the confirmed crops at full resolution, each with its edits (`edits`, one object per box, the preview's keys), the roll's `sharpen` and `ice`, and `color_engine` or `engine`. Two more are only saved with the crops: `engine_roll` (each registered engine's choices for the roll) and `edits_by_engine` (the colour edits made with the other engines) |
 | `/api/frames` | GET | The exported frames, and `details` (the sidecar's, dates by frame number) |
 | `/api/details` | POST | Keeps Export's `film`, `notes`, `date`, `per_frame` and `dates` (by frame number) in the sidecar |
 | `/api/frames/{n}/thumb` | GET | One frame's thumbnail |
@@ -294,7 +313,9 @@ counts as unset.
 | `PAKON_DATA=DIR` | Settings (`settings.json`) and EEPROM archives (`eeprom/`); also where the window app keeps its single-instance lock |
 | `PAKON_LOGS=DIR` | The log folder (set by the app and the Linux launcher) |
 | `PAKON_EEPROM_DIR=DIR` | Use this EEPROM archive and skip the automatic read |
+| `PAKON_FDIA_DIR=DIR`, `PAKON_FDIA_*` | The Frontier engine's data (default `oem/fdia`) and switches: see `rust/crates/pakon-fdia/README.md` |
 | `PAKON_PAKSCAN=FILE` | Scan with this capture script instead of detecting the model |
+| `PAKON_ENGINE=ID` | Render with this registered colour engine, for scripts. Leave it unset for the app: when the page picks a built-in engine it sends no id, so the server would fall back to this one for every choice |
 | `PAKON_FLAT=0` | No flat field |
 | `PAKON_LINEWIDTH=N` (+ `PAKON_IR_LANE=0/1`) | Force the row layout (samples per row, IR lane) instead of detecting it per raw |
 | `PAKON_OEM_SBA=0` | Skip the OEM scene balance |
@@ -364,7 +385,7 @@ one section per kind (`pakon-sidecar`):
 | `flat` | Calibration tables, row layout, scan duties | at the scan |
 | `dx` | Film product code read during the scan | at the scan |
 | `strips` | Strip mode: each strip's rows and DX codes | at the scan |
-| `crops` | Confirmed crops, their Adjust edits, the colour engine | at export |
+| `crops` | Confirmed crops, their Adjust edits, the colour engine; with registered engines also `engine`, `engine_roll` (their choices for the roll); and `edits_by_engine`, the colour edits made with the other engines | at export |
 | `details` | Export's photo details: `film`, `notes`, the roll's `date`, `per_frame`, and `dates` as `[{"at": <box centre row>, "date": "YYYY-MM-DD"}]` (kept by where the picture sits, so adding or removing boxes leaves them on their pictures) | as they are edited in Export |
 
 Rules:

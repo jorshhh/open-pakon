@@ -5,7 +5,8 @@
 //!
 //! The environment switches are the Python app's: PAKON_LINEWIDTH /
 //! PAKON_IR_LANE, PAKON_FLAT, PAKON_EEPROM_DIR / PAKON_DATA, PAKON_OEM_SBA, PAKON_OEM_FLESH, PAKON_OEM_NRA, PAKON_OEM_CITRAS, PAKON_OEM_DRA, PAKON_OEM_CONTRAST,
-//! PAKON_SBA_DMIN, PAKON_OEM_DICE / PAKON_DICE_DLL, PAKON_EXPORT_THREADS
+//! PAKON_SBA_DMIN, PAKON_OEM_DICE / PAKON_DICE_DLL, PAKON_EXPORT_THREADS,
+//! PAKON_ENGINE
 //! ([`Env::from_env`]).
 
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 use ndarray::{s, Array2, Array3, ArrayView2, ArrayView3, Axis};
 use ndarray_npy::{ViewNpyExt, WriteNpyExt};
-use pakon_image::colour::{self, Adjust, Balance, Matrix, Table, Tone};
+use pakon_image::colour::{self, Adjust, Balance, Matrix, Table, Tone, EXTRA};
 use pakon_image::decode::Layout;
 use pakon_image::film::{Film, ProdTable};
 use pakon_image::framing::{self, Format};
@@ -23,7 +24,7 @@ use pakon_image::{adjust, balance, fallback, film, ice, ribbon, slide};
 use pakon_oem::{dice, kcdfs, sba};
 use serde::{Deserialize, Serialize};
 
-mod engine;
+pub mod engine;
 pub mod strips;
 use engine::Engine;
 pub use strips::StripInfo;
@@ -243,6 +244,8 @@ pub struct Env {
     /// Without an EEPROM archive, every engine takes the generic PSI 2.4 negative matrix (other scanners'
     /// files and camera photos of film; off: only the engines that have a generic matrix render without one).
     pub generic_matrix: bool,
+    /// A registered colour engine for colour negatives ([`engine::register`]), by id.
+    pub engine: Option<String>,
 }
 
 /// `oem/ansel/falloff/`: the 35 mm colour-negative file of a camera that is not single-use (Ansel
@@ -384,6 +387,7 @@ impl Env {
             export_threads: var("PAKON_EXPORT_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
             low_memory: var("PAKON_LOW_MEMORY").as_deref() == Some("1"),
             generic_matrix: false,
+            engine: var("PAKON_ENGINE").filter(|v| !v.is_empty()),
         }
     }
 
@@ -584,6 +588,14 @@ pub struct Meta {
     /// Frames hides the unexposed film before it.
     #[serde(default)]
     pub first_frame: Option<usize>,
+    /// The clear leader's film base (`sba::film_base`, ribbon samples; negatives only), for engines that take the
+    /// roll's base from the leader. None: no clear leader before the first frame, or a slide.
+    #[serde(default)]
+    pub leader: Option<[f64; 3]>,
+    /// RGB scan-to-calibration LED duty ratio (`scan_duties / cal_duties`) from the raw's flat field, for open-gate
+    /// film-base calibration on live C-41 scans. None: TLX import, slide, or duties absent.
+    #[serde(default)]
+    pub duty_ratio: Option<[f64; 3]>,
     /// Leader dropped: from the ribbon older builds made of this raw, for
     /// the boxes saved on it.
     #[serde(skip)]
@@ -599,18 +611,15 @@ pub struct Meta {
 }
 
 /// The SBA parameter file for the raw's DX code, and the strip's film base
-/// in RPD (`_sba_inputs`).
-fn sba_inputs(env: &Env, raw: &Path, rgb: ArrayView3<u16>, first_frame: Option<usize>, oem: Option<&Oem>) -> (Option<String>, Option<[i64; 3]>) {
+/// in RPD (`_sba_inputs`) from the leader the prescan measured.
+fn sba_inputs(env: &Env, raw: &Path, leader: Option<[f64; 3]>, oem: Option<&Oem>) -> (Option<String>, Option<[i64; 3]>) {
     let dir = sba::sba_dir(&env.repo);
     let code = film::code_for_raw(raw);
     let dpi = sba::dpi_for(&dir, code.map(|c| c.0), code.map(|c| c.1), sba::SOURCE_NEGATIVE_35).ok();
-    let mut dmin = None;
-    if let (Some(oem), Some(ff), true) = (oem, first_frame, env.sba_dmin) {
-        let rows_per_mm = framing::geometry(rgb.len_of(Axis(1)), Format::Full).1 as f64 / 36.0;
-        if let Some(base) = sba::film_base(rgb, ff, rows_per_mm, 1.0, 2.0) {
-            dmin = Some(sba::film_base_rpd(base, &oem.negmat, &oem.lut));
-        }
-    }
+    let dmin = match (oem, leader, env.sba_dmin) {
+        (Some(oem), Some(base), true) => Some(sba::film_base_rpd(base, &oem.negmat, &oem.lut)),
+        _ => None,
+    };
     (dpi, dmin)
 }
 
@@ -1080,6 +1089,17 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     let mut prog = |s: &str, p: f64| emit(progress, s, p);
     let r = ribbon::build(raw, &opt, &mut prog)?;
     let plan = strips::plan_for_raw(raw, r.rgb.len_of(Axis(0)), r.info.layout.row_samples);
+    let duty_ratio = r.flat.as_ref().and_then(|f| {
+        if f.film.as_deref() == Some("slide") {
+            return None;
+        }
+        let (cal, scan) = (f.duties.as_deref()?, f.scan_duties.as_deref()?);
+        if cal.len() < 3 || scan.len() < 3 {
+            return None;
+        }
+        let ratio = [scan[0] / cal[0], scan[1] / cal[1], scan[2] / cal[2]];
+        ratio.iter().all(|v| v.is_finite() && *v > 0.0).then_some(ratio)
+    });
     // Strips fed out of film order or with leader dropped: the cached
     // ribbon is written from the plan's row ranges, streamed into the .npy,
     // and used from there.
@@ -1115,6 +1135,12 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     let box_w: HashMap<String, usize> = Format::ALL.iter().map(|f| (f.name().to_string(), framing::geometry(cols, *f).1)).collect();
     let (starts, mut frame_w, mut pitch) = strips::frame_strips(rgb.view(), &strip_list, film == FilmKind::Slide, fmt);
     let first_frame = starts.iter().min().copied();
+    // the clear leader's film base, measured once: the OEM scene balance takes it as Dmin (sba_inputs), external
+    // engines as it is (Meta::leader)
+    let leader = match (film, starts.first()) {
+        (FilmKind::Slide, _) | (_, None) => None,
+        (_, Some(&ff)) => sba::film_base(rgb.view(), ff, framing::geometry(cols, Format::Full).1 as f64 / 36.0, 1.0, 2.0),
+    };
     let mut centres: Vec<i64> = starts.iter().map(|&s| (s + frame_w / 2) as i64).collect();
     if centres.is_empty() {
         centres = vec![(rows / 2) as i64];
@@ -1147,7 +1173,7 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     let small = rgb.slice(s![..;ds, ..;ds, ..]).to_owned();
     let oem = env.oem_path();
     let (sba_dpi, scene_dmin) =
-        if film != FilmKind::Slide { sba_inputs(env, raw, rgb.view(), starts.first().copied(), oem.as_ref()) } else { (None, None) };
+        if film != FilmKind::Slide { sba_inputs(env, raw, leader, oem.as_ref()) } else { (None, None) };
     let mut rpd_balance = None;
     let mut flare = None;
     let pos: Picture16Owned = if film == FilmKind::Slide {
@@ -1197,6 +1223,8 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
         scene_dmin,
         dx_order: plan.as_ref().is_some_and(|p| p.reordered),
         first_frame,
+        leader,
+        duty_ratio,
         moved: plan.and_then(|p| p.moved),
         strips: strip_list,
         adjustable: film == FilmKind::Slide || oem.is_some(),
@@ -1255,6 +1283,16 @@ pub fn adjust_from_json(v: &serde_json::Value) -> Option<Adjust> {
         Some("sepia") => Tone::Sepia,
         _ => Tone::None,
     };
+    // a registered engine's own controls: a list, or the same comma-separated (a preview's query string)
+    let mut extra = [0; EXTRA];
+    let vals: Vec<f64> = match obj.get("extra") {
+        Some(serde_json::Value::Array(l)) => l.iter().map(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())).unwrap_or(0.0)).collect(),
+        Some(serde_json::Value::String(s)) => s.split(',').map(|v| v.trim().parse().unwrap_or(0.0)).collect(),
+        _ => vec![],
+    };
+    for (x, v) in extra.iter_mut().zip(vals) {
+        *x = v.round_ties_even().clamp(-1000.0, 1000.0) as i32;
+    }
     let a = Adjust {
         red: r("red", 1000.0),
         green: r("green", 1000.0),
@@ -1266,6 +1304,7 @@ pub fn adjust_from_json(v: &serde_json::Value) -> Option<Adjust> {
         tone,
         black: r("black", colour::LEVELS_MAX as f64),
         white: r("white", colour::LEVELS_MAX as f64),
+        extra,
     };
     a.clean()
 }
@@ -1299,6 +1338,10 @@ pub struct ExportRequest {
     pub rpd_balance: Option<[[f32; 3]; 2]>,
     /// The prescan's frames: the scene balance weighs against the roll.
     pub roll_centres: Option<Vec<i64>>,
+    /// The prescan's leader film base (`Meta::leader`), handed to an external engine.
+    pub leader: Option<[f32; 3]>,
+    /// RGB scan-to-calibration LED duty ratio (`Meta::duty_ratio`), handed to an external engine.
+    pub duty_ratio: Option<[f32; 3]>,
     pub film: FilmKind,
     pub flare: Option<[f32; 3]>,
     pub dx_film: Option<Film>,
@@ -1321,6 +1364,9 @@ pub struct ExportRequest {
     /// three shifts) and takes this colour (RPD, per channel, summing to 0) instead of its own. None: each
     /// frame its own ([`Previewer::roll_colour`] gives the roll's, so an export of some frames matches).
     pub colour_lock: Option<[f32; 3]>,
+    /// A registered colour engine by id ([`engine::register`]), in place of `color_engine` for colour
+    /// negatives; None: [`Env::engine`].
+    pub engine: Option<String>,
 }
 
 impl ExportRequest {
@@ -1338,6 +1384,8 @@ impl ExportRequest {
             frame_w: meta.frame_w,
             rpd_balance: meta.rpd_balance.map(|b| b.map(f32s)),
             roll_centres: Some(meta.centres.clone()),
+            leader: meta.leader.map(f32s),
+            duty_ratio: meta.duty_ratio.map(f32s),
             film: meta.film,
             flare: meta.flare.map(f32s),
             dx_film: None,
@@ -1350,6 +1398,7 @@ impl ExportRequest {
             black_point: false,
             measure_inset: 0.0,
             colour_lock: None,
+            engine: None,
         }
     }
 
@@ -1441,6 +1490,38 @@ impl Orient {
     }
 }
 
+/// A registered engine opened on a roll, and each export frame's index in the roll it analysed.
+type SharedExt = (std::sync::Arc<dyn engine::RollEngine>, Vec<usize>);
+
+#[derive(Clone, PartialEq)]
+struct ExtKey {
+    id: String,
+    film: FilmKind,
+    eeprom_dir: Option<PathBuf>,
+    roll_centres: Option<Vec<i64>>,
+    frame_w: usize,
+    leader: Option<[f32; 3]>,
+    duty_ratio: Option<[f32; 3]>,
+}
+
+impl ExtKey {
+    fn from_req(env: &Env, req: &ExportRequest) -> Option<Self> {
+        let id = req.engine.as_ref().or(env.engine.as_ref())?;
+        if req.film != FilmKind::C41 {
+            return None;
+        }
+        Some(ExtKey {
+            id: id.clone(),
+            film: req.film,
+            eeprom_dir: env.eeprom_dir.clone(),
+            roll_centres: req.roll_centres.clone(),
+            frame_w: req.frame_w,
+            leader: req.leader,
+            duty_ratio: req.duty_ratio,
+        })
+    }
+}
+
 /// What turns a cropped negative into the picture: the film's colour path,
 /// the scene balance of the roll and the per-picture tables. Shared by the
 /// export and the Adjust previews, so both render the same.
@@ -1487,6 +1568,8 @@ struct Renderer {
     black_point: bool,
     /// [`ExportRequest::measure_inset`].
     measure_inset: f32,
+    /// A registered engine rendering this roll's colour negatives.
+    ext: Option<SharedExt>,
 }
 
 /// Saturation / tone tables a renderer keeps of each kind (least recently used dropped first): ~1.7 MB each,
@@ -1610,19 +1693,50 @@ fn cached<K: std::hash::Hash + Eq + Copy, V: Clone, E>(cache: &Mutex<Lru<K, V>>,
 
 impl Renderer {
     /// `crops`: the frames to render; the scene balance weighs them against
-    /// `roll` (the prescan's frames).
+    /// `roll` (the prescan's frames). `reused_ext`, when given, skips opening
+    /// a fresh registered engine (used when exporting from Adjust).
     fn new(
         env: &Env,
         req: &ExportRequest,
         crops: &[ArrayView3<u16>],
         roll: Option<&[ArrayView3<u16>]>,
+        reused_ext: Option<SharedExt>,
         progress: Option<Progress>,
     ) -> Result<Renderer, String> {
         let engine = req.color_engine.engine();
         let slide = if req.film == FilmKind::Slide { Some(env.slide_path()?) } else { None };
+        let ext = match (reused_ext, req.engine.as_ref().or(env.engine.as_ref()), req.film) {
+            (Some(reused), Some(_), FilmKind::C41) => Some(reused),
+            (None, Some(id), FilmKind::C41) => {
+                let f = engine::get(id).ok_or_else(|| format!("no colour engine {id:?} in this program"))?;
+                if !f.available() {
+                    return Err(format!("colour engine {id:?}: its data is missing"));
+                }
+                emit(progress, &format!("{}: analysing the roll", f.name()), 0.0);
+                let k = rot_k(req.rotate);
+                // the whole roll, each export crop in place of the roll frame it sits on
+                let (order, map) = analysis_set(&req.centres, req.roll_centres.as_deref().filter(|_| roll.is_some()), req.frame_w);
+                let upright: Vec<ArrayView3<u16>> = order
+                    .iter()
+                    .map(|s| match *s {
+                        AnalysisFrame::Crop(i) => rot90(crops[i].view(), k),
+                        AnalysisFrame::Roll(j) => rot90(roll.unwrap()[j].view(), k),
+                    })
+                    .collect();
+                let ctx = engine::EngineCtx {
+                    eeprom_dir: env.eeprom_dir.clone(),
+                    leader: req.leader.map(|b| b.map(f64::from)),
+                    duty_ratio: req.duty_ratio.map(|r| r.map(f64::from)),
+                    progress,
+                };
+                let opened: std::sync::Arc<dyn engine::RollEngine> = std::sync::Arc::from(f.open(&ctx, &upright)?);
+                Some((opened, map))
+            }
+            _ => None,
+        };
         let oem = env.oem_path_for(req.color_engine);
         let mut balance = engine::SceneBalance::default();
-        if slide.is_none() {
+        if slide.is_none() && ext.is_none() {
             if oem.is_some() && engine.balance_on(env) {
                 emit(progress, "OEM scene balance", 0.0);
             }
@@ -1662,6 +1776,7 @@ impl Renderer {
             ebp_noise: env.ebp_noise,
             black_point: req.black_point,
             measure_inset: req.measure_inset,
+            ext,
         })
     }
 
@@ -1713,6 +1828,12 @@ impl Renderer {
         self.engine.decisions_from(base, adj)
     }
 
+    /// Frame `i`'s `part` through the registered engine, shrunk `shrink` times (`adj` as the operator set it).
+    fn render_ext(&self, (e, map): &SharedExt, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>, shrink: usize) -> Result<(Picture16Owned, Array3<u8>), String> {
+        let (p, r) = e.render(map[i], part, adj, shrink)?;
+        Ok((Picture16Owned::Rgb(p), r))
+    }
+
     /// [`Renderer::render`], with the engine's decisions taken from `decisions` when given (and it has them).
     fn render_with(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>, decisions: Option<&pakon_image::ebp::HqParams>) -> Result<(Picture16Owned, Array3<u8>), String> {
         let colour_adj = adj.and_then(|a| a.without_levels());
@@ -1741,6 +1862,11 @@ impl Renderer {
 
     /// [`Self::render_with`] before the levels.
     fn render_colour(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>, decisions: Option<&pakon_image::ebp::HqParams>) -> Result<(Picture16Owned, Array3<u8>), String> {
+        if let Some(e) = &self.ext {
+            return self.render_ext(e, i, part, adj, 1);
+        }
+        let adj = adj.and_then(|a| a.built_in());
+        let adj = adj.as_ref();
         let grey = self.grey;
         if let Some(sp) = &self.slide {
             let p = match adj {
@@ -1780,6 +1906,48 @@ impl Renderer {
     }
 }
 
+/// A frame of the roll an engine analyses: an export crop, or a roll frame
+/// no crop sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AnalysisFrame {
+    Crop(usize),
+    Roll(usize),
+}
+
+/// The frames an engine analyses, in roll order, and each export crop's
+/// index among them: every roll frame, the one an export crop sits on
+/// (centres within half a frame, nearest first, one crop each) replaced by
+/// that crop; crops on no roll frame added where their centres fall.
+/// Without the roll, the crops alone.
+fn analysis_set(centres: &[i64], roll: Option<&[i64]>, frame_w: usize) -> (Vec<AnalysisFrame>, Vec<usize>) {
+    let roll = roll.unwrap_or(&[]);
+    let mut pairs: Vec<(i64, usize, usize)> = (0..centres.len())
+        .flat_map(|i| (0..roll.len()).map(move |j| (i, j)))
+        .map(|(i, j)| ((centres[i] - roll[j]).abs(), i, j))
+        .filter(|&(d, _, _)| d <= frame_w as i64 / 2)
+        .collect();
+    pairs.sort();
+    let (mut on, mut taken) = (vec![None; centres.len()], vec![false; roll.len()]);
+    for (_, i, j) in pairs {
+        if on[i].is_none() && !taken[j] {
+            on[i] = Some(j);
+            taken[j] = true;
+        }
+    }
+    // (position along the ribbon, frame)
+    let mut all: Vec<(i64, AnalysisFrame)> = (0..roll.len()).filter(|&j| !taken[j]).map(|j| (roll[j], AnalysisFrame::Roll(j))).collect();
+    all.extend((0..centres.len()).map(|i| (on[i].map_or(centres[i], |j| roll[j]), AnalysisFrame::Crop(i))));
+    all.sort_by_key(|&(c, f)| (c, matches!(f, AnalysisFrame::Roll(_))));
+    let order: Vec<AnalysisFrame> = all.into_iter().map(|(_, f)| f).collect();
+    let mut map = vec![0; centres.len()];
+    for (k, f) in order.iter().enumerate() {
+        if let AnalysisFrame::Crop(i) = *f {
+            map[i] = k;
+        }
+    }
+    (order, map)
+}
+
 /// The export's quarter turns (counter-clockwise) from its `rotate`.
 fn rot_k(rotate: i32) -> usize {
     rotate.div_euclid(90).rem_euclid(4) as usize
@@ -1805,9 +1973,21 @@ pub struct Exported<'a> {
 /// render and write the TIFFs and JPEGs. Frames render in parallel, as many
 /// as memory allows.
 pub fn export_frames(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> Result<Vec<FrameFiles>, String> {
+    export_frames_reusing(env, req, None, progress)
+}
+
+/// As [`export_frames`], reusing `reuse`'s already-opened registered colour
+/// engine when it matches `req` (same ribbon, boxes, rotation, engine, EEPROM,
+/// and roll framing).
+pub fn export_frames_reusing(
+    env: &Env,
+    req: &ExportRequest,
+    reuse: Option<&Previewer>,
+    progress: Option<Progress>,
+) -> Result<Vec<FrameFiles>, String> {
     std::fs::create_dir_all(&env.work_dir).map_err(|e| format!("{}: {e}", env.work_dir.display()))?;
     env.clear_work(false);
-    export_frames_with(env, req, progress, |f| {
+    export_frames_with_reusing(env, req, reuse, progress, |f| {
         let k = f.index;
         let files = FrameFiles {
             index: k,
@@ -1835,11 +2015,22 @@ pub fn export_frames_with<T: Send>(
     progress: Option<Progress>,
     save: impl Fn(&Exported) -> Result<T, String> + Sync,
 ) -> Result<Vec<T>, String> {
+    export_frames_with_reusing(env, req, None, progress, save)
+}
+
+fn export_frames_with_reusing<T: Send>(
+    env: &Env,
+    req: &ExportRequest,
+    reuse: Option<&Previewer>,
+    progress: Option<Progress>,
+    save: impl Fn(&Exported) -> Result<T, String> + Sync,
+) -> Result<Vec<T>, String> {
     let npy = Npy::open(&req.ribbon)?;
     let rgb = npy.view3()?;
     let base_k = rot_k(req.rotate);
     let n = req.centres.len();
-    let frame_rows = req.frame_rows(rgb.len_of(Axis(0)));
+    let ribbon_rows = rgb.len_of(Axis(0));
+    let frame_rows = req.frame_rows(ribbon_rows);
     let crops = row_views(rgb, &frame_rows);
 
     let ir_npy = if req.ice && env.ir_ribbon_path().is_file() { Some(Npy::open(&env.ir_ribbon_path())?) } else { None };
@@ -1853,8 +2044,9 @@ pub fn export_frames_with<T: Send>(
     let use_dice = ir_rib.is_some() && env.dice_on();
 
     // OEM scene balance of the confirmed frames against the whole roll.
-    let roll = req.roll_rows(rgb.len_of(Axis(0))).map(|r| row_views(rgb, &r));
-    let renderer = Renderer::new(env, req, &crops, roll.as_deref(), progress)?;
+    let roll = req.roll_rows(ribbon_rows).map(|r| row_views(rgb, &r));
+    let reused_ext = reuse.and_then(|p| p.reusable_ext(env, req, ribbon_rows));
+    let renderer = Renderer::new(env, req, &crops, roll.as_deref(), reused_ext, progress)?;
 
     // frame `i` with its dust removed (when there is an IR plane), None without.
     // When `use_dice`, the caller supplies its worker-local owned `Dice` VM so it drops cleanly on exit.
@@ -2037,6 +2229,8 @@ pub struct Previewer {
     /// The (frame, factor) crops being shrunk right now.
     big_busy: InFlight<(usize, usize)>,
     base_k: usize,
+    /// Inputs `renderer.ext` was opened with, so `export_frames_reusing` can safely share it.
+    ext_key: Option<ExtKey>,
     /// PSI 2.4: the EBP decisions of each frame's full-resolution render, per adjustment (lazily, once):
     /// a preview shrunk f times has no grain, so estimating on it gives other gamma / noise decisions
     /// than the export.
@@ -2057,7 +2251,8 @@ pub fn previewer(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> 
     let rows = req.frame_rows(rgb.len_of(Axis(0)));
     let crops = row_views(rgb, &rows);
     let roll = req.roll_rows(rgb.len_of(Axis(0))).map(|r| row_views(rgb, &r));
-    let renderer = Renderer::new(env, req, &crops, roll.as_deref(), progress)?;
+    let renderer = Renderer::new(env, req, &crops, roll.as_deref(), None, progress)?;
+    let ext_key = renderer.ext.as_ref().and_then(|_| ExtKey::from_req(env, req));
     emit(progress, "Preparing the previews", 0.5);
     let small = crops
         .iter()
@@ -2076,6 +2271,7 @@ pub fn previewer(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> 
         big: Mutex::new(Lru::new(if env.low_memory { 1 } else { BIG_KEPT })),
         big_busy: InFlight::new(),
         base_k: rot_k(req.rotate),
+        ext_key,
         decisions: Mutex::new(Lru::new(DECISIONS_KEPT)),
         decisions_busy: InFlight::new(),
         fields: Mutex::new(Lru::new(if env.low_memory { 1 } else { fields_kept(total_ram()) })),
@@ -2111,6 +2307,30 @@ impl Previewer {
     pub fn release_kept(&self) {
         lock(&self.fields).clear();
         lock(&self.big).clear();
+    }
+
+    /// Return the already-opened registered colour engine if it was built for the same
+    /// ribbon, rotation, engine, EEPROM, and roll framing as `req`, and every requested
+    /// box matches a box in `self.rows` (exact match or subset export).
+    fn reusable_ext(&self, env: &Env, req: &ExportRequest, ribbon_rows: usize) -> Option<SharedExt> {
+        let (eng, map) = self.renderer.ext.as_ref()?;
+        let want_key = ExtKey::from_req(env, req)?;
+        if self.ext_key.as_ref() != Some(&want_key)
+            || self.ribbon != req.ribbon
+            || self.base_k != rot_k(req.rotate)
+        {
+            return None;
+        }
+        let want_rows = req.frame_rows(ribbon_rows);
+        if self.rows == want_rows {
+            return Some((eng.clone(), map.clone()));
+        }
+        let mut sub_map = Vec::with_capacity(want_rows.len());
+        for box_rows in &want_rows {
+            let j = self.rows.iter().position(|r| r == box_rows)?;
+            sub_map.push(map[j]);
+        }
+        Some((eng.clone(), sub_map))
     }
 
     /// Frame `i`'s negative with its long side at `px` or under: the kept
@@ -2176,8 +2396,20 @@ impl Previewer {
     /// shows, not the same.
     pub fn render_rgb(&self, i: usize, adj: Option<&Adjust>, orient: Orient, px: usize) -> Result<Array3<u8>, String> {
         let (crop, f) = self.crop(i, px)?;
-        let adj_full = adj.and_then(|a| Adjust { sharpness: 0, contrast: 0, saturation: 0, tone: Tone::None, ..*a }.clean());
-        let adj = adj.and_then(|a| Adjust { sharpness: a.sharpness / f as i32, ..*a }.clean());
+        if let Some((e, map)) = &self.renderer.ext {
+            let part = orient.apply(crop.view(), self.base_k).as_standard_layout().into_owned();
+            // the engine renders the colour; the levels come after, as in Renderer::render_with
+            let colour_adj = adj.and_then(|a| a.without_levels());
+            let mut rendered = e.render_preview_u8(map[i], part.view(), colour_adj.as_ref(), f)?;
+            if let Some(lv) = adj.and_then(|a| a.levels()) {
+                let t8: Vec<u8> = (0..=255u32).map(|v| (lv(v as f32 / 255.0) * 255.0).round() as u8).collect();
+                rendered.mapv_inplace(|v| t8[v as usize]);
+            }
+            return Ok(rendered);
+        }
+        let adj = adj.and_then(|a| a.built_in());
+        let adj_full = adj.and_then(|a| Adjust { sharpness: 0, contrast: 0, saturation: 0, tone: Tone::None, ..a }.clean());
+        let adj = adj.and_then(|a| Adjust { sharpness: a.sharpness / f as i32, ..a }.clean());
         let adj = adj.as_ref();
         let oriented = orient.apply(crop.view(), self.base_k);
         let part = oriented.as_standard_layout();
@@ -2220,6 +2452,20 @@ mod colour_lock_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn analysis_set_takes_the_roll() {
+        use AnalysisFrame::*;
+        // crops on roll frames 1 and 3 (one moved a little), one between frames, none for 0 and 2
+        let (order, map) = analysis_set(&[2000, 4100, 3600], Some(&[0, 1000, 2000, 3000, 4000]), 1000);
+        assert_eq!(order, vec![Roll(0), Roll(1), Crop(0), Roll(3), Crop(2), Crop(1)]);
+        assert_eq!(map, vec![2, 5, 4]);
+        // crops matching the roll exactly: the roll itself
+        let (order, map) = analysis_set(&[0, 1000], Some(&[0, 1000]), 1000);
+        assert_eq!((order, map), (vec![Crop(0), Crop(1)], vec![0, 1]));
+        // no roll: the crops
+        assert_eq!(analysis_set(&[5, 1], None, 1000).1, vec![1, 0]);
+    }
 
     #[test]
     fn lru_drops_only_the_least_recently_used() {
@@ -2342,6 +2588,7 @@ mod tests {
             ebp_noise: true,
             black_point: false,
             measure_inset: 0.0,
+            ext: None,
         }
     }
 
@@ -2370,6 +2617,7 @@ mod tests {
             big: Mutex::new(Lru::new(BIG_KEPT)),
         big_busy: InFlight::new(),
             base_k,
+            ext_key: None,
             decisions: Mutex::new(Lru::new(DECISIONS_KEPT)),
             decisions_busy: InFlight::new(),
             fields: Mutex::new(Lru::new(2)),
@@ -2556,5 +2804,101 @@ mod tests {
         assert_eq!((a.red, a.blue, a.saturation, a.tone), (12, -30, 5, Tone::None));
         assert_eq!(adjust_from_json(&serde_json::json!({"red": 0.4})), None);
         assert_eq!(adjust_from_json(&serde_json::Value::Null), None);
+        // a registered engine's controls: JSON lists and query strings alike; dropped on built-in paths
+        for v in [serde_json::json!({"extra": [0, 6, "-2"]}), serde_json::json!({"extra": "0, 6,-2"})] {
+            let a = adjust_from_json(&v).unwrap();
+            assert_eq!(a.extra, [0, 6, -2, 0, 0, 0, 0, 0]);
+            assert_eq!(a.built_in(), None);
+        }
+        assert_eq!(adjust_from_json(&serde_json::json!({"extra": [0, 0]})), None);
+        let a = adjust_from_json(&serde_json::json!({"extra": [5000, 1, 2, 3, 4, 5, 6, 7, 8, 9], "red": 25})).unwrap();
+        assert_eq!(a.extra, [1000, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(a.built_in(), Some(Adjust { red: 25, ..Default::default() }));
+    }
+
+    #[test]
+    fn export_reuses_previewer_ext_engine_when_matching() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct CountingEngine {
+            opens: Arc<AtomicUsize>,
+        }
+        struct DummyRoll;
+        impl engine::RollEngine for DummyRoll {
+            fn render(&self, _i: usize, part: ArrayView3<u16>, _adj: Option<&Adjust>, _shrink: usize) -> Result<(Array3<u16>, Array3<u8>), String> {
+                let (h, w, c) = part.dim();
+                Ok((Array3::zeros((h, w, c)), Array3::zeros((h, w, c))))
+            }
+        }
+        impl engine::EngineFactory for CountingEngine {
+            fn id(&self) -> &'static str { "test_reuse_ext" }
+            fn name(&self) -> &'static str { "Test Reuse Ext" }
+            fn available(&self) -> bool { true }
+            fn open(&self, _ctx: &engine::EngineCtx, _frames: &[ArrayView3<u16>]) -> Result<Box<dyn engine::RollEngine>, String> {
+                self.opens.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(DummyRoll))
+            }
+        }
+
+        let opens = Arc::new(AtomicUsize::new(0));
+        engine::register(Arc::new(CountingEngine { opens: opens.clone() }));
+
+        let dir = std::env::temp_dir().join(format!("pakon_roll_reuse_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ribbon = dir.join("ribbon.npy");
+        let arr = Array3::<u16>::from_elem((40, 20, 3), 1000);
+        ndarray_npy::write_npy(&ribbon, &arr).unwrap();
+
+        let env = Env::from_env(&dir, None);
+        let mut req = ExportRequest {
+            ribbon: ribbon.clone(),
+            base: [1000.0; 3],
+            centres: vec![10, 30],
+            widths: Some(vec![16, 16]),
+            rotate: 90,
+            frame_w: 16,
+            rpd_balance: None,
+            roll_centres: Some(vec![10, 30]),
+            leader: None,
+            duty_ratio: None,
+            film: FilmKind::C41,
+            flare: None,
+            dx_film: None,
+            ice: false,
+            sba_dpi: None,
+            scene_dmin: None,
+            adjustments: None,
+            orient: None,
+            color_engine: ColorEngine::Psi3,
+            black_point: false,
+            colour_lock: None,
+            engine: Some("test_reuse_ext".into()),
+            measure_inset: 0.0,
+        };
+
+        let prev = previewer(&env, &req, None).unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Matching export reuses Previewer's RollEngine (0 extra opens)
+        let out = export_frames_with_reusing(&env, &req, Some(&prev), None, |f| Ok(f.index)).unwrap();
+        assert_eq!(out, vec![1, 2]);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Subset export (only the 2nd frame) also reuses Previewer's RollEngine (0 extra opens)
+        let mut sub_req = req.clone();
+        sub_req.centres = vec![30];
+        sub_req.widths = Some(vec![16]);
+        let out_sub = export_frames_with_reusing(&env, &sub_req, Some(&prev), None, |f| Ok(f.index)).unwrap();
+        assert_eq!(out_sub, vec![1]);
+        assert_eq!(opens.load(Ordering::SeqCst), 1);
+
+        // Changed crop boxes force a fresh open
+        req.centres = vec![12, 30];
+        let _ = export_frames_with_reusing(&env, &req, Some(&prev), None, |f| Ok(f.index)).unwrap();
+        assert_eq!(opens.load(Ordering::SeqCst), 2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
