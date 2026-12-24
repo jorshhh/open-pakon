@@ -2298,7 +2298,7 @@ mod tests {
 
     /// A PSI 2.4 renderer on made-up OEM data (a curved matrix, SCP LUTs, per-frame KCDFS shifts), enough
     /// to run its field and decisions.
-    fn psi24_test_renderer(frames: usize) -> Renderer {
+    pub(crate) fn psi24_test_renderer(frames: usize) -> Renderer {
         let mut negmat: Matrix = [[0.0; 10]; 3];
         for c in 0..3 {
             negmat[c][c] = 0.55 + 0.05 * c as f32;
