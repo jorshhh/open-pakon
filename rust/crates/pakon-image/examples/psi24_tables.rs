@@ -1,56 +1,47 @@
-//! Provenance for the two Kodak CMM tables the PSI 2.4 render uses (`assets/cmm65.u16`, `assets/cmm65_u8.u8`).
+//! Checks the PSI 2.4 render's Kodak CMM (`assets/cmm31.u16`, `assets/cmm31_curve.u16`, `psi24::cmm_u8` and
+//! `psi24::cmm_float`) against colours the real `kodakcms.dll` evaluated (`SpCombineXforms(rpd.pf, srgb.pf)` +
+//! `SpEvaluate`), captured by the harness `psi24-cmm` (not in this repo; see `docs/IMAGING.md`, "Capture harnesses"):
 //!
-//! Both are the real Kodak CMM (`SpCombineXforms(rpd.pf, srgb.pf)` + `SpEvaluate`) sampled on a 65^3 grid with
-//! input levels `round(i * 4095 / 64)`, run by the Windows harness `psi24-cmm` (not in this repo; see
-//! `docs/IMAGING.md`, "Capture harnesses"). The harness writes planar output (channel, b, g, r; R varies
-//! fastest); this reorders it to R-major (r, g, b, channel):
+//!   cargo run --release -p pakon-image --example psi24_tables -- <psi24-cmm dir>
 //!
-//!   `C65_u16_type5_16bit.bin` (`SpEvaluate` output type 5, u16 LE, 0..65535) -> `cmm65.u16`
-//!   `C65_u8.bin`              (output type 1, u8, what the render uses)       -> `cmm65_u8.u8`
-//!
-//!   cargo run --release -p pakon-image --example psi24_tables -- <psi24-cmm out dir> [<output dir>]
-//!
-//! Without an output dir it only checks the result against the committed tables and exits 1 on a difference;
-//! with one, it also writes the tables there.
-use std::path::{Path, PathBuf};
+//! For each `inputs/<name>.u16` (planar u16 LE RPD) it reads `out/<name>_u8.bin` (output type 1, what the render
+//! uses) and `out/<name>_u16_type5_16bit.bin` (type 5, 0..65535). Exits 1 if any 8-bit value differs, or the float
+//! path is more than 0.1 levels from the 16-bit output.
+use pakon_image::psi24;
+use std::path::Path;
 
-const N: usize = 65;
+fn read(p: &Path) -> Vec<u8> {
+    std::fs::read(p).unwrap_or_else(|e| panic!("{}: {e}", p.display()))
+}
 
-/// `planar` (channel, b, g, r, each sample `size` bytes) reordered to (r, g, b, channel).
-fn r_major(planar: &[u8], size: usize) -> Vec<u8> {
-    let mut out = vec![0u8; planar.len()];
-    for c in 0..3 {
-        for b in 0..N {
-            for g in 0..N {
-                for r in 0..N {
-                    let from = (((c * N + b) * N + g) * N + r) * size;
-                    let to = (((r * N + g) * N + b) * 3 + c) * size;
-                    out[to..to + size].copy_from_slice(&planar[from..from + size]);
-                }
-            }
-        }
-    }
-    out
+fn u16s(p: &Path) -> Vec<u16> {
+    read(p).as_chunks::<2>().0.iter().map(|&v| u16::from_le_bytes(v)).collect()
 }
 
 fn main() {
-    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    let Some(src) = args.first() else {
-        eprintln!("usage: psi24_tables <psi24-cmm out dir> [<output dir>]");
+    let Some(dir) = std::env::args_os().nth(1) else {
+        eprintln!("usage: psi24_tables <psi24-cmm dir>");
         std::process::exit(2);
     };
-    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let dir = Path::new(&dir);
     let mut bad = false;
-    for (name, size, out) in [("C65_u16_type5_16bit.bin", 2, "cmm65.u16"), ("C65_u8.bin", 1, "cmm65_u8.u8")] {
-        let planar = std::fs::read(src.join(name)).unwrap_or_else(|e| panic!("{}: {e}", src.join(name).display()));
-        assert_eq!(planar.len(), 3 * N * N * N * size, "{name}: not a 3 x 65^3 grid of {size}-byte samples");
-        let table = r_major(&planar, size);
-        let same = std::fs::read(assets.join(out)).is_ok_and(|c| c == table);
-        println!("{out} {}", if same { "identical to the committed table" } else { "DIFFERS from the committed table" });
-        bad |= !same;
-        if let Some(dst) = args.get(1) {
-            std::fs::write(dst.join(out), &table).unwrap_or_else(|e| panic!("{}: {e}", dst.join(out).display()));
+    for name in ["C65", "C33", "C17off", "C1D"] {
+        let x = u16s(&dir.join(format!("inputs/{name}.u16")));
+        let real8 = read(&dir.join(format!("out/{name}_u8.bin")));
+        let real16 = u16s(&dir.join(format!("out/{name}_u16_type5_16bit.bin")));
+        assert!(x.len() == real8.len() && x.len() == real16.len(), "{name}: sizes differ");
+        let n = x.len() / 3;
+        let (mut wrong, mut worst) = (0usize, 0f32);
+        for i in 0..n {
+            let rpd = [x[i], x[n + i], x[2 * n + i]];
+            let (a, f) = (psi24::cmm_u8(rpd), psi24::cmm_float(rpd.map(f32::from)));
+            for c in 0..3 {
+                wrong += usize::from(a[c] != real8[c * n + i]);
+                worst = worst.max((f[c] - real16[c * n + i] as f32 / 257.0).abs());
+            }
         }
+        println!("{name}: {n} colours, {wrong} 8-bit values differ, float path within {worst:.4} levels of the 16-bit output");
+        bad |= wrong > 0 || worst > 0.1;
     }
     std::process::exit(i32::from(bad));
 }

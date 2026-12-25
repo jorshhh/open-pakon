@@ -229,6 +229,10 @@ fn blur_floor(src: &[i32], w: usize, h: usize, k: &[i32], shift: u32) -> Vec<i32
     out
 }
 
+/// The "one half" the DLL adds before it truncates (f64 at 0x10284948 and 0x10284e40). The excess matters: it takes
+/// products that are exactly .5, or a rounding error below it, to the next integer, and negative ones too.
+const HALF: f64 = 0.50000000001;
+
 /// Result of [`gain_and_offset`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GainInfo {
@@ -267,8 +271,8 @@ pub fn gain_and_offset(img: &mut Planes) -> GainInfo {
         });
         hist[c] = blur_v_hist(&tmp, w, h, &K5, 4, |v| v.clamp(0, 255) as usize);
     }
-    let nb = (n as f64 * BLACK_PCT * 0.01 + 0.5) as u64;
-    let nw = (n as f64 * WHITE_PCT * 0.01 + 0.5) as u64;
+    let nb = (n as f64 * BLACK_PCT * 0.01 + HALF) as u64;
+    let nw = (n as f64 * WHITE_PCT * 0.01 + HALF) as u64;
     let mut lo = [0i32; 3];
     let mut hi = [0i32; 3];
     let mut valid = [false; 3];
@@ -320,13 +324,13 @@ pub fn gain_and_offset(img: &mut Planes) -> GainInfo {
     };
     let s: [f64; 3] = std::array::from_fn(|c| if r2[c] > 0 { 255.0 / r2[c] as f64 } else { 1.0 });
     let off: [i32; 3] = std::array::from_fn(|c| if r2[c] > 0 { lo[c] } else { 0 });
-    let lut8: [Vec<i32>; 3] = std::array::from_fn(|c| (0..256).map(|v| ((((v - off[c]) as f64 * s[c]) + 0.5).floor() as i32).clamp(0, 255)).collect());
+    let lut8: [Vec<i32>; 3] = std::array::from_fn(|c| (0..256).map(|v| ((((v - off[c]) as f64 * s[c]) + HALF).floor() as i32).clamp(0, 255)).collect());
     // Luma histogram of the stage-1 image (unblurred).
     let h2 = par_hist256(n, |i| {
         let m: i32 = (0..3).map(|c| lut8[c][(img.p[c][i] >> 4) as usize]).sum();
         ((3 + 2 * m) / 6) as usize
     });
-    let cnt2 = (n as f64 * SH_PCT * 0.03 + 0.5) as u64;
+    let cnt2 = (n as f64 * SH_PCT * 0.03 + HALF) as u64;
     let mut b = 3usize;
     let mut acc = h2[2] + h2[3] + h2[4];
     while acc < cnt2 && b < 255 {
@@ -350,7 +354,9 @@ pub fn gain_and_offset(img: &mut Planes) -> GainInfo {
     let stage1_only = (lo2 <= SHADOW_THR && HIGHLIGHT_THR <= hi2) || (hi2 as f64) < lo2 as f64 + 63.75;
     if stage1_only {
         for c in 0..3 {
-            luts[c] = (0..=MAXV).map(|x| ((x as f64 - (off[c] << 4) as f64) * s[c]).floor().clamp(0.0, MAXV as f64) as u16).collect();
+            luts[c] = (0..=MAXV)
+                .map(|x| (((x as f64 / 16.0 - off[c] as f64) * s[c] + HALF).floor().clamp(0.0, 255.0) as u16) << 4)
+                .collect();
         }
     } else {
         let tgt_lo = if lo2 > SHADOW_THR { lo2 * 2 / 3 } else { lo2 };
@@ -375,14 +381,13 @@ pub fn gain_and_offset(img: &mut Planes) -> GainInfo {
                     } else {
                         th + (y1 - h2) * k2
                     };
-                    ((y + 0.5).floor().clamp(0.0, 255.0) as u16) << 4
+                    ((y + HALF).floor().clamp(0.0, 255.0) as u16) << 4
                 })
                 .collect();
         }
     }
     for c in 0..3 {
-        // the DLL stores a byte: keep no fractional bits of the 12-bit stage-1 LUT (folded into the LUT, one pass)
-        let l: Vec<u16> = luts[c].iter().map(|&v| (((v as u32 + 8) >> 4).min(255) << 4) as u16).collect();
+        let l = &luts[c];
         img.p[c].par_iter_mut().for_each(|v| *v = l[(*v as usize).min(MAXV)]);
     }
     GainInfo { lo, hi, lo2, hi2, k1, p: k1 * gain_avg, off, s, knee }
@@ -517,7 +522,9 @@ pub fn gamma_correction(img: &mut Planes, p: f64, mode: Gamma) -> f64 {
         Gamma::Auto { cap } => estimate_gamma(img).gamma.min(cap),
     };
     {
-        // 256-entry tables, chroma term truncated toward zero (checked against the real stage dumps).
+        // 256-entry tables; the per-pixel arithmetic is the DLL's (0x10175a56): chroma `u = (2 v + 3) / 6` (C
+        // division) with v = 2G - R - B for G, but the negated G + B - 2R and R + G - 2B for R and B, and
+        // `(u * gain) >> 12` (floored) added for G and subtracted for R and B, which so round the other way.
         const M8: i32 = 255;
         let lut8: Vec<i32> = (0..=M8).map(|i| ((M8 as f64 * (i as f64 / M8 as f64).powf(g) + 0.5).floor() as i32).clamp(0, M8)).collect();
         let gain8: Vec<i32> = (0..=M8)
@@ -535,9 +542,10 @@ pub fn gamma_correction(img: &mut Planes, p: f64, mode: Gamma) -> f64 {
             let (r8, g8, b8) = ((*r >> 4) as i32, (*g_ >> 4) as i32, (*b >> 4) as i32);
             let l = ((r8 + g8 + b8) + 1) / 3;
             let (ln, gk) = (lut8[l as usize], gain8[l as usize]);
-            for (v, c) in [(r, r8), (g_, g8), (b, b8)] {
-                *v = ((ln + ((c - l) * gk) / 4096).clamp(0, M8) as u16) << 4;
-            }
+            let term = |v: i32| (((2 * v + 3) / 6) * gk) >> 12;
+            *r = ((ln - term(g8 + b8 - 2 * r8)).clamp(0, M8) as u16) << 4;
+            *g_ = ((ln + term(2 * g8 - r8 - b8)).clamp(0, M8) as u16) << 4;
+            *b = ((ln - term(r8 + g8 - 2 * b8)).clamp(0, M8) as u16) << 4;
         });
     }
     g
@@ -563,9 +571,8 @@ pub fn enhanced_black_printing(img: &mut Planes, gamma: Gamma) -> (GainInfo, f64
 
 
 // ImaEBPNoiseFilterOp<uchar>, exec at 0x1016c830, decoded from the DLL (attributes at
-// +0xc4 = 20.0, +0xc8 = 2.0, +0xcc = 10.0) and checked against the stage dumps of four real
-// frames (99.9-100 % of samples exact). It is image-adaptive:
-//   1. noise estimate nv = sum((d*d + 32) >> 6) / (n*64 - 64) over the interior, d = the 3x3
+// +0xc4 = 20.0, +0xc8 = 2.0, +0xcc = 10.0). It is image-adaptive:
+//   1. noise estimate nv = sum((d*d + 32) >> 6) / (n*64 - 64) over all n pixels (edges replicated), d = the 3x3
 //      Laplacian (8*c - sum of the 8 neighbours) of R - B;
 //   2. luma Y = (R+G+B)/3; if nv > 0.25 Y is first blurred with [1 1 1; 1 8 1; 1 1 1] >> 4;
 //   3. detail hp3 = Y - lp3(Y), hp5 = Y - lp5(Y) (+128, byte): lp3 = [1 3 1]/5 horizontally and
@@ -578,19 +585,19 @@ pub fn enhanced_black_printing(img: &mut Planes, gamma: Gamma) -> (GainInfo, f64
 //      same 3x3 kernel, then smoothed by m = trunc(10 nv + .5): m < 3 [1 3 1]/5, 3 -> [1 2 1] >> 2,
 //      4..5 -> [1 4 6 4 1] >> 4, >= 6 -> binomial 9 >> 8 (horizontal then vertical, truncated);
 //   6. R = Y - (4 c1 + 3)/6 - c2, G = Y + (8 c1 + 3)/6, B = Y - (4 c1 + 3)/6 + c2 (C division).
-// Left out: the DLL's first output column/row of the 5-tap filter weighs 12:3:1 instead of
-// 11:4:1 (no measurable effect).
+// Edge quirks of the DLL's two high-pass blurs, reproduced in `nf_hp`: the first column of lp5 weighs 12:3:1
+// instead of 11:4:1, and the last row of lp3 takes the row above from column 0 (its pointer never advances).
+// Checked on nine real s2 -> s3 stage pairs (m = 0 to 6): every pixel equal.
 
 fn conv_sep(src: &[i32], w: usize, h: usize, co: &[i32], norm: impl Fn(i32) -> i32 + Sync) -> Vec<i32> {
-    conv_sep_v(src, w, h, co, co, norm)
+    conv_v(&conv_h(src, w, h, co, &norm), w, h, co, &norm)
 }
 
-/// [`conv_sep`] with its own taps `cv` for the vertical pass.
-fn conv_sep_v(src: &[i32], w: usize, h: usize, co: &[i32], cv: &[i32], norm: impl Fn(i32) -> i32 + Sync) -> Vec<i32> {
-    let k = co.len();
-    let l = (k - 1) / 2;
-    let mut tmp = vec![0i32; w * h];
-    tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
+/// Horizontal pass, edges replicated, `norm` applied to every sum.
+fn conv_h(src: &[i32], w: usize, h: usize, co: &[i32], norm: impl Fn(i32) -> i32 + Sync) -> Vec<i32> {
+    let l = (co.len() - 1) / 2;
+    let mut out = vec![0i32; w * h];
+    out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let s = &src[y * w..(y + 1) * w];
         for x in 0..w {
             let mut acc = 0;
@@ -601,13 +608,19 @@ fn conv_sep_v(src: &[i32], w: usize, h: usize, co: &[i32], cv: &[i32], norm: imp
             row[x] = norm(acc);
         }
     });
+    out
+}
+
+/// Vertical pass, edges replicated, `norm` applied to every sum.
+fn conv_v(src: &[i32], w: usize, h: usize, co: &[i32], norm: impl Fn(i32) -> i32 + Sync) -> Vec<i32> {
+    let l = (co.len() - 1) / 2;
     let mut out = vec![0i32; w * h];
     out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for x in 0..w {
             let mut acc = 0;
-            for (i, &c) in cv.iter().enumerate() {
+            for (i, &c) in co.iter().enumerate() {
                 let yy = (y as isize + i as isize - l as isize).clamp(0, h as isize - 1) as usize;
-                acc += c * tmp[yy * w + x];
+                acc += c * src[yy * w + x];
             }
             row[x] = norm(acc);
         }
@@ -642,9 +655,26 @@ fn blur_bp_trunc(src: &[i32], w: usize, h: usize) -> Vec<i32> {
 }
 
 fn nf_hp(y: &[i32], w: usize, h: usize, k: usize) -> Vec<usize> {
-    // The DLL's vertical lp3 (FUN_10170b90, k == 3) overwrites its row buffer before reloading it, so it
-    // weights rows (y-1, y, y+1) as [1, 2, 2]/5, not [1, 3, 1]/5 (a 0.2 px shift; horizontal stays [1, 3, 1]).
-    let lp = if k == 3 { conv_sep_v(y, w, h, &[1, 3, 1], &[1, 2, 2], |a| a / 5) } else { conv_sep(y, w, h, &[1, 4, 6, 4, 1], |a| a >> 4) };
+    let lp = if k == 3 {
+        // The DLL's vertical lp3 (FUN_10170b90, k == 3) overwrites its row buffer before reloading it, so it
+        // weights rows (y-1, y, y+1) as [1, 2, 2]/5, not [1, 3, 1]/5 (a 0.2 px shift; horizontal stays [1, 3, 1]).
+        let rows = conv_h(y, w, h, &[1, 3, 1], |a| a / 5);
+        let mut lp = conv_v(&rows, w, h, &[1, 2, 2], |a| a / 5);
+        // Last row (0x10170fed): 3 * row + (row + row above), but the sum in brackets is column 0's throughout.
+        let last = &rows[(h - 1) * w..];
+        let first_col = last[0] + rows[(h - 2) * w];
+        for (o, &v) in lp[(h - 1) * w..].iter_mut().zip(last) {
+            *o = (3 * v + first_col) / 5;
+        }
+        lp
+    } else {
+        // Horizontal first column (0x10170bb8): 12:3:1 instead of 11:4:1.
+        let mut rows = conv_h(y, w, h, &[1, 4, 6, 4, 1], |a| a >> 4);
+        for (o, s) in rows.chunks_exact_mut(w).zip(y.chunks_exact(w)) {
+            o[0] = (12 * s[0] + 3 * s[1] + s[2]) >> 4;
+        }
+        conv_v(&rows, w, h, &[1, 4, 6, 4, 1], |a| a >> 4)
+    };
     y.iter().zip(&lp).map(|(&a, &b)| ((a - b + 128) & 255) as usize).collect()
 }
 
@@ -652,7 +682,7 @@ fn nf_table(x: i32, gain: f64) -> [i32; 256] {
     std::array::from_fn(|k| {
         let d = k as i32 - 128;
         let v = if d >= x { d - x } else if d < -x { d + x } else { 0 };
-        if v == 0 { 0 } else { (v as f64 * gain + 0.5) as i32 }
+        if v == 0 { 0 } else { (v as f64 * gain + HALF) as i32 }
     })
 }
 
@@ -662,26 +692,27 @@ pub fn noise_level(r: &[i32], b: &[i32], w: usize, h: usize) -> f32 {
     noise_level_of_diff(&d, w, h)
 }
 
-/// [`noise_level`] from `R - B`. 0 (no noise) for a field with fewer than two
-/// interior pixels, where the DLL's denominator `n*64 - 64` is 0 or less.
+/// [`noise_level`] from `R - B`. The sum runs over every pixel, edges replicated (the DLL adds a one-pixel border;
+/// its own `nv` is matched to the last bit). 0 (no noise) for a field narrower or shorter than 3 pixels, which the
+/// Noise Filter leaves alone.
 fn noise_level_of_diff(d: &[i32], w: usize, h: usize) -> f32 {
-    if w < 3 || h < 3 || (w - 2) * (h - 2) < 2 {
+    if w < 3 || h < 3 {
         return 0.0;
     }
-    let sum: i64 = (1..h - 1)
+    let sum: i64 = (0..h)
         .into_par_iter()
         .map(|y| {
-            let mut s = 0i64;
-            for x in 1..w - 1 {
-                let i = y * w + x;
-                let nb = d[i - w - 1] + d[i - w] + d[i - w + 1] + d[i - 1] + d[i + 1] + d[i + w - 1] + d[i + w] + d[i + w + 1];
-                let v = 8 * d[i] - nb;
-                s += ((v * v + 32) >> 6) as i64;
-            }
-            s
+            let row = |y: usize| &d[y * w..(y + 1) * w];
+            let (a, m, b) = (row(y.saturating_sub(1)), row(y), row((y + 1).min(h - 1)));
+            let term = |l: usize, x: usize, r: usize| {
+                let v = 9 * m[x] - (a[l] + a[x] + a[r] + m[l] + m[x] + m[r] + b[l] + b[x] + b[r]);
+                ((v * v + 32) >> 6) as i64
+            };
+            let inner: i64 = (1..w - 1).map(|x| term(x - 1, x, x + 1)).sum();
+            inner + term(0, 0, 1) + term(w - 2, w - 1, w - 1)
         })
         .sum();
-    (sum as f64 / (((w - 2) * (h - 2)) as f64 * 64.0 - 64.0)) as f32
+    (sum as f64 / ((w * h) as f64 * 64.0 - 64.0)) as f32
 }
 
 pub fn noise_filter(img: &mut Planes) {
@@ -691,8 +722,8 @@ pub fn noise_filter(img: &mut Planes) {
     }
     let raw: [Vec<i32>; 3] = std::array::from_fn(|c| img.p[c].iter().map(|&v| ((v >> 4) as i32).min(255)).collect());
     let nv = noise_level(&raw[0], &raw[2], w, h) as f64;
-    let x = ((20.0 * nv + 0.5) as i32).min(10);
-    let m = (10.0 * nv + 0.5) as i32;
+    let x = ((20.0 * nv + HALF) as i32).min(10);
+    let m = (10.0 * nv + HALF) as i32;
     let a = (0.4 + 2.0 * nv).min(1.5);
     let b = (0.2 + 2.0 * nv).min(1.0);
     let n = w * h;
@@ -746,11 +777,11 @@ pub fn black_print(img: &mut Planes) {
     }
     let raw: [Vec<i32>; 3] = std::array::from_fn(|c| img.p[c].iter().map(|&v| ((v as i32 + 8) >> 4).min(255)).collect());
     let m: f64 = raw.iter().map(|p| p.iter().map(|&v| v as i64).sum::<i64>()).sum::<i64>() as f64 / (3 * w * h) as f64;
-    let lt = ((m * BP_LUMA + 0.5) as i32).clamp(1, BP_LUMA_MAX as i32) as f64;
-    let ct = ((m * BP_CHROMA + 0.5) as i32).clamp(1, BP_CHROMA_MAX as i32) as f64;
-    let lut1: Vec<i32> = (0..256).map(|v| (((lt - v as f64) * 4096.0 / (lt * BP_RATIO) + 0.5).floor() as i32).clamp(0, 4096)).collect();
+    let lt = ((m * BP_LUMA + HALF) as i32).clamp(1, BP_LUMA_MAX as i32) as f64;
+    let ct = ((m * BP_CHROMA + HALF) as i32).clamp(1, BP_CHROMA_MAX as i32) as f64;
+    let lut1: Vec<i32> = (0..256).map(|v| (((lt - v as f64) * 4096.0 / (lt * BP_RATIO) + HALF).floor() as i32).clamp(0, 4096)).collect();
     let n2 = (255.0 * 1.5) as usize + 1;
-    let lut2: Vec<i32> = (0..n2).map(|v| (((ct - v as f64) * 4096.0 / (ct * BP_RATIO) + 0.5).floor() as i32).clamp(0, 4096)).collect();
+    let lut2: Vec<i32> = (0..n2).map(|v| (((ct - v as f64) * 4096.0 / (ct * BP_RATIO) + HALF).floor() as i32).clamp(0, 4096)).collect();
     // 3x3 blur [1 1 1; 1 8 1; 1 1 1] / 16, edges replicated.
     let blur: [Vec<i32>; 3] = std::array::from_fn(|c| {
         let p = &raw[c];
@@ -872,8 +903,8 @@ fn go_hq(f: &mut FPlanes, gi: &GainInfo) {
                     }
                 }
             };
-            // The DLL's stage-1-only LUT floors and the knee LUT rounds; the loss model found no net bias
-            // to correct in either (fitted loss 0), so the curve is applied unbiased.
+            // The DLL rounds both the stage-1-only LUT and the knee LUT to nearest: no net bias to correct, so the
+            // curve is applied as it is.
             *v = (y / 16.0).clamp(0.0, 255.0) as f32;
         });
     }
@@ -890,13 +921,18 @@ fn gamma_hq(f: &mut FPlanes, p: f64, g: f64, shrink: bool) {
             slope = 1.0;
         }
         let gk = ((slope - 1.0) * cit + 1.0) / p;
-        for v in [r, gg, b] {
-            let mut ch = (*v as f64 - l) * gk;
-            if shrink {
-                // the DLL's chroma term truncates toward zero: pulled toward 0 by up to 0.5 (review #5)
-                ch -= 0.5 * ch.clamp(-1.0, 1.0);
-            }
-            *v = (ln + ch).clamp(0.0, 255.0) as f32;
+        for (v, sign) in [(r, -1.0), (gg, 1.0), (b, -1.0)] {
+            // the DLL's u (see `gamma_correction`): negated chroma for R and B
+            let u = (*v as f64 - l) * sign;
+            let ch = if shrink {
+                // what its integers lose on average: `(2 v + 3) / 6` adds 1 to a negative u, the `>> 12` takes 0.5
+                // off any product but 0
+                let u = u + (-u).clamp(0.0, 1.0);
+                u * gk - 0.5 * u.abs().min(1.0)
+            } else {
+                u * gk
+            };
+            *v = (ln + sign * ch).clamp(0.0, 255.0) as f32;
         }
     });
 }
@@ -947,8 +983,8 @@ fn noise_filter_hq(f: &mut FPlanes, nv: f64, loss: bool) {
     if w < 3 || h < 3 {
         return;
     }
-    let x = ((20.0 * nv + 0.5) as i32).min(10) as f32;
-    let m = (10.0 * nv + 0.5) as i32;
+    let x = ((20.0 * nv + HALF) as i32).min(10) as f32;
+    let m = (10.0 * nv + HALF) as i32;
     let a = (0.4 + 2.0 * nv).min(1.5) as f32;
     let b = (0.2 + 2.0 * nv).min(1.0) as f32;
     let n = w * h;
@@ -1017,8 +1053,8 @@ fn black_print_hq(f: &mut FPlanes, m: f64) {
     if w < 2 || h < 2 {
         return;
     }
-    let lt = ((m * BP_LUMA + 0.5) as i32).clamp(1, BP_LUMA_MAX as i32) as f32;
-    let ct = ((m * BP_CHROMA + 0.5) as i32).clamp(1, BP_CHROMA_MAX as i32) as f32;
+    let lt = ((m * BP_LUMA + HALF) as i32).clamp(1, BP_LUMA_MAX as i32) as f32;
+    let ct = ((m * BP_CHROMA + HALF) as i32).clamp(1, BP_CHROMA_MAX as i32) as f32;
     let blur: [Vec<f32>; 3] = std::array::from_fn(|c| blur_bp_f(&f.p[c], w, h));
     let [pr, pg, pb] = &mut f.p;
     pr.par_chunks_mut(w).zip(pg.par_chunks_mut(w)).zip(pb.par_chunks_mut(w)).enumerate().for_each(|(y, ((r, g), b))| {
@@ -1048,7 +1084,7 @@ pub struct HqOptions {
     /// Model the truncation loss of the DLL's integer chain (default). The float chain is *unbiased*; the
     /// DLL's is not (floors and truncations in the Noise Filter, Gamma's chroma term). The terms are derived
     /// from the C code (signed truncation toward zero of `/4`, `/2`, `(4u+3)/6`, `(8u+3)/6`, the blur floors,
-    /// Gamma's chroma term) and applied at full strength; no fitted constants. Off gives the pure float chain.
+    /// the rounding and the floor in Gamma's chroma term) and applied at full strength; no fitted constants. Off gives the pure float chain.
     pub loss_model: bool,
     /// Run the Noise Filter (default). Off: Gain and Offset, Gamma and Black Print only. The filter's strength
     /// follows the noise it measures at the pixel scale, which suits a Pakon scan; a camera's 24 MP photo of
@@ -1106,14 +1142,53 @@ mod tests {
 
     #[test]
     fn noise_level_of_a_tiny_field_is_zero() {
-        for (w, h) in [(0, 0), (1, 1), (2, 5), (3, 3), (5, 2)] {
+        for (w, h) in [(0, 0), (1, 1), (2, 5), (5, 2)] {
             let p: Vec<i32> = (0..w * h).map(|i| (i as i32 * 37) % 255).collect();
             let z = vec![0; w * h];
             assert_eq!(noise_level(&p, &z, w, h), 0.0, "{w}x{h}");
         }
-        // two interior pixels: a real estimate
-        let p: Vec<i32> = (0..12).map(|i| (i * 37) % 255).collect();
-        assert!(noise_level(&p, &[0; 12], 4, 3).is_finite());
+        // One bright pixel in the corner of a 3 x 3 field: with the edges replicated it is 4 of its own 9 samples (v = 50),
+        // and 2, 2 and 1 of those of its neighbours. The border pixels count.
+        let mut p = [0; 9];
+        p[0] = 10;
+        let want: i32 = [50, -20, -20, -10].iter().map(|v| (v * v + 32) >> 6).sum();
+        assert_eq!(noise_level(&p, &[0; 9], 3, 3), want as f32 / 512.0);
+    }
+
+    /// The DLL's edge and rounding quirks in the Noise Filter (0x10170bb8, 0x10170fed, 0x10284948).
+    #[test]
+    fn noise_filter_keeps_the_dlls_quirks() {
+        let y = [90, 10, 20, 30, 70, 40, 50, 60, 100, 20, 80, 0];
+        let lp = |k| -> Vec<i32> { nf_hp(&y, 4, 3, k).iter().zip(&y).map(|(&d, &v)| v + 128 - d as i32).collect() };
+        // horizontal [1 3 1] / 5 gives rows [74 28 20 28] [64 48 50 58] [84 48 52 16]; the last row of the vertical pass
+        // then takes 64 + 84 from column 0 for every column: (3 * v + 148) / 5
+        assert_eq!(lp(3)[8..], [(3 * 84 + 148) / 5, (3 * 48 + 148) / 5, (3 * 52 + 148) / 5, (3 * 16 + 148) / 5]);
+        // first column of lp5 on a field without vertical change: (12 a + 3 b + c) >> 4
+        let flat: Vec<i32> = [90, 10, 20, 30].repeat(3);
+        assert_eq!(flat[0] + 128 - nf_hp(&flat, 4, 3, 5)[0] as i32, (12 * 90 + 3 * 10 + 20) >> 4);
+        // threshold 10, gain 1.5: -1.5 and -4.5 plus "one half" truncate to 0 and -3, not to -1 and -4
+        let t = nf_table(10, 1.5);
+        assert_eq!([-13, -11, -10, 9, 11, 13].map(|d: i32| t[(d + 128) as usize]), [-3, 0, 0, 0, 2, 5]);
+    }
+
+    /// Gain and Offset: 106 * 255 / 212 is exactly 127.5 and goes to 128 (roll 1 frame 4, real DLL), though the f64
+    /// product is a rounding error below it.
+    #[test]
+    fn exact_halves_of_the_gain_round_up() {
+        assert!((149 - 43) as f64 * (255.0 / 212.0) < 127.5);
+        // three flat stripes per channel: the range is 43..255, and so few luma levels leave the knee out
+        let (w, h) = (96, 32);
+        let mut im = Planes::new(w, h);
+        for p in &mut im.p {
+            for (i, v) in p.iter_mut().enumerate() {
+                *v = [43, 149, 255][i % w / 32] << 4;
+            }
+        }
+        let gi = gain_and_offset(&mut im);
+        assert_eq!((gi.lo, gi.hi, gi.knee), ([43; 3], [255; 3], None));
+        for p in &im.p {
+            assert_eq!([0, 48, 95].map(|x| p[x] >> 4), [0, 128, 255]);
+        }
     }
 
     /// A smooth gradient with per-channel ranges, `lo..hi` in `level << 4` units.
@@ -1194,17 +1269,42 @@ mod tests {
         assert!(im.p[0].iter().all(|&v| v <= 4095));
     }
 
+    /// Pixels before and after the real DLL's Gamma stage (roll 1 frame 3: exponent 0.7). The first ones are off by
+    /// one if the chroma term is truncated toward zero instead of rounded and floored like the DLL's.
     #[test]
-    fn gamma_one_is_identity_for_neutral_and_chroma() {
+    fn gamma_reproduces_the_real_dll() {
+        const REAL: [([u16; 3], [u16; 3]); 7] = [
+            ([11, 12, 8], [26, 28, 24]),
+            ([12, 14, 18], [32, 35, 38]),
+            ([9, 11, 11], [25, 27, 26]),
+            ([10, 14, 11], [28, 32, 29]),
+            ([4, 6, 13], [18, 21, 29]),
+            ([158, 126, 107], [182, 156, 140]),
+            ([14, 14, 14], [33, 33, 33]),
+        ];
+        for (x, want) in REAL {
+            let mut im = Planes { w: 1, h: 1, p: x.map(|v| vec![v << 4]) };
+            gamma_correction(&mut im, 1.245928338762215, Gamma::Fixed(0.7));
+            assert_eq!(im.p.map(|p| p[0] >> 4), want, "{x:?}");
+        }
+    }
+
+    /// Greys pass through unchanged; the DLL's integers can move a coloured sample by one 8-bit level.
+    #[test]
+    fn gamma_one_is_identity_up_to_the_dlls_rounding() {
         let mut im = ramp(64, 48, [100, 500, 900], [3000, 3200, 3400]);
         let before = im.clone();
         let g = gamma_correction(&mut im, 1.0, Gamma::Fixed(1.0));
         assert_eq!(g, 1.0);
         for c in 0..3 {
             for (a, b) in im.p[c].iter().zip(&before.p[c]) {
-                assert!((*a as i32 - *b as i32).abs() <= 1);
+                assert!((*a as i32 - *b as i32).abs() <= 1 << 4);
             }
         }
+        let grey = Planes { w: 256, h: 1, p: std::array::from_fn(|_| (0..256).map(|v| v << 4).collect()) };
+        let mut im = grey.clone();
+        gamma_correction(&mut im, 1.0, Gamma::Fixed(1.0));
+        assert_eq!(im.p, grey.p);
     }
 
     #[test]

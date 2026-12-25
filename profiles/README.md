@@ -13,7 +13,7 @@ install (`Config/ColorCorrection/`), used by the image pipeline
   file for the saturation and B&W tone adjustments.
 - **`rpd_24.pf`**: PSI 2.4's RPD input profile (the PSI 2.4 install's
   `rpd.pf`, renamed), for the PSI 2.4 colour engine. Embedded as `assets/rpd_24.srgb52.u8`; combined with `srgb.pf` by
-  Kodak's CMM into the `assets/cmm65*.u*` tables (`docs/IMAGING.md`).
+  Kodak's CMM into the `assets/cmm31*.u16` tables (`docs/IMAGING.md`).
 - **`ColRevLut1.pf`** — the slide path's device link, "Pakon CMY to ROMM12"
   (ICC lut16): PosMatrix output → 12-bit ROMM. `render_slide`
   (`pakon-image/src/slide.rs`).

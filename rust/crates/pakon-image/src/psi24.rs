@@ -1,5 +1,5 @@
 //! The PSI 2.4 C-41 render after the scene balance: 12-bit RPD (SCP LUT + shifts applied, see
-//! `colour::rpd_field`) -> the Kodak CMM (`rpd.pf` combined with `srgb.pf`, sampled on a 65^3 grid) -> 8-bit
+//! `colour::rpd_field`) -> the Kodak CMM (`rpd.pf` combined with `srgb.pf`, with the DLL's own grid and arithmetic) -> 8-bit
 //! sRGB -> EnhancedBlackPrinting (Gain and Offset, Gamma, Noise Filter, Black Print; see `ebp`). The real
 //! DLL does exactly this; without the EBP stages the renders have ~1.3x too much contrast and a shadow toe.
 
@@ -8,271 +8,124 @@ use std::sync::OnceLock;
 use ndarray::Array3;
 use rayon::prelude::*;
 
-use crate::colour::Table;
 use crate::ebp::{self, FPlanes, Gamma, HqOptions, Planes};
 
-/// The real Kodak CMM, `SpCombineXforms(rpd.pf, srgb.pf)` sampled with `SpEvaluate` (output type 5,
-/// u16 full range) on a 65^3 grid of 12-bit inputs: cmm_in (SCP LUT + shifts) -> sRGB, R-major
-/// (Windows `psi24-cmm`, reordered by `examples/psi24_tables.rs`). Used for the float planes of the HQ path.
-pub const CMM65_U16: &[u8] = include_bytes!("../assets/cmm65.u16");
+/// Grid nodes per axis of the Kodak CMM's combined transform.
+const N: usize = 31;
 
-/// The same grid with `SpEvaluate` output type 1 (u8, what the DLL's render uses). Type 5 lifts the
-/// shadows by +0.5..+0.9 u8 levels against it, so the exact 8-bit path and the 8-bit decisions of the
-/// HQ path use this one.
-pub const CMM65_U8: &[u8] = include_bytes!("../assets/cmm65_u8.u8");
+/// The grid of the real Kodak CMM's `SpCombineXforms(rpd.pf, srgb.pf)`, as `kodakcms.dll` holds it in memory:
+/// 31^3 nodes, one every 100 RPD codes (0..=3000), R-major, interleaved RGB, u16 LE. The values are positions on
+/// [`CMM_CURVE`], not sRGB yet: they pass smoothly through the point where sRGB clips to 0.
+pub const CMM31_GRID: &[u8] = include_bytes!("../assets/cmm31.u16");
 
-pub struct Tables {
-    /// type 5 (u16), float output
-    pub cmm: Table,
-    /// `cmm` in linear light, with the nodes the sRGB clip cut at 0 extended below 0 ([`linear_with_cliff`])
-    pub cmm_lin: Table,
-    /// type 1 (u8), the DLL's 8-bit output
-    pub cmm8: Table,
-    /// `cmm8` in linear light; nodes the u8 table rounds to 0 take the type-5 table's (signed) linear value,
-    /// capped at 0, so a node that is only rounded down is not mistaken for a clipped one
-    pub cmm8_lin: Table,
-    /// Per node: `cmm8`'s R, G, B bytes and the clip-edge weights ([`cliff_weights`]: per channel 1 where the
-    /// node is clipped to 0 or next to such a node, else 0, interpolated so the weight is continuous across
-    /// cells) as bits (bit c for channel c), so the per-pixel lookup reads 4 bytes per corner (1 MB in all)
-    /// instead of two 3.3 MB f32 tables.
-    packed8: Vec<[u8; 4]>,
+/// The combined transform's output curve (the same for R, G and B): 4096 u16 LE, grid value -> sRGB 0..65535.
+pub const CMM_CURVE: &[u8] = include_bytes!("../assets/cmm31_curve.u16");
+
+struct Tables {
+    /// Per 12-bit code: grid cell and the 16-bit fraction in it.
+    input: Vec<(u32, i32)>,
+    /// The grid as the 8-bit evaluator reads it: 12-bit values (the 4th entry pads the node to 8 bytes).
+    grid12: Vec<[u16; 4]>,
+    /// The curve as the 8-bit evaluator reads it: 16384 steps, 8-bit output.
+    curve8: Vec<u8>,
+    /// The grid in steps of the curve (0..=4095), for the float path.
+    grid_f: Vec<[f32; 4]>,
+    /// The curve on a 0..255 scale, last entry repeated.
+    curve_f: Vec<f32>,
 }
 
-/// `b as f32 / 255.0` as f64: what `cmm8`'s entries are, as `Table::lookup_tetra` reads them.
-static U8_F64: [f64; 256] = {
-    let mut t = [0f64; 256];
-    let mut b = 0;
-    while b < 256 {
-        t[b] = (b as f32 / 255.0f32) as f64;
-        b += 1;
-    }
-    t
-};
-
-pub fn tables() -> &'static Tables {
+fn tables() -> &'static Tables {
     static T: OnceLock<Tables> = OnceLock::new();
     T.get_or_init(|| {
-        let cmm = Table::from_u16_le(65, CMM65_U16).expect("cmm65.u16");
-        let cmm_lin = linear_with_cliff(&cmm);
-        let cliff_w = cliff_weights(&cmm);
-        let cmm8 = Table::from_u8(65, CMM65_U8).expect("cmm65_u8.u8");
-        let cmm8_lin = Table {
-            n: cmm8.n,
-            data: cmm8.data.iter().zip(&cmm_lin.data).map(|(&v, &l)| if v > 0.0 { srgb_to_lin(v) } else { l.min(0.0) }).collect(),
-        };
-        let packed8 = (0..65 * 65 * 65)
-            .map(|k| {
-                let bits = (0..3).fold(0u8, |m, c| {
-                    let w = cliff_w.data[3 * k + c];
-                    assert!(w == 0.0 || w == 1.0, "cliff weights are 0 or 1");
-                    m | (u8::from(w == 1.0) << c)
-                });
-                [CMM65_U8[3 * k], CMM65_U8[3 * k + 1], CMM65_U8[3 * k + 2], bits]
+        let u16s = |b: &[u8]| -> Vec<u16> { b.as_chunks::<2>().0.iter().map(|&v| u16::from_le_bytes(v)).collect() };
+        let (grid, curve) = (u16s(CMM31_GRID), u16s(CMM_CURVE));
+        assert_eq!((grid.len(), curve.len()), (3 * N * N * N, 4096), "Kodak CMM tables");
+        // `rpd.pf`'s input table (round(x * 65535 / 3000), saturating; the profile stores the exact halves 300 and
+        // 700 rounded down, the other halves up) scaled to the grid as the DLL does (0x13950).
+        let scale = (((N - 1) << 16) as f32 * (1.0f32 / 65535.0)) as f64;
+        let input = (0..4096u32)
+            .map(|x| {
+                let v = ((x * 65535 + 1500) / 3000 - u32::from(x == 300 || x == 700)).min(65535);
+                let t = (v as f64 * scale + 0.5) as u32;
+                let cell = t >> 16;
+                if cell == N as u32 - 1 { (cell - 1, 0xffff) } else { (cell, (t & 0xffff) as i32) }
             })
             .collect();
+        // The curve resampled to 16384 steps and 8 bits, in the DLL's fixed point (0x1000e270).
+        let step = ((4095u64 << 20) + 16384 / 2) / (16384 - 1);
+        let curve8 = (0..16384u64)
+            .map(|k| {
+                let at = k * step;
+                let i = ((at >> 20) as usize).min(4095);
+                let (a, b) = (curve[i] as i64, curve[(i + 1).min(4095)] as i64);
+                let v = a + (((b - a) * (((at & 0xfffff) as i64 + 16) >> 5) + 0x4000) >> 15);
+                ((v * ((255 << 16) / 65535) + 0x8000) >> 16).min(255) as u8
+            })
+            .collect();
+        let nodes = grid.as_chunks::<3>().0;
         Tables {
-            cmm,
-            cmm_lin,
-            cmm8,
-            cmm8_lin,
-            packed8,
+            input,
+            grid12: nodes.iter().map(|n| [0, 1, 2, 3].map(|c| n.get(c).map_or(0, |&v| (v - (v >> 12) + 8) >> 4))).collect(),
+            curve8,
+            grid_f: nodes.iter().map(|n| [0, 1, 2, 3].map(|c| n.get(c).map_or(0.0, |&v| v as f32 * (4095.0 / 65535.0)))).collect(),
+            curve_f: curve.iter().chain(curve.last()).map(|&v| v as f32 / 257.0).collect(),
         }
     })
 }
 
-/// Node indicator of the 0-clip edge, per channel: 1 on every node clipped to 0 and on its 6 axis
-/// neighbours (so the linear-light
-/// interpolation covers the cells on each side of the edge), else 0. (26 cube neighbours fix the C1D red ramp
-/// maximum, 4.6 -> 1.4, but cost 0.04 MAE on the real frames.)
-fn cliff_weights(t: &Table) -> Table {
-    let n = t.n;
-    let idx = |r: usize, g: usize, b: usize, c: usize| 3 * ((r * n + g) * n + b) + c;
-    let mut data = vec![0f32; t.data.len()];
-    for r in 0..n {
-        for g in 0..n {
-            for b in 0..n {
-                for c in 0..3 {
-                    if t.data[idx(r, g, b, c)] > 0.0 {
-                        continue;
-                    }
-                    data[idx(r, g, b, c)] = 1.0;
-                    for ax in 0..3 {
-                        for s in [-1i32, 1] {
-                            let mut q = [r as i32, g as i32, b as i32];
-                            q[ax] += s;
-                            if q[ax] >= 0 && (q[ax] as usize) < n {
-                                data[idx(q[0] as usize, q[1] as usize, q[2] as usize, c)] = 1.0;
-                            }
-                        }
-                    }
-                }
-            }
+/// Tetrahedral interpolation: the 4 corner nodes of the cell `i`, walked along the axes in order of falling
+/// fraction, and the fractions in that order.
+#[inline]
+fn tetra<T: Copy + PartialOrd>(i: [usize; 3], mut f: [T; 3]) -> ([usize; 4], [T; 3]) {
+    let mut s = [N * N, N, 1];
+    for (a, b) in [(0, 1), (1, 2), (0, 1)] {
+        if f[a] < f[b] {
+            f.swap(a, b);
+            s.swap(a, b);
         }
     }
-    Table { n, data }
+    let n0 = (i[0] * N + i[1]) * N + i[2];
+    ([n0, n0 + s[0], n0 + s[0] + s[1], n0 + s[0] + s[1] + s[2]], f)
 }
 
-fn srgb_to_lin(v: f32) -> f32 {
-    if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-}
-
-fn lin_to_srgb(v: f32) -> f32 {
-    if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
-}
-
-/// The sampled CMM clips sRGB at 0 where the colour leaves the gamut. In sRGB the clipped edge is a cliff
-/// (the gamma curve has an infinite slope at 0), so tetrahedral interpolation across it errs by up to ~22
-/// levels on a ramp. In linear light the same surface crosses 0 almost linearly: this is the table in
-/// linear light where every node clipped to 0 that has two positive neighbours along an axis gets the
-/// signed value that line continues to (`2*v1 - v2`, <= 0), so interpolation across the edge follows the
-/// true slope. Interior nodes are untouched.
-fn linear_with_cliff(t: &Table) -> Table {
-    let n = t.n;
-    let mut data: Vec<f32> = t.data.iter().map(|&v| srgb_to_lin(v)).collect();
-    let idx = |r: usize, g: usize, b: usize, c: usize| 3 * ((r * n + g) * n + b) + c;
-    for r in 0..n {
-        for g in 0..n {
-            for b in 0..n {
-                for c in 0..3 {
-                    if t.data[idx(r, g, b, c)] > 0.0 {
-                        continue;
-                    }
-                    let (mut sum, mut cnt) = (0f32, 0);
-                    for ax in 0..3 {
-                        for s in [-1i32, 1] {
-                            let p = [r as i32, g as i32, b as i32];
-                            let at = |k: i32| {
-                                let mut q = p;
-                                q[ax] += s * k;
-                                (q[ax] >= 0 && (q[ax] as usize) < n).then(|| idx(q[0] as usize, q[1] as usize, q[2] as usize, c))
-                            };
-                            if let (Some(i1), Some(i2)) = (at(1), at(2)) {
-                                if t.data[i1] > 0.0 && t.data[i2] > 0.0 {
-                                    sum += 2.0 * data[i1] - data[i2];
-                                    cnt += 1;
-                                }
-                            }
-                        }
-                    }
-                    if cnt > 0 {
-                        data[idx(r, g, b, c)] = (sum / cnt as f32).min(0.0);
-                    }
-                }
-            }
-        }
-    }
-    Table { n, data }
-}
-
-/// Above this sRGB value (0..1) a channel is far from the 0-clip edge: skip the extra lookups.
-const CLIFF_SKIP: f32 = 0.5;
-
-/// Type-5 CMM lookup (sRGB 0..1) of a 12-bit RPD triple: tetrahedral in sRGB, blended towards a
-/// linear-light interpolation ([`linear_with_cliff`]) around the 0-clip edge.
+/// The Kodak CMM as the DLL's render evaluates it (`SpEvaluate` output type 1): 12-bit RPD -> 8-bit sRGB, in the
+/// evaluator's own integer arithmetic (`kodakcms.dll` 0x1001a930), so bit-exact. Codes above 4095 count as 4095.
 #[inline]
-pub fn cmm_float(rpd: [f32; 3], cliff: bool) -> [f32; 3] {
-    cmm_float_in(tables(), rpd, cliff)
+pub fn cmm_u8(rpd: [u16; 3]) -> [u8; 3] {
+    cmm_u8_in(tables(), rpd)
 }
 
-/// The cell of a 65^3 grid lookup as [`Table::lookup_tetra`] walks it: the 4 corner nodes in walk order and
-/// the 3 weights. Worked out once per pixel and shared by the tables on that grid.
-struct Tetra {
-    node: [usize; 4],
-    wgt: [f64; 3],
-}
-
-/// [`Table::lookup_tetra`]'s cell and weights for `x01` on an `n`-node grid (the same float operations, and
-/// the same NaN-safe compare-and-swaps).
 #[inline]
-#[allow(clippy::neg_cmp_op_on_partial_ord)]
-fn tetra(n: usize, x01: [f32; 3]) -> Tetra {
-    let mut i = [0usize; 3];
-    let mut fr = [0f64; 3];
-    for c in 0..3 {
-        let f = x01[c].clamp(0.0, 1.0) * (n - 1) as f32;
-        let k = (f as i32).min(n as i32 - 2);
-        i[c] = k as usize;
-        fr[c] = f as f64 - k as f64;
-    }
-    let mut ord = [0usize, 1, 2];
-    if !(fr[ord[0]] >= fr[ord[1]]) {
-        ord.swap(0, 1);
-    }
-    if !(fr[ord[1]] >= fr[ord[2]]) {
-        ord.swap(1, 2);
-    }
-    if !(fr[ord[0]] >= fr[ord[1]]) {
-        ord.swap(0, 1);
-    }
-    let stride = [n * n, n, 1];
-    let mut node = [(i[0] * n + i[1]) * n + i[2]; 4];
-    for k in 0..3 {
-        node[k + 1] = node[k] + stride[ord[k]];
-    }
-    Tetra { node, wgt: [fr[ord[0]], fr[ord[1]], fr[ord[2]]] }
-}
-
-/// `v(corner, channel)` interpolated over `t`, in [`Table::lookup_tetra`]'s order of operations, so the
-/// result is bit-identical to a lookup in a table holding those values.
-#[inline]
-fn tetra_eval(t: &Tetra, v: impl Fn(usize, usize) -> f64) -> [f32; 3] {
+fn cmm_u8_in(t: &Tables, rpd: [u16; 3]) -> [u8; 3] {
+    let p = rpd.map(|v| t.input[v.min(4095) as usize]);
+    let (n, f) = tetra(p.map(|v| v.0 as usize), p.map(|v| v.1));
+    let g = n.map(|k| t.grid12[k]);
     std::array::from_fn(|c| {
-        let p: [f64; 4] = std::array::from_fn(|k| v(k, c));
-        let mut acc = p[0];
-        for k in 0..3 {
-            acc += t.wgt[k] * (p[k + 1] - p[k]);
-        }
-        acc as f32
+        let v = g.map(|q| q[c] as i32);
+        let d = (v[1] - v[0]) * f[0] + (v[2] - v[1]) * f[1] + (v[3] - v[2]) * f[2];
+        t.curve8[(4 * v[0] + (d >> 14)) as usize]
     })
 }
 
+/// The same transform without quantisation, for the HQ path: RPD (0..4095, fractions kept) -> sRGB 0..255.
+/// On whole codes it is `SpEvaluate`'s 16-bit output (type 5) / 257 up to that output's rounding.
 #[inline]
-fn cmm_float_in(t: &Tables, rpd: [f32; 3], cliff: bool) -> [f32; 3] {
-    let x01 = [rpd[0] / 4095.0, rpd[1] / 4095.0, rpd[2] / 4095.0];
-    let tt = tetra(t.cmm.n, x01);
-    let s = tetra_eval(&tt, |k, c| t.cmm.data[3 * tt.node[k] + c] as f64);
-    if !cliff {
-        return s;
-    }
-    blend_cliff(&tt, || tt.node.map(|k| t.packed8[k][3]), &t.cmm_lin, s)
+pub fn cmm_float(rpd: [f32; 3]) -> [f32; 3] {
+    cmm_float_in(tables(), rpd)
 }
 
 #[inline]
-fn cmm8_float_in(t: &Tables, rpd: [f32; 3], cliff: bool) -> [f32; 3] {
-    let x01 = [rpd[0] / 4095.0, rpd[1] / 4095.0, rpd[2] / 4095.0];
-    let tt = tetra(65, x01);
-    let px = tt.node.map(|k| t.packed8[k]);
-    let s = tetra_eval(&tt, |k, c| U8_F64[px[k][c] as usize]);
-    if !cliff {
-        return s;
-    }
-    blend_cliff(&tt, || px.map(|p| p[3]), &t.cmm8_lin, s)
+fn cmm_float_in(t: &Tables, rpd: [f32; 3]) -> [f32; 3] {
+    let p = rpd.map(|v| (v * 0.01).clamp(0.0, (N - 1) as f32));
+    let i = p.map(|v| (v as usize).min(N - 2));
+    let (n, f) = tetra(i, std::array::from_fn(|c| p[c] - i[c] as f32));
+    let g = n.map(|k| t.grid_f[k]);
+    std::array::from_fn(|c| {
+        let v = g[0][c] + (g[1][c] - g[0][c]) * f[0] + (g[2][c] - g[1][c]) * f[1] + (g[3][c] - g[2][c]) * f[2];
+        let k = (v as usize).min(4095);
+        t.curve_f[k] + (t.curve_f[k + 1] - t.curve_f[k]) * (v - k as f32)
+    })
 }
-
-/// Blend `s` (the plain lookup) to the linear-light interpolation `lin` by the interpolated clip-edge
-/// indicator (`bits`: the corners' clip-edge bits, read only for a pixel near the edge): continuous over the whole cube, so there is no jump across
-/// cell faces (a per-cell switch left up to 7.8 levels). A channel whose weight is exactly 0 keeps `s`, as
-/// `(1 - 0) * s + 0 * x` (x finite, >= 0) does; with no bit set on any corner every weight is 0.
-#[inline]
-fn blend_cliff(tt: &Tetra, bits: impl FnOnce() -> [u8; 4], lin: &Table, mut s: [f32; 3]) -> [f32; 3] {
-    if !s.iter().any(|&v| v < CLIFF_SKIP) {
-        return s;
-    }
-    let bits = bits();
-    if (bits[0] | bits[1] | bits[2] | bits[3]) != 0 {
-        let w = tetra_eval(tt, |k, c| if bits[k] >> c & 1 != 0 { 1.0 } else { 0.0 });
-        if w.iter().any(|&v| v > 0.0) {
-            let l = tetra_eval(tt, |k, c| lin.data[3 * tt.node[k] + c] as f64);
-            for c in 0..3 {
-                if w[c] != 0.0 {
-                    s[c] = (1.0 - w[c]) * s[c] + w[c] * lin_to_srgb(l[c].max(0.0));
-                }
-            }
-        }
-    }
-    s
-}
-
 
 /// Gamma exponent ceiling passed to the automatic estimator (`Gamma::Auto { cap }`) by the roll
 /// renderer and the reference test. It is the DLL's own upper clamp (2.0, `ebp::G_HI`), so the cap
@@ -284,15 +137,9 @@ fn blend_cliff(tt: &Tetra, bits: impl FnOnce() -> [u8; 4], lin: &Table, mut s: [
 /// full-resolution decisions.
 pub const GAMMA_CAP: f64 = 2.0;
 
-/// `v` 0..1 -> the 8-bit level on the 12-bit plane scale (`level << 4`), rounded like the DLL's u8 output.
-#[inline]
-fn q8(v: f32) -> u16 {
-    ((v * 255.0 + 0.5).clamp(0.0, 255.0) as u16) << 4
-}
-
 /// The 8-bit sRGB image entering EBP (planar, `level << 4`): RPD field (rows of interleaved f32, 0..4095)
-/// through the sampled Kodak CMM, rounded to 8 bit. `psi24_stage`/analysis code compares this with the
-/// real `s0` dumps.
+/// rounded to whole codes, as the DLL's are, and through the Kodak CMM ([`cmm_u8`]). On the DLL's own field it
+/// equals the real `s0` dumps bit for bit.
 pub fn pre_ebp(rpd: &[Vec<f32>]) -> Planes {
     pre_ebp_planes(rpd, None, true, false).0.unwrap()
 }
@@ -305,7 +152,7 @@ pub fn pre_ebp_shifted(base: &[Vec<f32>], off: [f32; 3]) -> Planes {
 }
 
 /// The CMM pass over `rpd` (each sample shifted by `off` and clamped first, when given): the 8-bit planes
-/// entering EBP when `q8_on` ([`pre_ebp`]), and the same image from the type-5 table without rounding (0..255
+/// entering EBP when `q8_on` ([`pre_ebp`]), and the same image without any rounding ([`cmm_float`], 0..255
 /// scale) when `f_on`, for the HQ path.
 fn pre_ebp_planes(rpd: &[Vec<f32>], off: Option<[f32; 3]>, q8_on: bool, f_on: bool) -> (Option<Planes>, Option<FPlanes>) {
     let h = rpd.len();
@@ -338,15 +185,15 @@ fn pre_ebp_planes(rpd: &[Vec<f32>], off: Option<[f32; 3]>, q8_on: bool, f_on: bo
                 p = std::array::from_fn(|c| (p[c] + o[c]).clamp(0.0, 4095.0));
             }
             if let Some(qr) = qrow {
-                let s8 = cmm8_float_in(t, p, true);
+                let s8 = cmm_u8_in(t, p.map(|v| (v + 0.5) as u16));
                 for c in 0..3 {
-                    qr[c][x] = q8(s8[c]);
+                    qr[c][x] = (s8[c] as u16) << 4;
                 }
             }
             if let Some(fr) = frow {
-                let s = cmm_float_in(t, p, true);
+                let s = cmm_float_in(t, p);
                 for c in 0..3 {
-                    fr[c][x] = (s[c] * 255.0).clamp(0.0, 255.0);
+                    fr[c][x] = s[c];
                 }
             }
         }
@@ -406,7 +253,8 @@ pub fn render_hq_f32_with(rpd: &[Vec<f32>], gamma: Gamma, opts: HqOptions) -> (V
     (rows, w, h, params.gamma)
 }
 
-/// sRGB level of RPD 1550 (the 3.0 contrast pivot, 18 % grey): CMM65 of [1550; 3] is 119.8 / 118.1 / 117.6.
+/// sRGB level of RPD 1550 (the 3.0 contrast pivot, 18 % grey): the Kodak CMM makes [1550; 3]
+/// 120.0 / 118.4 / 117.9.
 pub const CONTRAST_PIVOT_SRGB: f32 = 118.0;
 
 /// Contrast slider (TLX units, -1000..1000) on a display-referred sRGB level 0..255, after EBP.
@@ -463,7 +311,7 @@ pub fn render_hq_given_with(rpd: &[Vec<f32>], params: &ebp::HqParams, opts: HqOp
     if w == 0 {
         return out;
     }
-    // the 8-bit planes are only for making decisions, which are given: the type-5 pass alone
+    // the 8-bit planes are only for making decisions, which are given: the float pass alone
     let mut f = pre_ebp_planes(rpd, None, false, true).1.unwrap();
     ebp::hq_apply(&mut f, params, opts);
     out.axis_iter_mut(ndarray::Axis(0)).into_par_iter().enumerate().for_each(|(y, mut orow)| {
@@ -530,18 +378,53 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    /// Colours the real `kodakcms.dll` evaluated (RPD, its u8 output, its 16-bit output): mid-tones, colours with
+    /// one channel clipped to 0, and codes above 3000, where the input saturates.
     #[test]
-    fn cmm_tables_load_and_agree_on_the_neutral_ramp() {
-        let t = tables();
-        for i in 0..=60 {
-            let x = i as f32 / 60.0 * 3000.0 / 4095.0;
-            let (a, b) = (t.cmm8.lookup([x; 3]), t.cmm.lookup([x; 3]));
+    fn cmm_reproduces_the_real_dll() {
+        const REAL: [([u16; 3], [u8; 3], [u16; 3]); 22] = [
+            ([2058, 2245, 1507], [249, 226, 90], [64037, 58160, 23070]),
+            ([458, 1015, 933], [1, 8, 10], [611, 2585, 2734]),
+            ([1378, 1252, 2598], [74, 36, 181], [19064, 9340, 46566]),
+            ([1277, 559, 675], [46, 4, 2], [11783, 1466, 611]),
+            ([1360, 909, 971], [61, 19, 16], [15812, 4839, 4188]),
+            ([2110, 3079, 1935], [247, 254, 223], [63538, 65180, 57346]),
+            ([1364, 1592, 1447], [58, 116, 93], [14936, 29724, 23831]),
+            ([1274, 366, 1266], [48, 3, 40], [12291, 1237, 10279]),
+            ([1000, 699, 1256], [17, 5, 37], [4564, 1695, 9669]),
+            ([2080, 2552, 1840], [245, 251, 204], [62867, 64414, 52476]),
+            ([1604, 2247, 1566], [119, 209, 122], [30539, 53683, 31443]),
+            ([1848, 1600, 2025], [205, 138, 217], [52607, 35390, 55692]),
+            ([1103, 2534, 2989], [0, 178, 216], [0, 45814, 55602]),
+            ([1018, 707, 3022], [30, 0, 151], [7966, 0, 38804]),
+            ([1974, 3010, 616], [239, 190, 0], [61363, 48849, 0]),
+            ([2819, 2634, 1075], [255, 202, 0], [65535, 52018, 0]),
+            ([2009, 1862, 427], [237, 167, 0], [60863, 42971, 0]),
+            ([2099, 1032, 1789], [203, 0, 156], [52211, 0, 39999]),
+            ([289, 3011, 1842], [0, 157, 177], [0, 40478, 45491]),
+            ([3078, 754, 2571], [207, 0, 180], [53093, 0, 46267]),
+            ([3066, 2328, 423], [255, 190, 0], [65535, 48818, 0]),
+            ([1705, 2609, 3013], [142, 240, 251], [36397, 61572, 64619]),
+        ];
+        for (x, b8, b16) in REAL {
+            assert_eq!(cmm_u8(x), b8, "{x:?}");
+            let f = cmm_float(x.map(f32::from));
             for c in 0..3 {
-                // type 5 is the same transform at higher precision: within ~3 u8 levels (measured -0.9..+2.5) of the u8 output
-                assert!((a[c] - b[c]).abs() * 255.0 < 3.0, "ch {c} u8 {} vs t5 {} at {x}", a[c], b[c]);
+                // the DLL rounds the position on the curve to 16 bit, which is worth up to 0.094 levels where the
+                // curve is steepest (all captured colours, `examples/psi24_tables.rs`)
+                assert!((f[c] - b16[c] as f32 / 257.0).abs() < 0.1, "{x:?} ch {c}: {} vs {}", f[c], b16[c] as f32 / 257.0);
             }
         }
-        assert!(t.cmm8.lookup([0.0; 3]).iter().all(|v| *v * 255.0 < 3.0));
+    }
+
+    #[test]
+    fn cmm_covers_the_whole_input_range() {
+        assert_eq!(cmm_u8([4095; 3]), cmm_u8([3000; 3]));
+        assert_eq!(cmm_u8([u16::MAX; 3]), cmm_u8([3000; 3]));
+        assert_eq!(cmm_float([4095.0; 3]), cmm_float([3000.0; 3]));
+        assert_eq!(cmm_u8([3000; 3]), [255, 255, 254], "the DLL's own white");
+        assert!(cmm_u8([0; 3]).iter().all(|&v| v < 3));
+        cmm_float([f32::NAN; 3]); // must not panic
     }
 
     #[test]
@@ -630,13 +513,15 @@ mod tests {
     }
 
     /// Guards refactors: the exact and HQ outputs of the synthetic fields, bit for bit. A deliberate change of
-    /// the maths has to update these values (and say why).
+    /// the maths has to update these values (and say why). Last change: the DLL's own CMM grid and arithmetic
+    /// instead of a 65^3 sampling of it, its rounding in EBP and
+    /// the edges of its Noise Filter.
     #[test]
     fn golden_hashes_of_synthetic_fields() {
         const GOLDEN: [(u64, u64); 3] = [
-            (0xa92a057cbf7bc65d, 0xbd009a822ce4d475),
-            (0x5c698b634dc4ec67, 0xb5f0d0dc78f85fe1),
-            (0x5065b5d7e62b7422, 0x3cbd9e8e4cd1d832),
+            (0x3670ea04e6772354, 0xcfe502370339934d),
+            (0xc858386a18a65dfe, 0x09c89c9784fff262),
+            (0x9aeaec87c5a1947c, 0xd1a3426bb110cd7e),
         ];
         let mut got = vec![];
         for kind in 0..3 {
@@ -650,21 +535,21 @@ mod tests {
         assert_eq!(got, GOLDEN);
     }
 
-    /// The synthetic fields keep reaching the branches they were made for.
-    /// No jump across the cell face that carried a 7.8-level step with a per-cell switch.
+    /// A fine ramp through many cells and across the point where red clips to 0 has no jumps: red climbs by up to
+    /// ~5 levels per RPD code there, so a step of 0.005 codes moves it by ~0.025.
     #[test]
-    fn cmm_float_has_no_seam_across_cell_faces() {
-        let node = |i: f32| i * 4095.0 / 64.0;
-        let (g, b) = (node(25.5), node(36.5));
-        let mut prev = cmm_float([node(21.5), g, b], true)[0] * 255.0;
-        let mut worst = 0f32;
-        for k in 1..=200 {
-            let r = node(21.5) + (node(22.5) - node(21.5)) * k as f32 / 200.0;
-            let v = cmm_float([r, g, b], true)[0] * 255.0;
-            worst = worst.max((v - prev).abs());
-            prev = v;
+    fn cmm_float_is_continuous() {
+        let at = |k: i32| cmm_float([800.0 + k as f32 * 0.005, 2309.7, 2400.3]);
+        let (mut worst, mut clipped) = (0f32, false);
+        for k in 1..=200_000 {
+            let (a, b) = (at(k - 1), at(k));
+            clipped |= a[0] == 0.0 && b[0] > 0.0;
+            for c in 0..3 {
+                worst = worst.max((b[c] - a[c]).abs());
+            }
         }
-        assert!(worst < 1.0, "step {worst}");
+        assert!(clipped, "the ramp crosses the clip edge");
+        assert!(worst < 0.04, "step {worst}");
     }
 
     /// Rendering with the decisions of the same field is the plain render.
@@ -712,6 +597,7 @@ mod tests {
         assert_eq!(f.nv, 0.0);
     }
 
+    /// The synthetic fields keep reaching the branches they were made for.
     #[test]
     fn synthetic_fields_cover_the_stage_branches() {
         let mut pl = pre_ebp(&synth(0));

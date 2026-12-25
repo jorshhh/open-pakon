@@ -1080,7 +1080,7 @@ output on the same input, averaged over R, G, B. DLL addresses are in PSI 2.4's 
 raw 16-bit (3 planes)
   -> RPD 12-bit            c41_lut + 3x10 EEPROM negative matrix            (colour::rpd_adjusted)
   -> SCP LUT + KCDFS shift out = clamp(clamp(lut[rpd]) + shift, 0, 4095)    (per channel)
-  -> Kodak CMM             rpd.pf combined with srgb.pf, 65^3 sampled table, tetrahedral  (psi24::pre_ebp)
+  -> Kodak CMM             rpd.pf combined with srgb.pf, 31^3 grid, tetrahedral, bit-exact (psi24::pre_ebp)
   -> 8-bit sRGB
   -> EBP (8-bit)           Gain & Offset -> Gamma -> Noise Filter -> Black Print          (ebp.rs)
   -> output
@@ -1092,7 +1092,7 @@ raw 16-bit (3 planes)
   signed value per channel and frame. Scaling the shift by a factor has a sharp minimum at 1.0, so the shift enters
   exactly as `clip(clip(LUT) + shift)`. In `colour::rpd_adjusted` the LUT is interpolated linearly between entries.
 - **Kodak CMM** (`kodakcms.dll`, `SpCombineXforms(rpd.pf, srgb.pf)`): the whole RPD -> sRGB conversion is one
-  transform (both profiles are `mft2` 16-bit LUTs). It is stored as a sampled 65^3 table (section 2).
+  transform (both profiles are `mft2` 16-bit LUTs). Its grid, output curve and arithmetic are the DLL's own (next section).
 - **EBP** (EnhancedBlackPrinting, `ImaEBP*Op` classes) runs on 8-bit planar sRGB, using the `uchar` template
   instances. The chain order is Gain and Offset, Gamma, Noise Filter, Black Print, with every attribute at its
   constructor default (only `padValue` is set). The 12-bit instances (`0x10183e40`, `0x10180dc0`) are never called on
@@ -1115,35 +1115,54 @@ The Windows harness `psi24-cmm` loads the real `kodakcms.dll`, repeats the logge
 exactly (0 mismatches).
 
 `SpEvaluate` output types: 1 = u8 (what the render uses), 4 = u16 in 12-bit range, 5 = u16 full range; 0, 2, 3, 7, 8
-are rejected, 6 is not interpretable. Type 5 is not `u8 * 257`, and `round(u16 / 257) == u8` for only 92 % of colours.
+are rejected, 6 is not interpretable. Type 5 is not `u8 * 257`: it sits +0.5..+0.9 u8 levels above type 1 in the
+shadows, because the 8-bit evaluator truncates more.
 
-| table | file | use |
-|---|---|---|
-| type 1, u8 | `assets/cmm65_u8.u8` | exact path and the 8-bit decisions of the HQ path |
-| type 5, u16 | `assets/cmm65.u16` | float planes of the HQ path |
+**Structure.** `SpCombineXforms` builds one transform: input table -> 31^3 grid -> output curve. The port embeds the
+last two as `kodakcms.dll` holds them in memory (187 KB together) and repeats the evaluator's integer arithmetic:
 
-Both are 65^3 grids, R-major, inputs `round(i * 4095 / 64)`, i.e. the 12-bit `cmm_in` of the previous step, output
-sRGB. The `psi24_tables` example (`pakon-image/examples/psi24_tables.rs`) documents how they were produced. Type 5 sits +0.5..+0.9 u8 levels above type 1 in
-the shadows, which is why the exact path must use the u8 table.
+| file | contents |
+|---|---|
+| `assets/cmm31.u16` | the grid: 31^3 nodes, one every 100 RPD codes (0..3000), R-major, interleaved RGB, u16 LE |
+| `assets/cmm31_curve.u16` | the output curve, the same for R, G and B: 4096 u16 LE |
 
-Lookup is tetrahedral (`Table::lookup_tetra`: six tetrahedra per cell along the main diagonal, four corners),
-coordinate `x / 4095`.
-- Tetrahedral against trilinear: roll A exact MAE 0.909 -> 0.771, roll B 0.979 -> 0.876; probe suite flat. The gain
-  comes from the transform's geometry (a smooth neutral diagonal, no clipped off-diagonal corners near the gamut kink),
-  not from the DLL being known to interpolate tetrahedrally; its own interpolation is not known.
-- Tried, worse: warping the input to the exact node positions `round(i * 4095 / 64)`: roll A 0.926 -> 0.941, roll B
-  0.975 -> 1.000, suite 0.62 -> 0.71.
-- Tried, worse: the earlier LittleCMS `rpd -> romm -> srgb` pair plus fitted per-channel 1D corrections: on the 3440
-  exact pairs MAE 1.75 / 1.18 / 1.08 against 0.19 / 0.27 / 0.31 for the sampled table. Removed.
+- Input: `round(x * 65535 / 3000)`, saturating at code 3000 (codes 300 and 700 are exact halves that `rpd.pf` stores
+  rounded down, the other halves up). Scaled to the grid, the high part is the cell and the low bits the fraction (`0x10013950`).
+- Grid values are positions on the curve, not sRGB. They run smoothly through the point where sRGB clips to 0 (curve
+  position 1360 of 4095); the clip and the gamma are in the curve.
+- Type 1, 8 bit (evaluator `0x1001a930`): 16-bit fractions, grid values reduced to 12 bit with
+  `(v - (v >> 12) + 8) >> 4`, tetrahedral interpolation (axes in order of falling fraction), sum `>> 14` (truncated),
+  then the curve resampled to 16384 steps of 8 bit (`0x1000e270`). This is `psi24::cmm_u8`.
+- Type 5, 16 bit (evaluator `0x100187b0`): 20-bit fractions, full 16-bit grid values, rounded to 16 bit, then the
+  curve resampled to 65536 steps.
+- `psi24::cmm_float`, for the HQ path, is the same grid and curve in float with nothing rounded. It is within 0.094
+  levels of type 5 / 257, which is the worth of type 5's own rounding where the curve is steepest.
 
-Properties of the transform: it clips hard (neutral reaches 255 near input 2600, saturated channels clip to 0) and
-is not monotonic near black on the neutral axis (the u8 table dips for R near `x = 0.098`).
+**Verification.** `cmm_u8` gives the DLL's value for all 339,234 colours of the harness grids (`C65`, `C33`, `C17off`,
+`C1D`; `examples/psi24_tables.rs`), and the image entering EBP equals the DLL's `s0` dump byte for byte on all 19 real
+frames with dumps (`tests/psi24_ref.rs`, `PAKON_PSI24_FILM`, plus three frames of roll 1). A model of the type 5
+arithmetic matched all of those colours too (it is not in the code; the float path replaces it).
+
+The app's RPD field has fractions (the SCP LUT is interpolated); the DLL's has not. The 8-bit path rounds the field to
+whole codes before the lookup, the float path keeps the fractions.
+
+Superseded: until this grid was read out of the DLL, the transform was sampled on a 65^3 grid of sRGB values, with a
+linear-light blend around the clip edge. That grid's nodes fall between the DLL's, so 40 to 88 % of the samples entering
+EBP were exact (mean error 0.2 to 1.6 levels, up to 26 at the clip edge). Before that, a LittleCMS
+`rpd -> romm -> srgb` pair with fitted 1D corrections was worse still.
+
+Properties of the transform: it clips hard (neutral reaches 255 near input 2600, saturated channels clip to 0; the
+DLL's white is 255 / 255 / 254) and is not monotonic near black on the neutral axis.
 
 ### EBP stages (8-bit, `ebp.rs`)
 
 Plain `uchar` attribute defaults: black 0.10 %, white 0.15 %, shadow/highlight 0.06 with thresholds 5 / 250, Gamma
 mean limits 39.06 / 48.82 (%), citras 0.5; Black Print luma 0.5, chroma 0.25, luma max 50, chroma max 20, ratio 0.4.
 Planes between stages hold `level << 4` in the port; each stage rounds back to 8 bits like the DLL.
+
+The `0.5` that Gain and Offset, the Noise Filter and Black Print add before truncating is really `0.50000000001` in the DLL
+(`HALF`). It decides exact halves: `106 * 255 / 212 = 127.5` goes to 128 although its f64 value is just below, and the
+Noise Filter's `-1.5 + half` truncates to 0, not to -1.
 
 #### Gain and Offset (`ImaEBPGainAndOffsetOp`, 8-bit instance; LUT builder `0x10181bd0`)
 
@@ -1168,7 +1187,14 @@ The DLL rounds (`+0.50000000001`) at all three `ftol` sites (`0x101824e0`, `0x10
 
 #### Gamma (`ImaEBPGammaOp`; build `0x10181245..0x10181405`)
 
-Per pixel: `L = (R + G + B + 1) / 3`; `c' = lutL[L] + trunc_toward_zero((c - L) * gainL[L] / 4096)`, with
+Per pixel (8-bit loop `0x101756d0`, arithmetic from `0x10175a56`): `L = (R + G + B + 1) / 3`, chroma `u(v) = (2 v + 3) / 6`
+(C division) and `term(v) = (u(v) * gainL[L]) >> 12` (floored), then
+
+- `R' = lutL[L] - term(G + B - 2R)`
+- `G' = lutL[L] + term(2G - R - B)`
+- `B' = lutL[L] - term(R + G - 2B)`
+
+clamped to 0..255. R and B use the negated chroma, so the floor moves them the other way from G. Tables:
 `lutL[i] = floor(255 * (i / 255)^g + 0.5)` and `gainL[i] = floor(((slope - 1) * 0.5 + 1) / p * 4096 + 0.5)`,
 `slope = (i / (255 p))^(g-1) * p^g * g`.
 
@@ -1190,7 +1216,7 @@ resolution); the verification tools use an uncapped estimate.
 #### Noise Filter (`ImaEBPNoiseFilterOp<uchar>`, exec `0x1016c830`, vtable `0x10284a04`)
 
 Attributes `+0xc4 = 20.0`, `+0xc8 = 2.0`, `+0xcc = 10.0`. Image-adaptive:
-1. Noise estimate `nv` (float at struct `+0xe4`): `sum((d*d + 32) >> 6) / (n*64 - 64)` over the interior, with
+1. Noise estimate `nv` (float at struct `+0xe4`): `sum((d*d + 32) >> 6) / (n*64 - 64)` over all `n` pixels with the edges replicated, with
    `d = 8c - sum of the 8 neighbours` (3x3 Laplacian) of `R - B`.
 2. `Y = (R + G + B) / 3`. If `nv > 0.25`, `Y` is blurred with `[1 1 1; 1 8 1; 1 1 1] >> 4` (truncating, edges replicated).
 3. Detail `hp3 = Y - lp3(Y) + 128`, `hp5 = Y - lp5(Y) + 128` (byte). `lp5` is `[1 4 6 4 1] >> 4` per axis. `lp3` is
@@ -1204,8 +1230,10 @@ Attributes `+0xc4 = 20.0`, `+0xc8 = 2.0`, `+0xcc = 10.0`. Image-adaptive:
 6. `R = Y' - (4 c1 + 3)/6 - c2`, `G = Y' + (8 c1 + 3)/6`, `B = Y' - (4 c1 + 3)/6 + c2`, clamped (`c1, c2 = chroma - 128`,
    C division).
 
-Real values seen: nv 0.27 to 0.60 on roll 1 (2250 x 1500) and 0.29 to 4.0 at 3000 x 2000. Not modelled: the DLL's first
-column or row of the 5-tap filter weighs 12:3:1 instead of 11:4:1 (no measurable effect).
+Real values seen: nv 0.27 to 0.60 on roll 1 (2250 x 1500) and 0.29 to 4.0 at 3000 x 2000. Two edge quirks are
+reproduced: the first column of `lp5` weighs 12:3:1 instead of 11:4:1, and the last row of `lp3` is
+`(3 v + v0 + a0) / 5` with `v0`, `a0` always from column 0 of that row and the row above (the pointer never advances,
+`0x10170fed`). That shows as single pixels up to 70 levels off in the picture's last row, in the original too.
 
 #### Black Print (`ImaEBPBlackPrintOp<uchar>`, exec near `0x101663ec` / `0x1016643a`)
 
@@ -1228,12 +1256,13 @@ stage on the real previous stage and compares with the real next stage, which is
 |---|---|---|
 | Gain & Offset | `psi24_stage go`, real s0 -> real s1 | 100.0 % exact on all 13 frames with data (roll 1 frames 1-4, roll A 11/12/15/17/21, roll B 17/21/23/26) |
 | Gamma | our exponent against the DLL's `+0x60` | g2 and the blend exact on all frames; `g1` equals the DLL's to 3 digits on all 8 bright frames of both rolls (0.957, 0.910, 1.041, 1.224, 0.944, 1.291, 1.069, 0.971) |
-| Noise Filter | `psi24_stage nf`, real s2 -> real s3 | 99.9 to 100 % exact on the Base 16 frames, including nv 3.5; `noise_level` is within 0.06 % of the DLL's nv at 3000 x 2000 (ratio 1.0002..1.0006) |
+| Noise Filter | `psi24_stage nf`, real s2 -> real s3 (roll 1, three frames; six low-noise renders, nv 0.019 to 0.249) | every sample exact; `noise_level` equals the DLL's nv to the last bit (six frames) |
 | Black Print | `psi24_stage bp` | 100.00 % bit-exact on 8 Base 16 frames (and on roll 1 frames 1, 3, 4) |
-| whole EBP | `psi24_stage all` from the real s0 | 0.06 to 0.11 MAE on the roll B frames, 90.6 to 95.3 % bit-exact |
-| pre-EBP CMM | 3440 exact `cmm_in -> s0` pairs | 0 mismatches in the harness; our table lookup MAE 0.19 / 0.27 / 0.31 |
+| Gamma, per pixel | `psi24_stage gamma` with the real gain, real s1 -> real s2 (roll 1, three frames) | 100.0 % exact |
+| whole render | `psi24_probe`, raw to finished picture: roll 1 (two rolls' LUTs, 7 pictures), rolls A and B (16), low-noise renders (6) | all 29 pictures identical, every sample |
+| pre-EBP CMM | our image against the real s0, 19 frames on three rolls | byte for byte identical |
 
-Known quirks that were settled and are in the code: the Gamma chroma term truncates toward zero, the G&O `lo2` window
+Known quirks that were settled and are in the code: the Gamma chroma term is rounded and floored with its own sign per channel, the G&O `lo2` window
 is centred (a trailing window was a port bug), the 8-bit knee has one rounding with top 255 (the 12-bit knee rounds
 twice and tops out at 4095), the Noise Filter vertical `lp3` is `[1 2 2] / 5`.
 
@@ -1261,14 +1290,15 @@ Behaviour measured on the real DLL (n thumbnails in one roll):
 `psi24::render_hq` returns `u16` (`v * 257`); `render_hq_f32` returns sRGB on a 0..255 float scale. The exact path is
 unchanged and remains the validation reference.
 
-- **Decisions are exact.** The 8-bit chain runs once on a rounded copy (`ebp::hq_params`, u8 CMM table) and records
+- **Decisions are exact.** The 8-bit chain runs once on a rounded copy (`ebp::hq_params`, `cmm_u8`) and records
   Gain & Offset (`off`, `s`, knee `l2/h2/tl/th/k1/k2`, `p`), the Gamma exponent, the Noise Filter `nv` (measured after
   Gamma) and the Black Print mean (after the Noise Filter). `ebp::hq_apply` then applies the same stages continuously on
-  float planes with nothing quantised between them. The float planes enter from the type-5 table (tetrahedral).
+  float planes with nothing quantised between them. The float planes enter from `cmm_float`.
 - **Analytic loss model** (`HqOptions::loss_model`, default on). A pure float chain sits about +0.5 (R) and +2.3 (G, B)
   levels above the exact chain because the DLL's integer chain floors and truncates. The model subtracts what the C
   code loses; it has no fitted constants:
-  - Gamma chroma term pulled toward 0 by `0.5 * clamp(ch, -1, 1)` (the DLL truncates toward zero);
+  - Gamma chroma `u` (negated for R and B, as in the DLL): `(2 v + 3) / 6` adds 1 to a negative `u`, applied as
+    `clamp(-u, 0, 1)`, and the `>> 12` takes 0.5 off the product, applied as `0.5 * min(|u|, 1)`;
   - Noise Filter chroma `c1`, `c2` pulled toward 0 by `0.375 * clamp(c1, -1, 1)` and `0.25 * clamp(c2, -1, 1)` before
     the blur (the `/4` and `/2` truncate);
   - after the blurs, with texture weight `wt = min(nv / 0.1, 1)` (flat patches lose nothing): luma loses
@@ -1285,13 +1315,16 @@ unchanged and remains the validation reference.
 
 ### Current accuracy (MAE against the real DLL, auto Gamma)
 
-| | probe suite M3 / M4 | roll A (8 frames) | roll B (8 frames) |
+| | roll 1 (4 frames) | roll A (8 frames) | roll B (8 frames) |
 |---|---|---|---|
-| exact path | 0.60 / 0.71 | 0.771 | 0.876 |
-| HQ | 0.99 / 0.99 | 0.887 | 0.856 |
+| exact path | 0 | 0 | 0 |
+| HQ | 0.64 (3 frames) | 0.550 | 0.549 |
 
-Per frame, exact path: roll A frames 3/7/10/11/12/15/17/21 = 0.68 0.79 0.51 0.83 0.54 0.83 1.30 0.69; roll B frames
-17/21/23/26/27/28/29/30 = 1.35 1.34 0.98 0.68 0.60 0.81 0.59 0.66.
+The exact path gives the DLL's pictures sample for sample (`tests/psi24_ref.rs`, with `PAKON_PSI24_REF` and
+`PAKON_PSI24_FILM`). Before the DLL's
+own CMM grid (a 65^3 sampling) and its rounding in EBP it was 0.65 (roll A) and 0.68 (roll B), HQ 0.77 and 0.75. HQ cannot
+reach 0: it is not rounded to 8 bit between the stages, which is its purpose. The probe suite was
+last run before both (exact 0.60 / 0.71 for M3 / M4, HQ 0.99 / 0.99) and has not been repeated.
 
 Rolls A and B are two held-out scans of the same pictures in different KCDFS rolls (Base 16, 3000 x 2000, one 37-frame
 roll and a 25-frame roll with its own LUT and shifts). The probe suite is 21 synthetic probes (flat patches, ramps,
@@ -1299,19 +1332,11 @@ sweeps; M3 = shifts off, M4 = shifts and EBP on). Roll 1 (four frames, 2250 x 15
 
 ### Known residuals
 
-- **R = 0 gamut cliff.** In bright saturated blue sky the Kodak transform clips R to 0; a 64-unit table cell straddles
-  that kink. Roll B frames 17 and 21 have an R MAE of about 2.6 to 2.8 (reported with tetrahedral lookup) against 0.2 in G and B, and the cliff amplifies one-unit RPD
-  grain in the R channel about 10x (which is why `nv` there is 3.2 to 3.5 and flips between rolls). Everything downstream
-  of the CMM is exact on those frames, so this is the pre-EBP table. A finer grid on [0, 3000] (61^3 or 121^3, u8 and
-  type 5, needs another Windows run) would remove it.
-- **`nv <= 0.25` branch never exercised.** The luma pre-blur off and `m <= 2` chroma smoothing branches are decoded from
-  the disassembly but no real frame reached them (lowest nv 0.265 on roll 1 and 0.294 on rolls A/B).
-- **No Base 8 (2250 x 1500) capture of the Base 16 film.** The kernels matched at 3000 x 2000 without change; resolution dependence of
-  anything beyond the Gamma edge statistic is untested.
-- The CMM table's own interpolation inside the DLL is unknown; nine points in one `rpd.pf` cell (corners
-  `{1600, 1700}^3` and the centre) would settle it on a future Windows run.
-- Roll 1 pre-EBP images carry a +0.4 to +0.6 bias on three of four frames (shadows +0.7 to +1.0); a constant -2 on the
-  12-bit `cmm_in` removes it. Not applied, not reproduced since the u8 table; its origin is unknown.
+- **No Base 8 (2250 x 1500) capture of the Base 16 film.** Both sizes are exact on their own film (roll 1 is Base 8, rolls
+  A and B Base 16), so nothing points to a dependence on size beyond the Gamma edge statistic; the same film at both
+  sizes has not been compared.
+- **Inputs of the scene balance.** All of the above uses the LUT and shifts of the real KCDFS calls. The thumbnails and dmin
+  that PSI 2.4's `TLB.dll` feeds it during a scan have not been captured, so ours are not verified.
 - Tried, worse: coordinate descent directly on end-to-end MAE (overfits: 0.65 / 0.61 in sample, 1.44 / 1.88 held out).
 
 ### Capture harnesses (Windows, offline, real DLLs; not in this repo)
@@ -1327,10 +1352,12 @@ sweeps; M3 = shifts off, M4 = shifts and EBP on). Roll 1 (four frames, 2250 x 15
 - A hook host (`oem_host_hooks.cpp`) around `PakonIMAu.dll` records stage buffers and structs; unhooked renders are
   byte-identical.
 
-So the embedded tables `cmm65.u16`, `cmm65_u8.u8` and `rpd_24.srgb52.u8` cannot be rebuilt from this repo yet:
-the CMM harness and `kodakcms.dll` (from the PSI 2.4 install, `System32/kodakcms.dll`, 540 672 bytes,
-SHA-256 `4cac6899d5b365821733281e5e850bf331ad4bf45189daa17b29bb3347ff8fa8`) are not committed. `cargo run --release -p pakon-image --example psi24_tables -- <harness out dir>`
-reorders the harness output into the committed layout and checks it against the committed tables.
+So the embedded tables cannot be rebuilt from this repo yet: the harness and `kodakcms.dll` (from the PSI 2.4 install,
+`System32/kodakcms.dll`, 540 672 bytes, SHA-256 `4cac6899d5b365821733281e5e850bf331ad4bf45189daa17b29bb3347ff8fa8`)
+are not committed. `cmm31.u16` and `cmm31_curve.u16` were read from the harness's memory after `SpCombineXforms`, where the
+grid is three separate 31^3 u16 planes; found by searching for the grid that solves the captured colours. `cargo run
+--release -p pakon-image --example psi24_tables -- <psi24-cmm dir>` checks them, and our arithmetic, against the
+captured colours. The harness also runs under Wine and gives the same bytes there.
 
 ### Running the tools
 
@@ -1353,8 +1380,8 @@ with their shifts.
   `DSHIFT=r,g,b` adds a constant to every shift; `PSI24_HQ=1` as above.
 - The gated integration test `tests/psi24_ref.rs` runs the same frames against `PAKON_PSI24_REF=<1.look dir>`.
 
-`psi24_tables <harness out dir> [<output dir>]`: reorders the CMM harness output into `cmm65.u16` and `cmm65_u8.u8`
-and checks them against the committed tables (exit 1 on a difference); with an output dir it also writes them there.
+`psi24_tables <psi24-cmm dir>`: checks the embedded Kodak CMM grid and its arithmetic against every colour the CMM
+harness captured; exits 1 on any 8-bit difference, or if the float path is more than 0.1 levels from the 16-bit output.
 
 `psi24_decisions_bench <OEM raw>...`: times the decision step stage by stage on real frames and prints the
 decisions (`RAYON_NUM_THREADS`, `REPS`, `OFFSETS` = RPD shifts added as the brightness slider does,
@@ -1549,7 +1576,7 @@ the files the code reads; the others below are in the OEM install
 |---|---|---|
 | `rpd.pf` | input profile, 12-bit RPD → Lab (lut16; `RPD_dls_3` + `yellow5`) | negatives and B&W; embedded as `assets/rpd.srgb52.u8`; read at run time for saturation and tone |
 | `romm.pf` | ROMM RGB input profile, matrix/TRC (no lut16 tag) | slides (`CRInputProfile`); embedded as `assets/romm.srgb52.u8` |
-| `rpd_24.pf` | PSI 2.4's RPD input profile | PSI 2.4; embedded as `assets/rpd_24.srgb52.u8`, and combined with `srgb.pf` by Kodak's CMM into `assets/cmm65*.u*` (see the PSI 2.4 engine) |
+| `rpd_24.pf` | PSI 2.4's RPD input profile | PSI 2.4; embedded as `assets/rpd_24.srgb52.u8`, and combined with `srgb.pf` by Kodak's CMM into `assets/cmm31*.u16` (see the PSI 2.4 engine) |
 | `ColRevLut1.pf` | device link "Pakon CMY to ROMM12", lut16, 31³ | slides, PosMatrix output → 12-bit ROMM |
 | `srgb.pf` (not kept) | sRGB IEC61966-2.1 | the OEM output profile; ours uses LittleCMS's built-in sRGB |
 | `satminus03…15.pf`, `satplus03…15.pf` | abstract Lab → Lab | saturation −5…5 |
