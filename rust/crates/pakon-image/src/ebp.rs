@@ -571,8 +571,7 @@ pub fn enhanced_black_printing(img: &mut Planes, gamma: Gamma) -> (GainInfo, f64
 
 
 // ImaEBPNoiseFilterOp<uchar>, exec at 0x1016c830, decoded from the DLL (attributes at
-// +0xc4 = 20.0, +0xc8 = 2.0, +0xcc = 10.0) and checked against the stage dumps of four real
-// frames (every sample exact). It is image-adaptive:
+// +0xc4 = 20.0, +0xc8 = 2.0, +0xcc = 10.0). It is image-adaptive:
 //   1. noise estimate nv = sum((d*d + 32) >> 6) / (n*64 - 64) over all n pixels (edges replicated), d = the 3x3
 //      Laplacian (8*c - sum of the 8 neighbours) of R - B;
 //   2. luma Y = (R+G+B)/3; if nv > 0.25 Y is first blurred with [1 1 1; 1 8 1; 1 1 1] >> 4;
@@ -904,8 +903,8 @@ fn go_hq(f: &mut FPlanes, gi: &GainInfo) {
                     }
                 }
             };
-            // The DLL's stage-1-only LUT floors and the knee LUT rounds; the loss model found no net bias
-            // to correct in either (fitted loss 0), so the curve is applied unbiased.
+            // The DLL rounds both the stage-1-only LUT and the knee LUT to nearest: no net bias to correct, so the
+            // curve is applied as it is.
             *v = (y / 16.0).clamp(0.0, 255.0) as f32;
         });
     }
@@ -1176,9 +1175,20 @@ mod tests {
     /// product is a rounding error below it.
     #[test]
     fn exact_halves_of_the_gain_round_up() {
-        let y = (149 - 43) as f64 * (255.0 / 212.0);
-        assert!(y < 127.5);
-        assert_eq!((y + HALF).floor(), 128.0);
+        assert!((149 - 43) as f64 * (255.0 / 212.0) < 127.5);
+        // three flat stripes per channel: the range is 43..255, and so few luma levels leave the knee out
+        let (w, h) = (96, 32);
+        let mut im = Planes::new(w, h);
+        for p in &mut im.p {
+            for (i, v) in p.iter_mut().enumerate() {
+                *v = [43, 149, 255][i % w / 32] << 4;
+            }
+        }
+        let gi = gain_and_offset(&mut im);
+        assert_eq!((gi.lo, gi.hi, gi.knee), ([43; 3], [255; 3], None));
+        for p in &im.p {
+            assert_eq!([0, 48, 95].map(|x| p[x] >> 4), [0, 128, 255]);
+        }
     }
 
     /// A smooth gradient with per-channel ranges, `lo..hi` in `level << 4` units.

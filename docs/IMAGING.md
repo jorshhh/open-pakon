@@ -1160,6 +1160,10 @@ Plain `uchar` attribute defaults: black 0.10 %, white 0.15 %, shadow/highlight 0
 mean limits 39.06 / 48.82 (%), citras 0.5; Black Print luma 0.5, chroma 0.25, luma max 50, chroma max 20, ratio 0.4.
 Planes between stages hold `level << 4` in the port; each stage rounds back to 8 bits like the DLL.
 
+The `0.5` that Gain and Offset, the Noise Filter and Black Print add before truncating is really `0.50000000001` in the DLL
+(`HALF`). It decides exact halves: `106 * 255 / 212 = 127.5` goes to 128 although its f64 value is just below, and the
+Noise Filter's `-1.5 + half` truncates to 0, not to -1.
+
 #### Gain and Offset (`ImaEBPGainAndOffsetOp`, 8-bit instance; LUT builder `0x10181bd0`)
 
 1. Histogram per channel of the image blurred with `[1 4 6 4 1]` horizontally then vertically, each pass `>> 4`
@@ -1208,10 +1212,6 @@ The exponent is a histogram statistic, not spatial:
 Gamma struct after build: `+0x50` = g1, `+0x58` = g2, `+0x60` = exponent used, `+0x68` = trimmed mean. The preview
 helper `psi24::GAMMA_CAP = 2.0` (the DLL's own clamp) caps the estimate for low-resolution previews (the edge statistic depends on
 resolution); the verification tools use an uncapped estimate.
-
-The `0.5` that Gain and Offset, the Noise Filter and Black Print add before truncating is really `0.50000000001` in the DLL
-(`HALF`). It decides exact halves: `106 * 255 / 212 = 127.5` goes to 128 although its f64 value is just below, and the
-Noise Filter's `-1.5 + half` truncates to 0, not to -1.
 
 #### Noise Filter (`ImaEBPNoiseFilterOp<uchar>`, exec `0x1016c830`, vtable `0x10284a04`)
 
@@ -1381,7 +1381,7 @@ with their shifts.
 - The gated integration test `tests/psi24_ref.rs` runs the same frames against `PAKON_PSI24_REF=<1.look dir>`.
 
 `psi24_tables <psi24-cmm dir>`: checks the embedded Kodak CMM grid and its arithmetic against every colour the CMM
-harness captured; exits 1 on any 8-bit difference.
+harness captured; exits 1 on any 8-bit difference, or if the float path is more than 0.1 levels from the 16-bit output.
 
 `psi24_decisions_bench <OEM raw>...`: times the decision step stage by stage on real frames and prints the
 decisions (`RAYON_NUM_THREADS`, `REPS`, `OFFSETS` = RPD shifts added as the brightness slider does,
