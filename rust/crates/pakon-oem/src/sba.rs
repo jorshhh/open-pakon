@@ -453,19 +453,18 @@ impl Sba {
         Ok(imp)
     }
 
-    /// SbaCalcFosResults over the frames. Returns the result address.
+    /// SbaCalcFosResults over the frames, on the same block as Sba() (FUN_1023ff80's call at 0x1024087c;
+    /// it reads `fpo` and the `orderFpo*` words at +0x1c..=+0x24). Returns the result address.
     pub fn fos(&mut self, impls: &[u32]) -> Result<u32, String> {
         let n = impls.len() as u32;
-        let fpo = self.dpi_bytes[0x1E..0x24].to_vec();
         let e = &mut self.e;
-        let reference = e.alloc(8, Some(&fpo))?;
         let out = e.alloc(0x40, None)?;
         let mut arr = |off: u32| -> Result<u32, String> {
             let v: Vec<u32> = impls.iter().map(|p| p + off).collect();
             e.alloc(4 * n, Some(&le_u32s(&v)))
         };
         let (a, i, w) = (arr(ALG)?, arr(INFO)?, arr(WORK)?);
-        check(self.e.call(F_FOS, &[n, 0, reference, self.pcode, 0, 0, a, i, w, out])?, "SbaCalcFosResults")?;
+        check(self.e.call(F_FOS, &[n, 0, self.block, self.pcode, 0, 0, a, i, w, out])?, "SbaCalcFosResults")?;
         Ok(out)
     }
 

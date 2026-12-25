@@ -128,3 +128,41 @@ fn scp_stage_on_a_synthetic_roll() {
     let (_, short) = sba::roll_balance(&dll, &dir, &frames[..2], "sba-CN-default.dpi", None, dmin, Some(&p)).unwrap();
     assert!(short.is_none());
 }
+
+/// A short roll whose frames mostly lie far from the film base's colour: FOS takes its middle colour from all
+/// of them (`orderFpoUseExpandedSatLimit`, 1 in every shipped .dpi). It reads that from the block it is given,
+/// so without the whole block the option does nothing.
+#[test]
+fn fos_reads_the_expanded_saturation_limit() {
+    let repo = repo();
+    let (dll, dir) = (sba::default_dll(&repo), sba::sba_dir(&repo));
+    if !dll.is_file() {
+        eprintln!("skipped: no {}", dll.display());
+        return;
+    }
+    // Patches of varied density and slight colour, each frame with its own strength of one cast, beside a strip
+    // of clear film.
+    let frames: Vec<Array3<i16>> = [100.0f64, 300.0, 330.0, 360.0, 390.0, 420.0, 450.0, 480.0]
+        .iter()
+        .enumerate()
+        .map(|(i, &cast)| {
+            Array3::from_shape_fn((sba::ANALYSIS_H, sba::ANALYSIS_W, 3), |(y, x, c)| {
+                if x < 16 {
+                    return 600;
+                }
+                let noise = |k: usize| (((y / 8 * 31 + x / 8 * 17 + i * 101 + k * 57 + 7) * 2654435761) >> 7) % 1000;
+                let v = 900.0 + noise(0) as f64 * 1.2 + (noise(c + 1) as f64 - 500.0) * 0.15 + cast * [0.9, -0.1, -0.8][c];
+                v.clamp(0.0, 4095.0) as i16
+            })
+        })
+        .collect();
+    let off = std::env::temp_dir().join(format!("pakon-fos-option-{}.dpi", std::process::id()));
+    let mut text = std::fs::read(dir.join("SbaDPI/sba-CN-default.dpi")).unwrap();
+    text.extend_from_slice(b"\norderFpoUseExpandedSatLimit = 0\n"); // the last of equal keys counts
+    std::fs::write(&off, text).unwrap();
+    let shifts = |dpi: &str| sba::roll_shifts(&dll, &dir, &frames, dpi, None, None).unwrap();
+    let (shipped, without) = (shifts("sba-CN-default.dpi"), shifts(off.to_str().unwrap()));
+    std::fs::remove_file(&off).unwrap();
+    eprintln!("shipped {shipped:?}, without the option {without:?}");
+    assert_ne!(shipped, without, "FOS did not read the option");
+}
