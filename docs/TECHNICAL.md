@@ -309,6 +309,7 @@ counts as unset.
 | `PAKON_OEM_CONTRAST=0` | with CNA on: skip ContrastAdjust's slope limits |
 | `PAKON_PSI3_EBP=1` | PSI 3: run PSI 2.4's EBP on the finished render (experiment) |
 | `PAKON_SBA_DMIN=0` | Don't give the scene balance the strip's measured film base |
+| `PAKON_OEM_IR_CROSSTALK=0` | No red-to-infrared correction for colour negatives scanned on the base F-135 |
 | `PAKON_OEM_DICE=0` | Use our ICE port instead of the OEM's Digital ICE |
 | `PAKON_DICE_DLL=FILE` | Another `DMLDICELib.dll` |
 | `PAKON_EXPORT_THREADS=N` | Frames exported at once (default: by cores and memory, see below) |
@@ -361,7 +362,7 @@ one section per kind (`pakon-sidecar`):
 | `version` | The layout of the file (now 1) | every write |
 | `film` | Film type: `c41`, `bw`, `bwc41`, `slide` | at the scan, when Process picks another |
 | `format` | Framing format: `full`, `half`, `pano` | at auto-frame |
-| `flat` | Calibration tables, row layout, scan duties | at the scan |
+| `flat` | Calibration tables, row layout, scan duties, scanner model | at the scan |
 | `dx` | Film product code read during the scan | at the scan |
 | `strips` | Strip mode: each strip's rows and DX codes | at the scan |
 | `crops` | Confirmed crops, their Adjust edits, the colour engine | at export |
