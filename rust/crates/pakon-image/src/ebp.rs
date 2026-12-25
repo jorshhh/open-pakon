@@ -908,12 +908,31 @@ fn conv_sep_f(src: &[f32], w: usize, h: usize, co: &[f32]) -> Vec<f32> {
     let mut tmp = vec![0f32; w * h];
     tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         let s = &src[y * w..(y + 1) * w];
-        for x in 0..w {
+        let at_edge = |x: usize| {
             let mut a = 0.0;
             for (i, &c) in co.iter().enumerate() {
                 a += c * s[(x as isize + i as isize - l as isize).clamp(0, w as isize - 1) as usize];
             }
-            row[x] = a * norm;
+            a * norm
+        };
+        if w <= 2 * l {
+            for (x, d) in row.iter_mut().enumerate() {
+                *d = at_edge(x);
+            }
+            return;
+        }
+        for x in (0..l).chain(w - l..w) {
+            row[x] = at_edge(x);
+        }
+        // tap by tap in the same order as `at_edge`, so the sums are bit-identical
+        let mid = &mut row[l..w - l];
+        for (i, &c) in co.iter().enumerate() {
+            for (d, &v) in mid.iter_mut().zip(&s[i..]) {
+                *d += c * v;
+            }
+        }
+        for d in mid {
+            *d *= norm;
         }
     });
     let mut out = vec![0f32; w * h];
@@ -952,9 +971,9 @@ fn noise_filter_hq(f: &mut FPlanes, nv: f64, loss: bool) {
     let a = (0.4 + 2.0 * nv).min(1.5) as f32;
     let b = (0.2 + 2.0 * nv).min(1.0) as f32;
     let n = w * h;
-    let mut y: Vec<f32> = (0..n).map(|i| (f.p[0][i] + f.p[1][i] + f.p[2][i]) / 3.0).collect();
-    let mut c1: Vec<f32> = (0..n).map(|i| (2.0 * f.p[1][i] - f.p[2][i] - f.p[0][i]) / 4.0).collect();
-    let mut c2: Vec<f32> = (0..n).map(|i| (f.p[2][i] - f.p[0][i]) / 2.0).collect();
+    let mut y: Vec<f32> = (0..n).into_par_iter().map(|i| (f.p[0][i] + f.p[1][i] + f.p[2][i]) / 3.0).collect();
+    let mut c1: Vec<f32> = (0..n).into_par_iter().map(|i| (2.0 * f.p[1][i] - f.p[2][i] - f.p[0][i]) / 4.0).collect();
+    let mut c2: Vec<f32> = (0..n).into_par_iter().map(|i| (f.p[2][i] - f.p[0][i]) / 2.0).collect();
     if loss {
         // the DLL's `/4` and `/2` truncate toward zero: chroma is pulled toward 0 by up to 0.375 / 0.25
         c1.par_iter_mut().for_each(|v| *v -= v.clamp(-1.0, 1.0) * 0.375);
@@ -986,8 +1005,8 @@ fn noise_filter_hq(f: &mut FPlanes, nv: f64, loss: bool) {
     // flat patches too and stay unweighted. The weight saturates fast: any s0 in 0.5..1 gives the same.
     const TEXTURE_S0: f32 = 0.75;
     let tw: Vec<f32> = {
-        let d: Vec<f32> = (0..n).map(|i| (c1[i] - u[i]).abs() + (c2[i] - v[i]).abs()).collect();
-        blur_bp_f(&d, w, h).iter().map(|&t| (t / TEXTURE_S0).clamp(0.0, 1.0)).collect()
+        let d: Vec<f32> = (0..n).into_par_iter().map(|i| (c1[i] - u[i]).abs() + (c2[i] - v[i]).abs()).collect();
+        blur_bp_f(&d, w, h).par_iter().map(|&t| (t / TEXTURE_S0).clamp(0.0, 1.0)).collect()
     };
     // Mean floor/truncation loss of the integer chain, only where it has texture to truncate
     // (flat patches lose nothing): luma (`/3`, optional 3x3 blur), chroma (3x3 blur + the
@@ -1128,6 +1147,27 @@ mod tests {
             }
         }
         p
+    }
+
+    /// The float blur equals the clamped sum at every sample, bit for bit, on frames narrower than the kernel too.
+    #[test]
+    fn conv_sep_f_equals_the_clamped_sum() {
+        let taps: [&[f32]; 4] = [&[1.0, 3.0, 1.0], &[1.0, 2.0, 1.0], &[1.0, 4.0, 6.0, 4.0, 1.0], &[1.0, 8.0, 28.0, 56.0, 70.0, 56.0, 28.0, 8.0, 1.0]];
+        for (w, h) in [(1, 1), (2, 3), (4, 4), (8, 5), (9, 2), (10, 7), (37, 11)] {
+            let src: Vec<f32> = (0..w * h).map(|i| ((i * 7919) % 2551) as f32 / 9.7 - 40.0).collect();
+            for co in taps {
+                let (l, norm) = ((co.len() / 2) as isize, 1.0 / co.iter().sum::<f32>());
+                let at = |v: isize, n: usize| v.clamp(0, n as isize - 1) as usize;
+                let tmp: Vec<f32> = (0..w * h)
+                    .map(|i| co.iter().enumerate().fold(0.0, |a, (k, &c)| a + c * src[i / w * w + at((i % w) as isize + k as isize - l, w)]) * norm)
+                    .collect();
+                let want: Vec<u32> = (0..w * h)
+                    .map(|i| co.iter().enumerate().fold(0.0, |a, (k, &c)| a + c * tmp[at((i / w) as isize + k as isize - l, h) * w + i % w] * norm).to_bits())
+                    .collect();
+                let got: Vec<u32> = conv_sep_f(&src, w, h, co).iter().map(|v| v.to_bits()).collect();
+                assert_eq!(got, want, "{w}x{h}, {} taps", co.len());
+            }
+        }
     }
 
     /// The stages' blurs (narrow types, tap-by-tap interior, histogram binned in the vertical pass) equal
