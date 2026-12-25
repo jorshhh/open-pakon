@@ -181,9 +181,10 @@ The smear term is left out (it measured 0 on serial 3054).
   `--scan-code` writes it to the `flat` section of the raw's sidecar
   (`pakon-scan/src/calib.rs`, `flat_json`). Fields: `line_px`, `px0`,
   `black_px` (20 at Base 16, scaled with the width), per-channel `dark` and
-  `bright` tables (R, G, B, IR), `film`, `duties`, `scan_duties`,
-  `row_samples`, `ir_lane`. The decoder prefers the raw's own file, else
-  an archive file that covers the scan width (`find_flat_field`).
+  `bright` tables (R, G, B, IR), `film`, `duties`, `scan_duties`, `base`,
+  `row_samples`, `ir_lane`, `model` ("F-135" or "F-135+"). The decoder prefers
+  the raw's own file, else an archive file that covers the scan width
+  (`find_flat_field`).
   `PAKON_FLAT=0` turns it off.
 - **Column mapping.** Scan column `j` is calibration pixel `Offset − 6 + j`
   (`px0`): the calibration window starts at pixel 6 (`reg4 = 6`), the scan
@@ -1407,6 +1408,39 @@ black, times a per-column gain so the calibration's open-gate IR reads 0.9
 B&W: ~1.2×) the duty ratio is taken out. It is stored with the ribbon as
 16-bit. Raws without an IR block (silver B&W) cannot be cleaned.
 
+**Red in the infrared, base F-135** (`ice::take_out_red`, `red_in_ir` in
+`pakon-roll`): colour negatives scanned on the base F-135 get the OEM's
+`IR −= R / 10` before Digital ICE (`IrCrossTalkFactor`,
+[SLIDE_ICE.md](SLIDE_ICE.md)); the F-135+ gets none, as in the OEM.
+`PAKON_OEM_IR_CROSSTALK=0` turns it off, and our native port never gets
+it. The model is the calibration record's `model`; scans made with releases up
+to 1.4.1 have none, and count as a base F-135 when an LED duty is above what
+the F-135+'s line period allows (597 at Base 16 + IR, which records from before
+2026-10-13 are: they do not name the base). A scan that shows neither is left
+alone.
+
+One strip of colour negative on both models (F-135+ serial 17157, 2026-11-25;
+F-135 serial 2233, 2026-12-18; 4 frames):
+
+| | F-135+ | F-135 | F-135 corrected |
+|---|---|---|---|
+| Infrared, brightest against darkest eighth of red | +0.8 to +1.5 % | +6.2 to +11.0 % | +0.6 to +3.8 % |
+| Leak DICE measures | 0.5–0.8 % | 4.0–4.2 % | 0.5–1.5 % |
+| Its threshold | 2 % | 14 % | 2 % |
+| Rebuilt | 1.6–3.4 % | 0.05–0.13 % | 1.2–2.7 % |
+
+DICE measures how much of red's picture is in the infrared (`FUN_10001550`). Over
+3.5 % it takes only what blocks 14 % of the infrared for dust, otherwise 2 %.
+Uncorrected, DICE took the picture for a strong leak and left hairs, scratches
+and small specks in. The correction would harm the F-135+ (−5 to −6 %). The
+base's infrared follows a power of red (`R^0.041`, rms 82 of 48000) far better
+than a line (rms 489): the film's dyes still absorb some of its infrared, so
+its LED is probably nearer visible red [INF]. The OEM's straight line is
+therefore only close: some picture stays in, and scattered single pixels in
+the negative's dark areas are rebuilt too. The factor fits our scale: red's open
+gate reads 64000 as the OEM's does, the infrared's 0.9 of full scale (58982)
+against the OEM's 60000 (`FUN_1001f550`).
+
 ### OEM Digital ICE under emulation [C]
 
 `DMLDICELib.dll` is Applied Science Fiction's "Digital ICE Library (DML
@@ -1625,6 +1659,7 @@ to the core count while each fits in half the RAM (`workers_for`, budget
 | `PAKON_OEM_PFD=0` | with CNA on: high-aggressiveness frames through Citras instead of PFD |
 | `PAKON_OEM_FALLOFF=0` | no OEM lens falloff (PSI 3) |
 | `PAKON_PSI3_EBP=1` | PSI 2.4's EBP stages on PSI 3's colour render (an experiment; PSI 3 has no EBP for negatives) |
+| `PAKON_OEM_IR_CROSSTALK=0` | no red-to-infrared correction before Digital ICE (base F-135) |
 | `PAKON_OEM_DICE=0`, `PAKON_DICE_DLL` | native dust removal / another DICE DLL |
 | `PAKON_EXPORT_THREADS` | frames exported at once |
 

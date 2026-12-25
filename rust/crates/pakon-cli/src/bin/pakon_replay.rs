@@ -249,7 +249,7 @@ fn do_light_cal(a: &Args, dev: &mut Device, e: Eeprom, dir: &Path, ir: bool) -> 
                 let b = if a.base != 16 { format!("-base{}", a.base) } else { String::new() };
                 dir.join(format!("flatfield{b}{}.json", if s.mode.ir { "" } else { "-noir" }))
             });
-            rc = code(calib::write_flat(&flat, s.eeprom.serial, s.offset(), a.base, Film::C41, &res, None, &mut out));
+            rc = code(calib::write_flat(&flat, s.model(), s.eeprom.serial, s.offset(), a.base, Film::C41, &res, None, &mut out));
         }
     }
     let r = td.finish();
