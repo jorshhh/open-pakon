@@ -54,6 +54,14 @@ fn npy_header(shape: &[usize]) -> Vec<u8> {
 
 /// Where the Pakon's film base sits in raw counts (R, G, B).
 pub const TARGET: [f32; 3] = [7200.0, 15000.0, 27000.0];
+
+/// A density `d` above the film base -> raw counts for channel `c`, keeping the 300-count black offset
+/// the density LUT subtracts. Scaling the whole count (without the offset) made the smallest channel
+/// (red) fall into the offset first in the densest parts of the negative, turning highlights red.
+fn counts_for_density(c: usize, d: f32) -> f32 {
+    let black = pakon_image::RAW_BLACK;
+    black + (TARGET[c] - black) * 10f32.powf(-d)
+}
 /// Camera photos: density contrast around the neutral.
 pub const GAIN: f32 = 1.2;
 /// Camera photos: colour spread from the neutral.
@@ -831,7 +839,7 @@ pub fn assemble(scans: &[Scan], boxes: &[Crop], ribbon: &Path, layout: Layout, p
                 let d = [0, 1, 2].map(|c| pivot[c] + m[c] * ((base[c].max(1.0) / (a[(y, x, c)] as f32).max(1.0)).log10() - pivot[c]));
                 let d = if st.camera { boost(d, mid, span) } else { d };
                 for c in 0..3 {
-                    row[x * 3 + c] = (TARGET[c] * 10f32.powf(-d[c])).clamp(0.0, 65535.0) as u16;
+                    row[x * 3 + c] = counts_for_density(c, d[c]).clamp(0.0, 65535.0) as u16;
                 }
             }
         });
@@ -1117,6 +1125,23 @@ mod tests {
         let bases = box_bases(&[st], &[Crop::straight(0, h, 100, 1120)]).unwrap();
         std::fs::remove_dir_all(&dir).ok();
         assert!((0..3).all(|c| (bases[0][c] - film[c] as f32).abs() < 0.03 * film[c] as f32), "{bases:?}");
+    }
+
+    #[test]
+    fn density_to_counts_keeps_the_black_offset() {
+        let black = pakon_image::RAW_BLACK;
+        for c in 0..3 {
+            assert!((counts_for_density(c, 0.0) - TARGET[c]).abs() < 1e-3);
+        }
+        // Equal densities above the base must raise the LUT density equally in every channel; before the
+        // offset was kept, red rose much further in dense (bright) areas and highlights turned red.
+        let d = 1.25f32;
+        for c in 0..3 {
+            let x = (counts_for_density(c, d) - black) / 4.0;
+            let x0 = (TARGET[c] - black) / 4.0;
+            let rise = 3500.0 * (x0 / x).log10();
+            assert!((rise - 3500.0 * d).abs() < 1e-2, "ch {c}: {rise} vs {}", 3500.0 * d);
+        }
     }
 
     #[test]
