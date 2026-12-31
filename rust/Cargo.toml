@@ -18,3 +18,11 @@ lto = "thin"
 codegen-units = 1
 # Strip DWARF debug info while keeping function symbols intact for crash-report backtraces.
 strip = "debuginfo"
+
+# For trying a change: rebuilds in seconds, where release takes most of a
+# minute (many threads per crate, compiled parts kept, no link-time optimisation).
+[profile.quick]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+incremental = true
