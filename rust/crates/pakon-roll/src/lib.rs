@@ -1691,6 +1691,7 @@ struct ExtKey {
     id: String,
     film: FilmKind,
     eeprom_dir: Option<PathBuf>,
+    neg_matrix: Option<[[f32; 10]; 3]>,
     roll_centres: Option<Vec<i64>>,
     frame_w: usize,
     leader: Option<[f32; 3]>,
@@ -1707,6 +1708,7 @@ impl ExtKey {
             id: id.clone(),
             film: req.film,
             eeprom_dir: env.eeprom_dir.clone(),
+            neg_matrix: env.unit_matrices.map(|u| u.neg),
             roll_centres: req.roll_centres.clone(),
             frame_w: req.frame_w,
             leader: req.leader,
@@ -1943,6 +1945,7 @@ impl Renderer {
                     .collect();
                 let ctx = engine::EngineCtx {
                     eeprom_dir: env.eeprom_dir.clone(),
+                    neg_matrix: env.unit_matrices.map(|u| u.neg),
                     leader: req.leader.map(|b| b.map(f64::from)),
                     duty_ratio: req.duty_ratio.map(|r| r.map(f64::from)),
                     progress,
