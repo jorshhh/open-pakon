@@ -165,6 +165,7 @@ whole roll.
 ```sh
 cd rust
 cargo run --release -p pakon-app   # the app in its own window
+cargo run --profile quick -p pakon-app   # the same, for trying changes: rebuilds in seconds
 cargo run --release -p pakon-web   # the service alone, port 8000 on all interfaces
 cargo run --release -p pakon-web -- --host 127.0.0.1 --port 8000   # this machine only
 ```
