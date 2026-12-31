@@ -498,6 +498,12 @@ impl<D: AnselHost> Machine<D> {
         }
     }
 
+    /// Run the x87 at 53-bit precision, as Windows starts a process (the bare CPU, and so the emulator,
+    /// starts at 64 bits). For the tests that compare the Rust ports with the DLL.
+    pub(crate) fn fpu53(&mut self) -> Result<(), String> {
+        self.uc.reg_write(RegisterX86::FPCW, 0x27F).map_err(uc_err)
+    }
+
     pub(crate) fn alloc(&mut self, n: u32, data: Option<&[u8]>) -> Result<u32, String> {
         bump(&mut self.uc, n, data)
     }
@@ -520,6 +526,23 @@ impl<D: AnselHost> Machine<D> {
 
     pub(crate) fn call(&mut self, func: u32, args: &[u32]) -> Result<u32, String> {
         call(&mut self.uc, func, args, STACK_TOP, RET_MAGIC)
+    }
+
+    /// Run the instructions of `code`, part of a function, with these registers (EBX 0 and a stack of its
+    /// own unless they say otherwise).
+    pub(crate) fn run(&mut self, code: std::ops::Range<u32>, regs: &[(RegisterX86, u32)]) -> Result<(), String> {
+        for &(r, v) in [(RegisterX86::ESP, STACK_TOP - 0x1000), (RegisterX86::EBX, 0)].iter().chain(regs) {
+            self.uc.reg_write(r, v as u64).map_err(uc_err)?;
+        }
+        let r = self.uc.emu_start(code.start as u64, code.end as u64, 0, 0);
+        if let Some(e) = self.uc.get_data_mut().fault().take() {
+            return Err(e);
+        }
+        let eip = self.uc.reg_read(RegisterX86::EIP).unwrap_or(0);
+        match r {
+            Ok(()) if eip == code.end as u64 => Ok(()),
+            _ => Err(format!("emulation of {code:#x?} ended at {eip:#x}: {r:?}")),
+        }
     }
 
     /// A thread block for C++ code's SEH frames (FS:[0], the exception list: -1 = end); its address.

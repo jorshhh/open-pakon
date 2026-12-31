@@ -15,12 +15,13 @@
 //! identity (`lowNormal.ttc`, `highNormal.ttc`; also the built-in defaults).
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use unicorn_engine::{RegisterX86, Unicorn};
 
 use crate::emu::{self, fail, le_u32s, set_eax, AnselState, Crt};
 use crate::sba::read_dpi;
+pub use pakon_image::ansel::dra::dra_dpi;
 
 /// `AnsDraParams` defaults (no calls), on ECX.
 const F_DEFAULTS: u32 = 0x1012_FD20;
@@ -44,11 +45,6 @@ fn stub(uc: &mut Unicorn<AnselState>, addr: u32) {
         Crt::Done => {}
         Crt::Unknown => fail(uc, format!("OEM DRA called an unhandled import: {name}")),
     }
-}
-
-/// `oem/ansel/dra/ansel-dra-default-default.dpi` under the repo.
-pub fn dra_dpi(repo: &Path) -> PathBuf {
-    repo.join("oem/ansel/dra/ansel-dra-default-default.dpi")
 }
 
 /// The file's scalar settings as (offset in the parameters, value bytes). Its `*TTC` names are left
@@ -139,6 +135,12 @@ impl Dra {
         Ok(Dra { e, imp, cna, result, heap_mark })
     }
 
+    /// Run at Windows' x87 precision ([`emu::Machine::fpu53`]), for the parity tests.
+    #[doc(hidden)]
+    pub fn fpu53(&mut self) -> Result<(), String> {
+        self.e.fpu53()
+    }
+
     /// DRA after CNA: `lum` and `edge` CNA's histograms of the neutral and of its edge pixels (first
     /// [`N`] bins), `cna` CNA's tone scale. Returns the combined scale `dra[cna[i]]`.
     pub fn lut(&mut self, lum: &[u32], edge: &[u32], cna: &[u16; N]) -> Result<Box<[u16; N]>, String> {
@@ -173,6 +175,7 @@ impl Dra {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn repo() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")

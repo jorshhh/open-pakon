@@ -13,13 +13,13 @@
 //! The user's contrast (`COMBINE_WITH_SLOPE`, slopes 1.0 / 1.0 about 1550 until `changeContrast`)
 //! is then an identity curve after the constrained LUT, so it is left out here.
 
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use unicorn_engine::{RegisterX86, Unicorn};
 
 use crate::emu::{self, fail, set_eax, AnselState, Crt};
 use crate::sba::read_dpi;
+pub use pakon_image::ansel::contrast::{contrast_dpi, Settings, N};
 
 /// `AnsContrastAdjustCapabilityImpl` slope constraint: thiscall (result*, ucp, aggressiveness, lutIn, lutOut).
 const F_CONSTRAIN: u32 = 0x101D_2EB0;
@@ -27,9 +27,6 @@ const F_CONSTRAIN: u32 = 0x101D_2EB0;
 const OK: u32 = 0x106B_5BD4;
 /// The impl: the parameters (`AnsContrastAdjustParams`) at +0x0C.
 const IMPL_SIZE: u32 = 0x1C0;
-pub const N: usize = 4096;
-/// Entries per slope table (`DAT_10589f14` sets 7; the arrays hold 16).
-const LEVELS: usize = 7;
 
 type Emulator = emu::Machine<AnselState>;
 
@@ -39,105 +36,6 @@ fn stub(uc: &mut Unicorn<AnselState>, addr: u32) {
         Crt::Eax(r) => set_eax(uc, r),
         Crt::Done => {}
         Crt::Unknown => fail(uc, format!("OEM ContrastAdjust called an unhandled import: {name}")),
-    }
-}
-
-/// `oem/ansel/contrast/contrast-CNEnhanced.dpi` (`contrast.map`: the CN-Enhanced path, metric RPD).
-pub fn contrast_dpi(repo: &Path) -> PathBuf {
-    repo.join("oem/ansel/contrast/contrast-CNEnhanced.dpi")
-}
-
-/// The constraint's settings: the params constructor's defaults (`FUN_1005dab0`) with the file's values.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Settings {
-    pub max_value: i16,
-    pub constrain: bool,
-    pub granularity: i32,
-    pub samples: i32,
-    pub lower: i16,
-    pub fixed: i16,
-    pub upper: i16,
-    pub lower_min: [f32; LEVELS],
-    pub lower_max: [f32; LEVELS],
-    pub upper_min: [f32; LEVELS],
-    pub upper_max: [f32; LEVELS],
-}
-
-impl Default for Settings {
-    fn default() -> Settings {
-        Settings {
-            max_value: 4095,
-            constrain: true,
-            granularity: 20,
-            samples: 5,
-            lower: 51,
-            fixed: 1550,
-            upper: 3999,
-            lower_min: [0.8, 0.3, 0.8, 0.5, 0.4, 0.2, 0.0],
-            lower_max: [1.5, 6.0, 1.5, 2.5, 4.0, 6.0, 10.0],
-            upper_min: [0.8, 0.5, 0.8, 0.7, 0.6, 0.4, 0.0],
-            upper_max: [1.5, 6.0, 1.5, 2.5, 4.0, 6.0, 10.0],
-        }
-    }
-}
-
-impl Settings {
-    pub fn from_dpi(dpi: &HashMap<String, Vec<String>>) -> Result<Settings, String> {
-        let mut s = Settings::default();
-        let one = |k: &str| dpi.get(k).and_then(|v| v.first()).map(|v| v.trim().to_string());
-        let num =
-            |k: &str| -> Result<Option<f64>, String> { one(k).map(|v| v.parse::<f64>().map_err(|e| format!("{k} = {v}: {e}"))).transpose() };
-        if let Some(v) = num("maxvalue")? {
-            s.max_value = v as i16;
-        }
-        if let Some(v) = one("bconstrainslope") {
-            s.constrain = v.eq_ignore_ascii_case("true") || v == "1";
-        }
-        if let Some(v) = num("csgranularity")? {
-            s.granularity = v as i32;
-        }
-        if let Some(v) = num("csnsamples")? {
-            s.samples = v as i32;
-        }
-        for (k, f) in [("cslowerindex", &mut s.lower), ("csfixedindex", &mut s.fixed), ("csupperindex", &mut s.upper)] {
-            if let Some(v) = num(k)? {
-                *f = v as i16;
-            }
-        }
-        for (k, a) in [
-            ("alowerminslope", &mut s.lower_min),
-            ("alowermaxslope", &mut s.lower_max),
-            ("aupperminslope", &mut s.upper_min),
-            ("auppermaxslope", &mut s.upper_max),
-        ] {
-            if let Some(v) = dpi.get(k) {
-                let x: Vec<f32> = v.iter().map(|t| t.parse::<f32>().map_err(|e| format!("{k}: {t}: {e}"))).collect::<Result<_, _>>()?;
-                if x.len() != LEVELS {
-                    return Err(format!("{k}: {} values, want {LEVELS}", x.len()));
-                }
-                a.copy_from_slice(&x);
-            }
-        }
-        if s.granularity <= 0
-            || s.samples <= 0
-            || s.granularity < s.samples
-            || !(0..N as i16).contains(&s.fixed)
-            || s.lower < 0
-            || s.upper as usize >= N
-        {
-            return Err(format!("ContrastAdjust settings out of range: {s:?}"));
-        }
-        Ok(s)
-    }
-
-    /// The table entry `FUN_101d2eb0` uses for a user contrast position and an aggressiveness.
-    pub fn level(ucp: u32, aggressiveness: u32) -> usize {
-        match ucp {
-            1 => 0,
-            2 => 2,
-            3..=6 => ucp as usize,
-            _ => (aggressiveness == 2) as usize,
-        }
     }
 }
 
@@ -182,6 +80,12 @@ impl Contrast {
         Ok(Contrast { e, imp, lut_in, lut_out, result, heap_mark, settings })
     }
 
+    /// Run at Windows' x87 precision ([`emu::Machine::fpu53`]), for the parity tests.
+    #[doc(hidden)]
+    pub fn fpu53(&mut self) -> Result<(), String> {
+        self.e.fpu53()
+    }
+
     /// The AutoTone LUT with its slope held to the level's limits (unchanged without `bConstrainSlope`).
     pub fn constrain(&mut self, lut: &[u16; N], ucp: u32, aggressiveness: u32) -> Result<Box<[u16; N]>, String> {
         if !self.settings.constrain {
@@ -212,6 +116,7 @@ impl Contrast {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn repo() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..")

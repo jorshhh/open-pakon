@@ -1,5 +1,6 @@
 //! OEM scene and roll balance (Kodak Ansel SBA + FOS) from
-//! `oem/PakonIMAu.dll` under Unicorn; port of `tools/oem_sba.py`.
+//! `oem/PakonIMAu.dll` under Unicorn; port of `tools/oem_sba.py`. PSI 3 runs the Rust port,
+//! `pakon_image::ansel::sba`; this is what its tests compare it with.
 //!
 //! The balance code is plain 32-bit x86 C: the DLL is mapped at its
 //! preferred base, every import goes through a cdecl stub (calloc/free,
@@ -7,7 +8,8 @@
 //! structures the OEM C++ wrapper (AnsSbaCapabilityImpl) would build.
 //!
 //! Per roll:
-//!   1. each frame: createAlgData (24x36 sample grid) + Sba() pass 1;
+//!   1. each frame: the wrapper's fogged columns cut off, createAlgData
+//!      (24x36 sample grid) + Sba() pass 1;
 //!   2. SbaCalcFosResults over the first `maxFramesToFos` frames;
 //!   3. each frame: Dmin lowered to the roll's, Sba() pass 2 with the FOS
 //!      results, then Preference() -> the frame's RPD shift (R, G, B).
@@ -16,16 +18,19 @@
 //! SbaBuildSCPLuts on the FOS results: three 4096-entry per-channel LUTs.
 //! The roll's analysis images and film base go through them, steps 1 and 2
 //! run again ("afterSCPLutSba", "afterSCPLutFos" in the OEM), and each frame
-//! goes through them before step 3. The render applies them to the RPD
-//! before the shift.
+//! goes through them before step 3. Its shift then takes the density of the
+//! round before the LUTs and the colour of the one after (FUN_10100260). The
+//! render applies the LUTs to the RPD before the shift.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ndarray::{s, Array3, ArrayView3, Axis};
-use pakon_image::colour::{self, Matrix};
-use pakon_image::stats;
-use unicorn_engine::Unicorn;
+use ndarray::{Array3, ArrayView3};
+pub use pakon_image::ansel::dpi::read_dpi;
+pub use pakon_image::ansel::picture::{analysis_image, analysis_image_sized, film_base, film_base_rpd, ANALYSIS_H, ANALYSIS_W, KCDFS_H, KCDFS_W};
+pub use pakon_image::ansel::sba::{dpi_for, sba_dir, SOURCE_NEGATIVE_35};
+pub use pakon_image::ansel::scp::{apply as apply_scp, identity, scp_dpi, ScpLuts, ScpParams};
+use unicorn_engine::{RegisterX86, Unicorn};
 
 use crate::emu::{self, check, fail, le_i16s, le_u32s, set_eax, AnselState, Crt};
 
@@ -36,6 +41,19 @@ const F_SBA: u32 = 0x1028_B8D0;
 const F_FOS: u32 = 0x1028_F570;
 const F_PREFERENCE: u32 = 0x1028_C780;
 const F_BUILD_SCP_LUTS: u32 = 0x1028_7EB0;
+/// AnsSbaCapabilityImpl::analyzePass1 (FUN_10218110) from where it has its picture and parameters
+/// until it has set up createAlgData's picture: it counts the fogged columns ("numSplicesCols") and
+/// copies the rest to a picture of its own ("usedCroppedImage"). The call between the two parts
+/// (FUN_10213860, peaks among the columns' means) is left out: it is slow here, and only labels the
+/// result (+0x3bd0 -> +0x38e0, after Preference).
+const CROP: [std::ops::Range<u32>; 2] = [0x1021_8335..0x1021_83CB, 0x1021_83DD..0x1021_8790];
+/// ColorNegativePath's choice of the final shift (FUN_10100260), from where it has both rounds' shifts and the
+/// SCP LUT settings until it has written the result.
+const COMBINE: std::ops::Range<u32> = 0x1010_0492..0x1010_10AC;
+/// `ntdChoice` and `ctdChoice` as the shipped SCPLut .dpi has them: ANS_LUT_FIRST_PASS, ANS_SECOND_PASS.
+const COMBINE_CHOICE: [i16; 2] = [1, 2];
+/// The global AnsError pointer that means success (null here: its initializer has not run).
+const NO_ERROR: u32 = 0x106B_5BD4;
 
 // AnsSbaCapabilityImpl layout (only what the C core touches).
 const IMPL_SIZE: u32 = 0x5A00;
@@ -49,10 +67,6 @@ const SHIFTS: u32 = 0x3A38;
 const FRAME_DMIN: u32 = 0x3BC8;
 const DPI: u32 = 0x4CF0;
 const PCODE_PTR: u32 = 0x5978;
-
-/// The landscape SBA analysis image.
-pub const ANALYSIS_W: usize = 192;
-pub const ANALYSIS_H: usize = 128;
 
 /// SbaParameterReader field offsets: (key, offset, count of shorts).
 const DPI_FIELDS: &[(&str, usize, usize)] = &[
@@ -139,9 +153,6 @@ const PREF_BLOCK: &[(usize, usize, usize)] = &[
 const CMD_DEFAULTS: [u8; 20] =
     [0xFE, 0xFE, 0xFE, 0xFF, 0xFF, 0xFE, 0x00, 0xFE, 0xFE, 0xFE, 0xFE, 0xFE, 0xFE, 0xFE, 0xFE, 0x5F, 0x08, 0x1D, 0x0C, 0x1E];
 
-/// Ansel sourceType for 35 mm colour neg and B&W (sba.map).
-pub const SOURCE_NEGATIVE_35: i32 = 1;
-
 // -- the emulator ----------------------------------------------------------------
 
 /// `PakonIMAu.dll` in a Unicorn machine; memory comes from a bump heap (one
@@ -159,133 +170,9 @@ fn stub(uc: &mut Unicorn<AnselState>, addr: u32) {
 
 // -- parameter files ---------------------------------------------------------------
 
-/// `oem/ansel/sba` under the repo.
-pub fn sba_dir(repo: &Path) -> PathBuf {
-    repo.join("oem").join("ansel").join("sba")
-}
-
-/// `oem/ansel/SCPLut/` beside the SBA data: the SCP stage's one .dpi.
-pub fn scp_dpi(sba_dir: &Path) -> PathBuf {
-    sba_dir.with_file_name("SCPLut").join("SCPLut-scanner-prod-gen-default-default-default.dpi")
-}
-
-/// The roll's SCP LUTs, R, G, B: 12-bit RPD in, 12-bit RPD out.
-pub type ScpLuts = Box<[[u16; 4096]; 3]>;
-
-/// The SCP stage's parameters (`AnsSCPLutDPI::readAscii`). The OEM ships one
-/// file, `SCPLut-scanner-prod-gen-default-default-default.dpi`.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ScpParams {
-    pub use_scp: bool,
-    /// 0 SCP offset, 1 Dmin pivot, 2 zero pivot.
-    pub offset_option: i16,
-    pub visual_weighting: bool,
-    pub modify_dmin: bool,
-    pub proportional_correction: f64,
-    pub slope_delta_threshold: f64,
-}
-
-impl ScpParams {
-    pub fn read(path: &Path) -> Result<ScpParams, String> {
-        let d = read_dpi(path)?;
-        let word = |k: &str| d.get(k).and_then(|v| v.first()).map(|v| v.to_lowercase()).ok_or(format!("{k} missing from {}", path.display()));
-        let flag = |k: &str| word(k).map(|v| v == "true");
-        let num = |k: &str| word(k)?.parse::<f64>().map_err(|_| format!("{k}: not a number"));
-        let offset_option = match word("offsetoption")?.as_str() {
-            "ans_scplut_scp_offset" => 0,
-            "ans_scplut_dmin_pivot" => 1,
-            "ans_scplut_zero_pivot" => 2,
-            v => return Err(format!("offsetOption: unknown {v}")),
-        };
-        Ok(ScpParams {
-            use_scp: flag("usescplut")?,
-            offset_option,
-            visual_weighting: flag("visualweighting")?,
-            modify_dmin: flag("modifydmin")?,
-            proportional_correction: num("proportionalcorrection")?,
-            slope_delta_threshold: num("slopedeltathreshold")?,
-        })
-    }
-}
-
-/// Every analysis-image sample through the SCP LUTs.
-pub fn apply_scp(img: ArrayView3<i16>, luts: &[[u16; 4096]; 3]) -> Array3<i16> {
-    let mut out = img.to_owned();
-    for (c, lut) in luts.iter().enumerate() {
-        out.index_axis_mut(Axis(2), c).mapv_inplace(|v| lut[v.clamp(0, 4095) as usize] as i16);
-    }
-    out
-}
-
 /// `oem/PakonIMAu.dll` under the repo.
 pub fn default_dll(repo: &Path) -> PathBuf {
     repo.join("oem").join("PakonIMAu.dll")
-}
-
-/// An Ansel .dpi file as {lower-case key: values}.
-pub fn read_dpi(path: &Path) -> Result<HashMap<String, Vec<String>>, String> {
-    let d = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let text: String = d.iter().map(|&b| b as char).collect(); // latin-1
-    let mut vals = HashMap::new();
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if let Some((k, v)) = line.split_once('=') {
-            vals.insert(k.trim().to_lowercase(), v.split_whitespace().map(String::from).collect());
-        }
-    }
-    Ok(vals)
-}
-
-/// sba.map's selector rows: (path, scanner, sourceType, product, gen, key).
-fn map_rows(dir: &Path) -> Result<Vec<[String; 6]>, String> {
-    let p = dir.join("SbaDPI").join("sba.map");
-    let d = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-    let text: String = d.iter().map(|&b| b as char).collect();
-    let (mut rows, mut on) = (Vec::new(), false);
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if line.starts_with("mapping") {
-            on = true;
-            continue;
-        }
-        let w: Vec<&str> = line.split_whitespace().collect();
-        if on && w.len() == 7 && !w[0].starts_with('_') {
-            rows.push([w[0], w[1], w[2], w[3], w[4], w[6]].map(String::from));
-        }
-    }
-    Ok(rows)
-}
-
-/// Each .dpi's own key -> its file name.
-fn dpi_files(dir: &Path) -> Result<HashMap<String, String>, String> {
-    let folder = dir.join("SbaDPI");
-    let mut names: Vec<String> = std::fs::read_dir(&folder)
-        .map_err(|e| format!("{}: {e}", folder.display()))?
-        .filter_map(|e| e.ok()?.file_name().into_string().ok())
-        .filter(|n| n.ends_with(".dpi"))
-        .collect();
-    names.sort();
-    let mut out = HashMap::new();
-    for n in names {
-        if let Some(k) = read_dpi(&folder.join(&n))?.get("key").and_then(|k| k.first()) {
-            out.insert(k.clone(), n);
-        }
-    }
-    Ok(out)
-}
-
-/// The SBA parameter file sba.map picks for a film: the first row whose
-/// sourceType, product code and generation match (`any` matches anything;
-/// no DX code matches only `any`), on the default path and scanner.
-pub fn dpi_for(dir: &Path, product: Option<i32>, generation: Option<i32>, source_type: i32) -> Result<String, String> {
-    let ok = |sel: &str, val: Option<i32>| sel == "any" || val.is_some_and(|v| v >= 0 && sel == v.to_string());
-    let files = dpi_files(dir)?;
-    for [path, scanner, src, prod, gen, key] in map_rows(dir)? {
-        if path == "any" && scanner == "any" && ok(&src, Some(source_type)) && ok(&prod, product) && ok(&gen, generation) {
-            return Ok(files.get(&key).cloned().unwrap_or_else(|| "sba-CN-default.dpi".into()));
-        }
-    }
-    Ok("sba-CN-default.dpi".into())
 }
 
 fn int_of(s: &str) -> Result<i64, String> {
@@ -302,6 +189,7 @@ pub struct Sba {
     pcode: u32,
     sfs: u32,
     block: u32,
+    cropped: usize,
 }
 
 fn pack(src: &[u8], layout: &[(usize, usize, usize)], size: usize) -> Vec<u8> {
@@ -316,6 +204,7 @@ impl Sba {
     /// `dpi` is a file name under `<dir>/SbaDPI`.
     pub fn new(dll: &Path, dir: &Path, dpi: &str) -> Result<Sba, String> {
         let mut e = Emulator::new(dll, AnselState::default(), stub)?;
+        e.thread_block()?; // for the C++ in CROP
         let dpi = read_dpi(&dir.join("SbaDPI").join(dpi))?;
         let first = |k: &str| dpi.get(k).and_then(|v| v.first()).cloned().ok_or(format!("{k} missing from the .dpi"));
         let pp = dir.join("Pcode").join(first("pcode")?);
@@ -353,7 +242,13 @@ impl Sba {
             }
         }
         let block = e.alloc(56, Some(&pack(&b, SBA_BLOCK, 56)))?;
-        Ok(Sba { e, dpi, dpi_bytes: b, pcode, sfs, block })
+        Ok(Sba { e, dpi, dpi_bytes: b, pcode, sfs, block, cropped: 0 })
+    }
+
+    /// Run at Windows' x87 precision ([`emu::Machine::fpu53`]), for the parity tests.
+    #[doc(hidden)]
+    pub fn fpu53(&mut self) -> Result<(), String> {
+        self.e.fpu53()
     }
 
     fn dpi_short(&self, off: usize) -> i16 {
@@ -408,15 +303,23 @@ impl Sba {
         e.write(imp + DPI, &self.dpi_bytes)?;
         e.write(imp + PCODE_PTR, &self.pcode.to_le_bytes())?;
         e.write(imp + INFO, &CMD_DEFAULTS)?;
-        let mut planes = Vec::with_capacity(rows * cols * 6);
-        for c in 0..3 {
-            for v in rpd.index_axis(Axis(2), c).iter() {
-                planes.extend_from_slice(&v.to_le_bytes());
-            }
+        let pixels: Vec<i16> = rpd.iter().copied().collect();
+        let data = e.alloc(2 * pixels.len() as u32, Some(&le_i16s(&pixels)))?;
+        // Kodak's picture class: layout (0: interleaved), width, height, bands, bits, padding, data.
+        let picture = e.alloc(0x24, Some(&le_u32s(&[0, 0, 1, cols as u32, rows as u32, 3, 12, 0, data])))?;
+        let frame = e.alloc(0x1000, None)? + 0xF00;
+        e.write(frame + 0x10, &picture.to_le_bytes())?;
+        // What the function's start puts there: this, and the "no error" object.
+        e.write(frame - 0x20, &imp.to_le_bytes())?;
+        let no_error = e.u32(NO_ERROR);
+        e.write(frame - 0x14, &no_error.to_le_bytes())?;
+        for part in CROP {
+            // EAX: the result of the call left out, for the label.
+            e.run(part, &[(RegisterX86::EBP, frame), (RegisterX86::EDI, imp), (RegisterX86::ESI, picture), (RegisterX86::EAX, 0)])?;
         }
-        let data = e.alloc(planes.len() as u32, Some(&planes))?;
-        let n = (rows * cols * 2) as u32;
-        let image = e.alloc(16, Some(&le_u32s(&[0, data, data + n, data + 2 * n])))?; // planar
+        let image = frame - 0x50;
+        let (rows, cols) = (e.u32(frame - 0x1AC), e.u32(frame - 0x1A8));
+        self.cropped += (cols as usize != rpd.dim().1) as usize;
         let g: Vec<u32> = [rows as i32, cols as i32, 99999, 99999, 99999, 99999, 24, 36, 99999, 99999, 0].map(|v| v as u32).to_vec();
         let geometry = e.alloc(64, Some(&le_u32s(&g)))?;
         let inner = e.alloc(8, None)?;
@@ -509,6 +412,13 @@ impl Sba {
         Ok(out)
     }
 
+    /// The DLL's own combination of both rounds' shifts, for the parity tests.
+    #[doc(hidden)]
+    pub fn combine(&mut self, luts: &[[u16; 4096]; 3], shifts: &[[[i16; 3]; 2]]) -> Result<Vec<[i16; 3]>, String> {
+        let c = Combine::new(&mut self.e, luts)?;
+        shifts.iter().map(|&[first, second]| c.run(&mut self.e, first, second)).collect()
+    }
+
     pub fn preference(&mut self, imp: u32, fos_out: u32) -> Result<[i16; 3], String> {
         let pb = self.pref_block()?;
         check(self.e.call(F_PREFERENCE, &[imp + RESULT, fos_out, imp + PREF_OUT, pb, 0])?, "Preference()")?;
@@ -517,17 +427,90 @@ impl Sba {
     }
 }
 
-/// One roll's OEM scene balance, frame by frame: the roll stage (FOS over
-/// the first `maxFramesToFos` roll frames) runs once, then each frame's
-/// shift costs one pass 1 + pass 2. With fewer than `mff` roll frames each
-/// frame is balanced on its own (FOS off), as the OEM does.
-pub struct RollBalance {
-    s: Sba,
+/// One round of the balance: the scene's film base and the roll's FOS results (none: each frame on its own).
+struct Round {
     dmin: Option<[i64; 3]>,
     fos_out: Option<u32>,
+    /// `pass1` impl pointers from the FOS stage (each consumed at most once by `pass2`).
+    impls: Vec<Option<u32>>,
+}
+
+impl Round {
+    fn new(s: &mut Sba, roll: &[Array3<i16>], dmin: Option<[i64; 3]>, luts: Option<&ScpLuts>) -> Result<Round, String> {
+        let impls = roll
+            .iter()
+            .map(|f| match luts {
+                Some(l) => s.pass1(apply_scp(f.view(), l).view(), true, dmin),
+                None => s.pass1(f.view(), true, dmin),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let fos_out = Some(s.fos(&impls)?);
+        Ok(Round { dmin, fos_out, impls: impls.into_iter().map(Some).collect() })
+    }
+
+    /// The frame's shift; `idx`: its place in the roll, to use the `pass1` result of [`Round::new`] if it is left.
+    fn shift(&mut self, s: &mut Sba, frame: ArrayView3<i16>, idx: Option<usize>) -> Result<[i16; 3], String> {
+        let Some(fos_out) = self.fos_out else {
+            let imp = s.pass1(frame, false, self.dmin)?;
+            return s.preference(imp, 0);
+        };
+        let imp = match idx.and_then(|j| self.impls.get_mut(j)).and_then(Option::take) {
+            Some(imp) => imp,
+            None => s.pass1(frame, true, self.dmin)?,
+        };
+        s.pass2(imp, fos_out)
+    }
+}
+
+/// Runs [`COMBINE`]: the SCP LUTs as the code finds them, and its stack.
+struct Combine {
+    luts: u32,
+    stack: u32,
+}
+
+impl Combine {
+    fn new(e: &mut Emulator, luts: &[[u16; 4096]; 3]) -> Result<Combine, String> {
+        let bytes: Vec<u8> = luts.iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        let data = e.alloc(bytes.len() as u32, Some(&bytes))?;
+        // {entries, channels, data}, behind the capability's and its implementation's +0x10 (FUN_10122150).
+        let table = e.alloc(8, Some(&le_u32s(&[4096 | 3 << 16, data])))?;
+        let inner = e.alloc(0x14, Some(&le_u32s(&[0, 0, 0, 0, table])))?;
+        let luts = e.alloc(0x14, Some(&le_u32s(&[0, 0, 0, 0, inner])))?;
+        Ok(Combine { luts, stack: e.alloc(0x1000, None)? + 0x800 })
+    }
+
+    /// For a roll without the SCP LUTs (`use_scp` off, or too short for a FOS): both rounds are equal then, but
+    /// the DLL still puts the shift together from them.
+    fn without_luts(e: &mut Emulator, scp: Option<&ScpParams>) -> Result<Option<Combine>, String> {
+        scp.map(|_| Combine::new(e, &identity())).transpose()
+    }
+
+    fn run(&self, e: &mut Emulator, first: [i16; 3], second: [i16; 3]) -> Result<[i16; 3], String> {
+        let (sp, out) = (self.stack, self.stack + 0x400);
+        // Four shorts each: the code loads the third with the two bytes after it (and drops them).
+        e.write(sp + 0x10, &le_i16s(&[first[0], first[1], first[2], 0]))?;
+        e.write(sp + 0x1C, &le_i16s(&[second[0], second[1], second[2], 0]))?;
+        e.write(sp + 0x84, &le_i16s(&COMBINE_CHOICE))?;
+        e.write(sp + 0xB8, &le_u32s(&[self.luts, out]))?;
+        e.run(COMBINE, &[(RegisterX86::ESP, sp), (RegisterX86::EBP, self.luts), (RegisterX86::EDI, 1)])?;
+        let s = e.s16(out, 3);
+        Ok([s[0], s[1], s[2]])
+    }
+}
+
+/// One roll's OEM scene balance, frame by frame: the roll stage (FOS over
+/// the first `maxFramesToFos` roll frames) runs once, then each frame's
+/// shift costs one pass 1 + pass 2 (two of each with the SCP stage). With fewer than `mff` roll
+/// frames each frame is balanced on its own (FOS off), as the OEM does.
+pub struct RollBalance {
+    s: Sba,
     scp: Option<ScpLuts>,
-    /// Post-SCP `pass1` impl pointers from the final FOS pass (each consumed at most once by `pass2`).
-    fos_impls: Vec<Option<u32>>,
+    /// The round before the SCP LUTs, when they are there.
+    first: Option<Round>,
+    /// The round whose shift counts (its colour only, with `combine`).
+    last: Round,
+    /// Puts the shift together from both rounds, when the SCP stage is on.
+    combine: Option<Combine>,
 }
 
 impl RollBalance {
@@ -535,23 +518,24 @@ impl RollBalance {
     pub fn new(sba: Sba, roll: &[Array3<i16>], dmin: Option<[i64; 3]>, scp: Option<&ScpParams>) -> Result<RollBalance, String> {
         let mut s = sba;
         let (mff, max_fos) = (s.dpi_short(0x3C), s.dpi_short(0x3E));
-        let take = max_fos.max(0) as usize;
         if (roll.len() as i64) < (mff as i64).max(1) {
-            return Ok(RollBalance { s, dmin, fos_out: None, scp: None, fos_impls: Vec::new() });
+            let combine = Combine::without_luts(&mut s.e, scp)?;
+            return Ok(RollBalance { s, scp: None, first: None, last: Round { dmin, fos_out: None, impls: Vec::new() }, combine });
         }
-        let impls = roll.iter().take(take).map(|f| s.pass1(f.view(), true, dmin)).collect::<Result<Vec<_>, _>>()?;
-        let fos_out = s.fos(&impls)?;
+        let roll = &roll[..roll.len().min(max_fos.max(0) as usize)];
+        let first = Round::new(&mut s, roll, dmin, None)?;
         let Some(p) = scp.filter(|p| p.use_scp) else {
-            return Ok(RollBalance { s, dmin, fos_out: Some(fos_out), scp: None, fos_impls: impls.into_iter().map(Some).collect() });
+            let combine = Combine::without_luts(&mut s.e, scp)?;
+            return Ok(RollBalance { s, scp: None, first: None, last: first, combine });
         };
+        let fos_out = first.fos_out.unwrap();
         let luts = s.scp_luts(fos_out, p)?;
-        let dmin = if p.modify_dmin { dmin.map(|d| std::array::from_fn(|c| luts[c][d[c].clamp(0, 4095) as usize] as i64)) } else { dmin };
-        let impls = roll.iter().take(take).map(|f| {
-            let mapped = apply_scp(f.view(), &luts);
-            s.pass1(mapped.view(), true, dmin)
-        }).collect::<Result<Vec<_>, _>>()?;
-        let fos_out = s.fos(&impls)?;
-        Ok(RollBalance { s, dmin, fos_out: Some(fos_out), scp: Some(luts), fos_impls: impls.into_iter().map(Some).collect() })
+        // The film base the first round found (as the real DLL's captures have it), not the one given.
+        let found = s.e.s16(fos_out + 0xC, 3);
+        let base = std::array::from_fn(|c| if p.modify_dmin { luts[c][found[c].clamp(0, 4095) as usize] as i64 } else { found[c] as i64 });
+        let last = Round::new(&mut s, roll, Some(base), Some(&luts))?;
+        let combine = Some(Combine::new(&mut s.e, &luts)?);
+        Ok(RollBalance { s, scp: Some(luts), first: Some(first), last, combine })
     }
 
     /// The roll's SCP LUTs, when the stage ran.
@@ -559,37 +543,28 @@ impl RollBalance {
         self.scp.as_ref()
     }
 
-    /// The frame's RPD shift (R, G, B) for its analysis image (before the SCP LUTs).
-    pub fn shift(&mut self, frame: ArrayView3<i16>) -> Result<[i16; 3], String> {
-        let mapped = self.scp.as_ref().map(|l| apply_scp(frame, l));
-        let frame = match &mapped {
-            Some(m) => m.view(),
-            None => frame.view(),
-        };
-        let s = &mut self.s;
-        match self.fos_out {
-            None => {
-                let imp = s.pass1(frame, false, self.dmin)?;
-                s.preference(imp, 0)
-            }
-            Some(fo) => {
-                let imp = s.pass1(frame, true, self.dmin)?;
-                s.pass2(imp, fo)
-            }
-        }
+    /// How many times a picture had fogged columns cut off.
+    pub fn cropped(&self) -> usize {
+        self.s.cropped
     }
 
-    /// Like [`Self::shift`], reusing the `pass1` result already computed for `roll[roll_idx]`
+    /// The frame's RPD shift (R, G, B) for its analysis image (before the SCP LUTs).
+    pub fn shift(&mut self, frame: ArrayView3<i16>) -> Result<[i16; 3], String> {
+        self.shift_reusing(frame, None)
+    }
+
+    /// Like [`Self::shift`], reusing the `pass1` results already computed for `roll[roll_idx]`
     /// during [`Self::new`] (when available and not yet consumed by `pass2`).
     fn shift_reusing(&mut self, frame: ArrayView3<i16>, roll_idx: Option<usize>) -> Result<[i16; 3], String> {
-        if let (Some(fo), Some(j)) = (self.fos_out, roll_idx) {
-            if let Some(slot) = self.fos_impls.get_mut(j) {
-                if let Some(imp) = slot.take() {
-                    return self.s.pass2(imp, fo);
-                }
-            }
-        }
-        self.shift(frame)
+        let mapped = self.scp.as_ref().map(|l| apply_scp(frame, l));
+        let picture = mapped.as_ref().map_or_else(|| frame.view(), |m| m.view());
+        let last = self.last.shift(&mut self.s, picture, roll_idx)?;
+        let Some(combine) = &self.combine else { return Ok(last) };
+        let first = match &mut self.first {
+            Some(r) => r.shift(&mut self.s, frame, roll_idx)?,
+            None => last,
+        };
+        combine.run(&mut self.s.e, first, last)
     }
 }
 
@@ -629,212 +604,10 @@ pub fn roll_balance(
             } else if roll_slice.get(i).is_some_and(|r| r == f) {
                 Some(i)
             } else {
-                roll_slice.iter().enumerate().find(|&(j, r)| rb.fos_impls.get(j).is_some_and(Option::is_some) && r == f).map(|(j, _)| j)
+                roll_slice.iter().enumerate().find(|&(j, r)| rb.last.impls.get(j).is_some_and(Option::is_some) && r == f).map(|(j, _)| j)
             };
             rb.shift_reusing(f.view(), matched).map(|s| s.map(|v| v as f32))
         })
         .collect::<Result<_, _>>()?;
     Ok((shifts, rb.scp))
-}
-
-/// Exact `stats::percentile` over a `[u32; 65536]` histogram of `u16` samples.
-fn hist_percentile_u16(hist: &[u32; 65536], n: usize, pct: f64) -> f32 {
-    if n == 0 {
-        return f32::NAN;
-    }
-    let vi = (n - 1) as f64 * (pct / 100.0);
-    let i = vi.floor() as usize;
-    let g = vi - i as f64;
-    let want_hi = (i + 1).min(n - 1);
-    let (mut acc, mut lo, mut hi) = (0usize, 0f32, 0f32);
-    let mut got_lo = false;
-    for (val, &cnt) in hist.iter().enumerate() {
-        if cnt == 0 {
-            continue;
-        }
-        acc += cnt as usize;
-        if !got_lo && acc > i {
-            lo = val as f32;
-            got_lo = true;
-        }
-        if acc > want_hi {
-            hi = val as f32;
-            break;
-        }
-    }
-    let d = hi - lo;
-    if g >= 0.5 { hi - d * (1.0 - g) as f32 } else { lo + d * g as f32 }
-}
-
-/// The strip's film base like TLB.dll's FN_bFindTmax: per channel the level
-/// the brightest 0.1% of samples exceed, over the central 3/4 of the width,
-/// on the clear film between the film's arrival (the first row below 90% of
-/// the open gate) and the first frame. Raw 16-bit (R, G, B), or None when
-/// that stretch is shorter than `min_mm`.
-pub fn film_base(ribbon: ArrayView3<u16>, first_frame: usize, rows_per_mm: f64, margin_mm: f64, min_mm: f64) -> Option<[f64; 3]> {
-    let w = ribbon.len_of(Axis(1));
-    let (c0, c1) = (w / 8, w - w / 8);
-    let ff = first_frame.min(ribbon.len_of(Axis(0)));
-    if ff == 0 || c0 >= c1 {
-        return None;
-    }
-    let mut row = vec![0f32; c1 - c0];
-    let row_mean = |r: usize, buf: &mut [f32]| -> f32 {
-        for (o, x) in buf.iter_mut().zip(c0..c1) {
-            *o = ribbon[(r, x, 1)] as f32;
-        }
-        stats::pairwise_sum(buf) / buf.len() as f32
-    };
-    let k = ((2.0 * rows_per_mm) as usize).max(1).min(ff);
-    let mut head = Vec::with_capacity(k);
-    let mut gate = f32::NEG_INFINITY;
-    for r in 0..k {
-        let m = row_mean(r, &mut row);
-        gate = gate.max(m);
-        head.push(m);
-    }
-    let thr = (0.9 * gate as f64) as f32;
-    let first = head.iter().position(|&v| v < thr).or_else(|| (k..ff).find(|&r| row_mean(r, &mut row) < thr))?;
-    let m = (margin_mm * rows_per_mm) as i64;
-    let (r0, r1) = (first as i64 + m, first_frame as i64 - m);
-    if ((r1 - r0) as f64) < min_mm * rows_per_mm {
-        return None;
-    }
-    let seg = ribbon.slice(s![r0 as usize..r1 as usize, c0..c1, ..]);
-    let mut hists: [Box<[u32; 65536]>; 3] = std::array::from_fn(|_| Box::new([0u32; 65536]));
-    let total = seg.len_of(Axis(0)) * seg.len_of(Axis(1));
-    for row_view in seg.outer_iter() {
-        if let Some(sl) = row_view.as_slice() {
-            for px in sl.chunks_exact(3) {
-                hists[0][px[0] as usize] += 1;
-                hists[1][px[1] as usize] += 1;
-                hists[2][px[2] as usize] += 1;
-            }
-        } else {
-            for px in row_view.outer_iter() {
-                hists[0][px[0] as usize] += 1;
-                hists[1][px[1] as usize] += 1;
-                hists[2][px[2] as usize] += 1;
-            }
-        }
-    }
-    Some(std::array::from_fn(|c| hist_percentile_u16(&hists[c], total, 99.9) as f64))
-}
-
-/// numpy's `np.rint` for f32 (round half to even).
-fn rint(x: f32) -> f32 {
-    x.round_ties_even()
-}
-
-/// A raw (R, G, B) film base -> 12-bit RPD, the frames' conversion.
-pub fn film_base_rpd(base: [f64; 3], negmat: &Matrix, lut: &[f32]) -> [i64; 3] {
-    let px = base.map(|v| rint(v as f32).clamp(0.0, 65535.0) as u16 as f32);
-    colour::rpd(px, negmat, lut, false).map(|v| (v as f64).round_ties_even() as i64)
-}
-
-/// A frame crop (raw 16-bit RGB) -> the SBA analysis image: landscape,
-/// area-averaged to ANALYSIS_H x ANALYSIS_W in raw space, then 12-bit RPD.
-pub fn analysis_image(raw: ArrayView3<u16>, negmat: &Matrix, lut: &[f32]) -> Array3<i16> {
-    analysis_image_sized(raw, negmat, lut, ANALYSIS_H, ANALYSIS_W)
-}
-
-/// PSI 2.4 KCDFS thumbnail geometry: the OEM's lo-res rect is 250 x 375 (portrait; landscape here).
-/// 250/24 and 375/36 divide to 10 inside createAlgData, so it samples 92 % of the frame, against
-/// 81 % with 128 x 192.
-pub const KCDFS_H: usize = 250;
-pub const KCDFS_W: usize = 375;
-
-/// [`analysis_image`] at an explicit landscape size `h x w`.
-pub fn analysis_image_sized(raw: ArrayView3<u16>, negmat: &Matrix, lut: &[f32], h: usize, w: usize) -> Array3<i16> {
-    let (rh, rw, _) = raw.dim();
-    let rotated = rh > rw;
-    let (ah, aw) = if rotated { (rw, rh) } else { (rh, rw) };
-    let (sy, sx) = (ah / h, aw / w);
-    let (y0, x0) = ((ah - sy * h) / 2, (aw - sx * w) / 2);
-    let count = (sy * sx) as f32;
-    let mut small = Array3::<u16>::zeros((h, w, 3));
-
-    // When `sy * sx <= 256`, the exact integer sum of up to 256 `u16`s is at most `256 * 65535 < 2^24`,
-    // which `f32` represents exactly. Accumulating in contiguous row-major order of `raw` is therefore
-    // bit-identical to `y`-then-`x` `f32` summation while avoiding 12 KB cache-strided reads.
-    if sy > 0 && sx > 0 && sy * sx <= 256 {
-        if let Some(sl) = raw.as_slice() {
-            let mut sums = vec![[0u32; 3]; h * w];
-            if rotated {
-                // rot90: a[ay, ax, c] == raw[ax, rw - 1 - ay, c]
-                // ay in y0..y0 + h*sy -> col = rw - 1 - ay; ax in x0..x0 + w*sx -> row = ax.
-                let col_hi = rw - 1 - y0;
-                for j in 0..w {
-                    let row_start = x0 + j * sx;
-                    for rr in row_start..row_start + sx {
-                        let base = rr * rw * 3;
-                        for i in 0..h {
-                            let c_end = col_hi - i * sy;
-                            let c_start = c_end + 1 - sy;
-                            let acc = &mut sums[i * w + j];
-                            let mut p = base + c_start * 3;
-                            for _ in 0..sy {
-                                acc[0] += sl[p] as u32;
-                                acc[1] += sl[p + 1] as u32;
-                                acc[2] += sl[p + 2] as u32;
-                                p += 3;
-                            }
-                        }
-                    }
-                }
-            } else {
-                for i in 0..h {
-                    let row_start = y0 + i * sy;
-                    for rr in row_start..row_start + sy {
-                        let base = rr * rw * 3;
-                        for j in 0..w {
-                            let c_start = x0 + j * sx;
-                            let acc = &mut sums[i * w + j];
-                            let mut p = base + c_start * 3;
-                            for _ in 0..sx {
-                                acc[0] += sl[p] as u32;
-                                acc[1] += sl[p + 1] as u32;
-                                acc[2] += sl[p + 2] as u32;
-                                p += 3;
-                            }
-                        }
-                    }
-                }
-            }
-            let out_sl = small.as_slice_mut().expect("contiguous");
-            for (dst, s) in out_sl.chunks_exact_mut(3).zip(&sums) {
-                dst[0] = rint(s[0] as f32 / count).clamp(0.0, 65535.0) as u16;
-                dst[1] = rint(s[1] as f32 / count).clamp(0.0, 65535.0) as u16;
-                dst[2] = rint(s[2] as f32 / count).clamp(0.0, 65535.0) as u16;
-            }
-            return colour::rpd_image(small.view(), negmat, lut).mapv(|v| rint(v) as i16);
-        }
-    }
-
-    // Fallback (strided view or large blocks > 256 px): fused 3-channel pass in exact `y`-then-`x` order.
-    let a = if rotated {
-        let mut v = raw;
-        v.swap_axes(0, 1);
-        v.invert_axis(Axis(0));
-        v
-    } else {
-        raw
-    };
-    for i in 0..h {
-        for j in 0..w {
-            let mut s = [0.0f32; 3];
-            for y in 0..sy {
-                for x in 0..sx {
-                    let (yy, xx) = (y0 + i * sy + y, x0 + j * sx + x);
-                    s[0] += a[(yy, xx, 0)] as f32;
-                    s[1] += a[(yy, xx, 1)] as f32;
-                    s[2] += a[(yy, xx, 2)] as f32;
-                }
-            }
-            for c in 0..3 {
-                small[(i, j, c)] = rint(s[c] / count).clamp(0.0, 65535.0) as u16;
-            }
-        }
-    }
-    colour::rpd_image(small.view(), negmat, lut).mapv(|v| rint(v) as i16)
 }

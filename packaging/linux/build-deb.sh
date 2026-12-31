@@ -17,8 +17,8 @@
 # packaging/release.env. They go into /opt/pakon/release.env with
 # PAKON_VERSION, which the app reads; without them it never sends any.
 #
-# Needs on Debian/Ubuntu: cargo (rustup), build-essential cmake pkg-config
-# libclang-dev libgtk-3-dev libwebkit2gtk-4.1-dev dpkg-dev. Without them (or on a Mac) it
+# Needs on Debian/Ubuntu: cargo (rustup), build-essential pkg-config
+# libgtk-3-dev libwebkit2gtk-4.1-dev dpkg-dev. Without them (or on a Mac) it
 # builds in Docker from the Dockerfile here, for PAKON_DEB_ARCH (default:
 # this machine's; the other one runs emulated, much slower), with
 # PAKON_UBUNTU_MIRROR in place of archive.ubuntu.com if that is out of reach.
@@ -89,6 +89,8 @@ cp "$REPO"/resources/*.pakscan "$REPO"/resources/*.pakfw "$APPDIR/resources/"
 cp "$REPO"/resources/f135plus/*.pakscan "$APPDIR/resources/f135plus/"
 cp "$REPO"/firmware/*.hex "$REPO/firmware/README.md" "$APPDIR/firmware/" 2>/dev/null || true
 cp -r "$REPO/profiles" "$REPO/oem" "$APPDIR/"
+# the OEM DLLs are for the tests: the app runs none of them
+find "$APPDIR/oem" -name '*.dll' -delete
 cp "$REPO/LICENSE" "$REPO/NOTICE" "$APPDIR/"
 
 # what the Mac app reads from Info.plist

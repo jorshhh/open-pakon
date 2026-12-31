@@ -25,7 +25,7 @@ packaging/windows/build.sh 0.7.0        # version number
 
 Output: `dist/windows/Pakon-Setup.exe`. With rustup's `x86_64-pc-windows-gnu`
 target, MinGW and NSIS installed (`sudo apt install gcc-mingw-w64-x86-64
-g++-mingw-w64-x86-64 cmake libclang-dev nsis python3-venv`) it builds
+g++-mingw-w64-x86-64 nsis python3-venv`) it builds
 directly; otherwise in Docker, from the `Dockerfile` here.
 
 - `Pakon.exe` is cross-compiled with MinGW and linked statically; it needs

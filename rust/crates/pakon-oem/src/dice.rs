@@ -1,5 +1,6 @@
 //! The OEM dust removal (Applied Science Fiction Digital ICE,
-//! `oem/DMLDICELib.dll`) under Unicorn; port of `tools/oem_dice.py`.
+//! `oem/DMLDICELib.dll`) under Unicorn; port of `tools/oem_dice.py`. The app runs the Rust port,
+//! `pakon_image::dice`; this is what the tests check it against.
 //!
 //! TLB.dll calls it on the 16-bit planar picture before the density LUT:
 //! `DMLDICEBegin(0x65, static {0x20, 2, 1, 14, 2, 0, 0, 0})`, then per picture
@@ -12,10 +13,8 @@
 //! at a thread block, and its worker threads run on the spot when
 //! WaitForSingleObject waits for them.
 //!
-//! Only the pixels DICE changes are taken back into the 16-bit frame. One
-//! `Dice` per thread (Unicorn is not `Send`); see [`with_thread_dice`].
+//! One `Dice` per thread (Unicorn is not `Send`).
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -432,8 +431,19 @@ impl Dice {
         &self.uc.get_data().out
     }
 
+    /// Run at Windows' x87 precision (the parity tests).
+    #[doc(hidden)]
+    pub fn fpu53(&mut self) -> Result<(), String> {
+        self.uc.reg_write(RegisterX86::FPCW, 0x27F).map_err(uc_err)
+    }
+
+    /// `DMLDICEProcess` on 14-bit R, G, B and infrared planes back to back, all four read back.
+    pub fn process_planes(&mut self, planes: &mut [u16], h: usize, w: usize, negative: bool) -> Result<(), String> {
+        self.run_planes(planes, h, w, negative, false).map(|_| ())
+    }
+
     /// Run `DMLDICEProcess` on `planes` (`4 * h * w` u16s: R, G, B, IR planes) and read the
-    /// cleaned 3 RGB planes back into `planes[..3 * h * w]`.
+    /// cleaned planes back.
     fn run_planes(&mut self, planes: &mut [u16], h: usize, w: usize, negative: bool, count_defects: bool) -> Result<Counts, String> {
         let plane = h * w;
         debug_assert_eq!(planes.len(), 4 * plane);
@@ -470,13 +480,13 @@ impl Dice {
         };
         #[cfg(target_endian = "little")]
         {
-            let dst = unsafe { std::slice::from_raw_parts_mut(planes.as_mut_ptr().cast::<u8>(), 6 * plane) };
+            let dst = unsafe { std::slice::from_raw_parts_mut(planes.as_mut_ptr().cast::<u8>(), 8 * plane) };
             self.uc.mem_read(buf as u64, dst).map_err(uc_err)?;
         }
         #[cfg(not(target_endian = "little"))]
         {
-            let raw = self.uc.mem_read_as_vec(buf as u64, 6 * plane).map_err(uc_err)?;
-            for (o, b) in planes[..3 * plane].iter_mut().zip(raw.chunks_exact(2)) {
+            let raw = self.uc.mem_read_as_vec(buf as u64, 8 * plane).map_err(uc_err)?;
+            for (o, b) in planes.iter_mut().zip(raw.chunks_exact(2)) {
                 *o = u16::from_le_bytes([b[0], b[1]]);
             }
         }
@@ -530,101 +540,9 @@ impl Dice {
     }
 }
 
-/// 16-bit samples (black at 300) -> the 14-bit values TLB hands DICE.
-#[inline]
-pub fn to14(v: u16) -> u16 {
-    v.saturating_sub(300) >> 2
-}
+pub use pakon_image::dice::{from14, to14};
 
-#[inline]
-pub fn from14(v: u16) -> u16 {
-    (v as u32 * 4 + 300).min(65535) as u16
-}
-
-/// `pakon_ice::clean_frame`'s interface: raw (H, W, 3) registered,
-/// flat-fielded samples (black at 300), ir (H, W) the 16-bit IR plane ->
-/// (cleaned frame, mask of rebuilt pixels). Rebuilt pixels come from DICE,
-/// every other one is raw as it was. `negative = false` for slides.
+/// [`pakon_image::dice::clean_frame`] by the DLL. `negative = false` for slides.
 pub fn clean_frame(dice: &mut Dice, raw: ArrayView3<u16>, ir: ArrayView2<u16>, negative: bool) -> Result<(Array3<u16>, Array2<bool>), String> {
-    let (h, w) = ir.dim();
-    let plane = h * w;
-    let mut planes = vec![0u16; 4 * plane];
-    {
-        let (p0, rest) = planes.split_at_mut(plane);
-        let (p1, rest) = rest.split_at_mut(plane);
-        let (p2, p3) = rest.split_at_mut(plane);
-        if let Some(sl) = raw.as_slice() {
-            for (i, px) in sl.chunks_exact(3).enumerate() {
-                p0[i] = to14(px[0]);
-                p1[i] = to14(px[1]);
-                p2[i] = to14(px[2]);
-            }
-        } else {
-            for (i, px) in raw.lanes(Axis(2)).into_iter().enumerate() {
-                p0[i] = to14(px[0]);
-                p1[i] = to14(px[1]);
-                p2[i] = to14(px[2]);
-            }
-        }
-        if let Some(sl) = ir.as_slice() {
-            for (o, &v) in p3.iter_mut().zip(sl) {
-                *o = v >> 2;
-            }
-        } else {
-            for (o, &v) in p3.iter_mut().zip(ir.iter()) {
-                *o = v >> 2;
-            }
-        }
-    }
-    let _ = dice.run_planes(&mut planes, h, w, negative, false)?;
-    let (p0, rest) = planes.split_at(plane);
-    let (p1, rest) = rest.split_at(plane);
-    let p2 = &rest[..plane];
-    let mut out_vec = vec![0u16; 3 * plane];
-    let mut mask_vec = vec![false; plane];
-    if let Some(sl) = raw.as_slice() {
-        for (i, (dst, src)) in out_vec.chunks_exact_mut(3).zip(sl.chunks_exact(3)).enumerate() {
-            let (o0, o1, o2) = (p0[i], p1[i], p2[i]);
-            if o0 != to14(src[0]) || o1 != to14(src[1]) || o2 != to14(src[2]) {
-                dst[0] = from14(o0);
-                dst[1] = from14(o1);
-                dst[2] = from14(o2);
-                mask_vec[i] = true;
-            } else {
-                dst.copy_from_slice(src);
-            }
-        }
-    } else {
-        for (i, (dst, src)) in out_vec.chunks_exact_mut(3).zip(raw.lanes(Axis(2))).enumerate() {
-            let (o0, o1, o2) = (p0[i], p1[i], p2[i]);
-            if o0 != to14(src[0]) || o1 != to14(src[1]) || o2 != to14(src[2]) {
-                dst[0] = from14(o0);
-                dst[1] = from14(o1);
-                dst[2] = from14(o2);
-                mask_vec[i] = true;
-            } else {
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-            }
-        }
-    }
-    let out = Array3::from_shape_vec((h, w, 3), out_vec).expect("shape matches");
-    let mask = Array2::from_shape_vec((h, w), mask_vec).expect("shape matches");
-    Ok((out, mask))
-}
-
-thread_local! {
-    static DICE: RefCell<Option<Dice>> = const { RefCell::new(None) };
-}
-
-/// Run `f` with this thread's `Dice` (built on first use from `dll`).
-pub fn with_thread_dice<R>(dll: &Path, f: impl FnOnce(&mut Dice) -> Result<R, String>) -> Result<R, String> {
-    DICE.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.is_none() {
-            *slot = Some(Dice::new(dll)?);
-        }
-        f(slot.as_mut().unwrap())
-    })
+    pakon_image::dice::clean_frame_with(raw, ir, |planes, h, w| dice.process_planes(planes, h, w, negative))
 }

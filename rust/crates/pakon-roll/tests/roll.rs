@@ -1,5 +1,7 @@
-//! Prescan + export end to end against web/decode.py
+//! Retired: prescan + export end to end against web/decode.py
 //! (rust/tools/golden_roll.py, at git tag python-final, writes the reference into $PAKON_GOLDEN).
+//! The export path has since moved to Kodak's density LUT, `lores_image` and CMM, so these tests
+//! no longer describe the current export.
 
 use std::path::{Path, PathBuf};
 
@@ -24,6 +26,7 @@ fn tiff_pixels(path: &Path) -> Vec<u16> {
 }
 
 #[test]
+#[ignore = "retired Python pipeline reference; export now uses OEM LUT, lores_image and Kodak CMM"]
 fn slice_matches_python() {
     if let Some(gold) = std::env::var_os("PAKON_GOLDEN").map(PathBuf::from) {
         roll_matches_python(&gold);
@@ -32,6 +35,7 @@ fn slice_matches_python() {
 
 /// The whole roll: PAKON_GOLDEN_ROLL=DIR after `golden_roll.py DIR RAW`.
 #[test]
+#[ignore = "retired Python pipeline reference; export now uses OEM LUT, lores_image and Kodak CMM"]
 fn full_roll_matches_python() {
     if let Some(gold) = std::env::var_os("PAKON_GOLDEN_ROLL").map(PathBuf::from) {
         roll_matches_python(&gold);
@@ -48,7 +52,8 @@ fn roll_matches_python(gold: &Path) {
     let mut env = Env::from_env(&repo(), None);
     env.eeprom_dir = Some(repo().join("backups/eeprom/F135-3054-cycle1"));
     env.work_dir = gold.join("roll-rs");
-    env.scp = false; // the Python pipeline had no SCP, flesh, NRA, CNA or falloff stage
+    env.scp = false; // the Python pipeline had no SCP, flesh, NRA, CNA, FUGC or falloff stage
+    env.fugc = false;
     env.falloff = false;
     env.flesh = false;
     env.nra = false;

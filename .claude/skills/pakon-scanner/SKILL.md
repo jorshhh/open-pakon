@@ -81,7 +81,8 @@ as test fixtures: generated command streams must match them byte for byte.
 
 ## Build & test
 
-Deps: rustup (stable), CMake and libclang (Unicorn is built from source),
+Deps: rustup (stable); for the tests also CMake and libclang (`pakon-oem` builds
+Unicorn from source, to run the OEM DLLs the ports are checked against);
 Node.js 20.19+ or 22.12+ for the page;
 on Linux also `libgtk-3-dev libwebkit2gtk-4.1-dev`. No libusb, no Python.
 

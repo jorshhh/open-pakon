@@ -4,8 +4,8 @@
 //! PNR off), and `exportNoise` (`FUN_101124e0`) puts it first in the scene's transform group, so it runs on
 //! the 12-bit RPD picture before the SCP LUTs, the scene balance and the lens falloff.
 //!
-//! - The noise table is `noiseTable/negative35-0100.tbl` (`noiseTable.map`: 35 mm negative of any speed
-//!   outside the listed ones; Pakon never puts `filmIso` in the scene, so the CN context's -1 is used).
+//! - The noise table goes by the film's speed (`noiseTable.map`), which Ansel looks up from the DX code in
+//!   `common-ProdCodeTable.dpi` (`FUN_101a2b90`): [`table_for`].
 //! - `AnsNraCapabilityImpl::analyze` copies it and, with `bUseFalloff` (default on; no OEM DPI sets it),
 //!   ramps each band down below a knee (`FUN_10255c20`): from code 700 / 1000 / 1300 (R / G / B) σ drops by
 //!   0.0387 / 0.0370 / 0.0419 per code value until it reaches 0, so the darkest RPD is not filtered.
@@ -17,7 +17,8 @@
 //!   σ(centre), both ways strictly; σ = 0 leaves it alone. The mean is the MMX one: sum × 4 × (2³⁰ / n + 1)
 //!   >> 32.
 //!
-//! The picture's edges are repeated for the window (the OEM's border op is not traced) [INF].
+//! For the window the picture is mirrored at its edges, the edge pixels themselves not repeated (measured on
+//! the DLL's own output, which `tests/psi3_real.rs` compares).
 
 use rayon::prelude::*;
 use std::path::Path;
@@ -108,6 +109,26 @@ fn window(n: usize) -> Vec<(usize, usize)> {
     o
 }
 
+/// The noise table for 35 mm colour negative of speed `iso` (0: not known), by `noiseTable.map`.
+pub fn table_for(iso: u32) -> &'static str {
+    match iso {
+        160..=200 => "negative35-0200.tbl",
+        400 => "negative35-0400.tbl",
+        800..=3200 => "negative35-0800.tbl",
+        _ => "negative35-0100.tbl",
+    }
+}
+
+/// `i`, out of `0..n` by any amount, mirrored back into it about the first and the last.
+fn mirrored(i: isize, n: usize) -> usize {
+    let period = 2 * (n as isize - 1);
+    if period == 0 {
+        return 0;
+    }
+    let i = i.rem_euclid(period);
+    i.min(period - i) as usize
+}
+
 impl Nra {
     /// The filter from a noise table, with the falloff when `falloff`, σ scaled by `scale`.
     pub fn new(mut table: Box<[[f32; CODES]; 3]>, falloff: bool, scale: f32) -> Nra {
@@ -123,9 +144,9 @@ impl Nra {
         Nra { sigma, offsets: window(WINDOW) }
     }
 
-    /// The OEM's filter for 35 mm colour negative: `noiseTable/negative35-0100.tbl` under `ansel`.
-    pub fn load(ansel: &Path) -> Result<Nra, String> {
-        let p = ansel.join("noiseTable/negative35-0100.tbl");
+    /// The OEM's filter for 35 mm colour negative of speed `iso` (0: not known), from `noiseTable` under `ansel`.
+    pub fn load(ansel: &Path, iso: u32) -> Result<Nra, String> {
+        let p = ansel.join("noiseTable").join(table_for(iso));
         let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
         Ok(Nra::new(read_table(&text)?, true, 1.0))
     }
@@ -146,12 +167,12 @@ impl Nra {
         let planes: Vec<Vec<u16>> = (0..3)
             .into_par_iter()
             .map(|b| {
-                // the band with its edges repeated `half` pixels out
+                // the band, mirrored `half` pixels out at its edges
                 let mut p = vec![0u16; pw * (h + 2 * half)];
                 for (py, prow) in p.chunks_exact_mut(pw).enumerate() {
-                    let y = py.saturating_sub(half).min(h - 1);
+                    let y = mirrored(py as isize - half as isize, h);
                     for (px, v) in prow.iter_mut().enumerate() {
-                        let x = px.saturating_sub(half).min(w - 1);
+                        let x = mirrored(px as isize - half as isize, w);
                         *v = rgb[(y * w + x) * 3 + b];
                     }
                 }
@@ -249,9 +270,28 @@ mod tests {
     #[test]
     fn oem_table_loads() {
         let ansel = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../oem/ansel");
-        let nra = Nra::load(&ansel).unwrap();
+        let nra = Nra::load(&ansel, 0).unwrap();
         // negative35-0100.tbl row 2000: 19.917 17.321 23.376
         assert_eq!([nra.sigma(0, 2000), nra.sigma(1, 2000), nra.sigma(2, 2000)], [20, 17, 23]);
         assert_eq!(nra.sigma(0, 0), 0);
+    }
+
+    #[test]
+    fn noise_table_goes_by_the_film_speed() {
+        let ansel = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../oem/ansel");
+        for (iso, name) in [(0, "0100"), (100, "0100"), (125, "0100"), (160, "0200"), (200, "0200"), (320, "0100"), (400, "0400"), (640, "0100"), (800, "0800"), (3200, "0800"), (6400, "0100")] {
+            assert_eq!(table_for(iso), format!("negative35-{name}.tbl"), "ISO {iso}");
+            Nra::load(&ansel, iso).unwrap();
+        }
+    }
+
+    #[test]
+    fn edges_are_mirrored_without_the_edge_pixel() {
+        assert_eq!((-3..7).map(|i| mirrored(i, 4)).collect::<Vec<_>>(), [3, 2, 1, 0, 1, 2, 3, 2, 1, 0]);
+        assert_eq!((-5..6).map(|i| mirrored(i, 1)).sum::<usize>(), 0);
+        // a picture smaller than the window
+        let mut img = vec![1000u16; 3 * 3 * 2];
+        Nra::new(Box::new([[10.0; CODES]; 3]), false, 1.0).apply(&mut img, 3, 2);
+        assert!(img.iter().all(|&v| v == 1000));
     }
 }

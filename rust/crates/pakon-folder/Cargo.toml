@@ -9,7 +9,6 @@ publish.workspace = true
 [dependencies]
 pakon-roll = { path = "../pakon-roll" }
 pakon-image = { path = "../pakon-image" }
-pakon-oem = { path = "../pakon-oem" }
 ndarray = { version = "0.16", features = ["rayon"] }
 ndarray-npy = "0.9"
 rayon = "1"

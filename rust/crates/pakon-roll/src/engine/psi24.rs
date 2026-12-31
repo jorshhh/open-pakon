@@ -5,10 +5,10 @@
 //! generic `_ClientColNegMat.txt` matrix (`docs/IMAGING.md`).
 
 use ndarray::{Array3, ArrayView3};
+use pakon_image::ansel::{kcdfs, picture};
 use pakon_image::colour::{self, Adjust, Matrix, Tone};
 use pakon_image::ebp::{Gamma, HqParams};
 use pakon_image::{adjust, psi24};
-use pakon_oem::{kcdfs, sba};
 
 use super::{render_table, Engine, Rendered, SceneBalance};
 use crate::{Env, ExportRequest, Oem, Picture16Owned, Renderer};
@@ -46,7 +46,7 @@ impl Engine for Psi24 {
     /// KCDFS only, as the OEM 2.4 software does: no Ansel SBA in its place.
     fn balance(&self, env: &Env, req: &ExportRequest, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Option<&[ArrayView3<u16>]>) -> SceneBalance {
         if let Some(res) = kcdfs_balance(env, crops, oem, roll, req.scene_dmin) {
-            return SceneBalance { shifts: Some(res.shifts), scp_luts: res.scp_luts, tones: None, aggr: None };
+            return SceneBalance { shifts: Some(res.shifts), scp_luts: res.scp_luts, ..Default::default() };
         }
         if oem.is_some() && !crops.is_empty() {
             static WARN: std::sync::Once = std::sync::Once::new();
@@ -125,8 +125,8 @@ fn kcdfs_balance(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: 
         return None;
     }
     let run = || -> Result<kcdfs::KcdfsRollResult, String> {
-        let (imgs, roll) = crate::analysis_images_dedup(crops, roll, |c| sba::analysis_image_sized(c, &oem.negmat, &oem.lut, sba::KCDFS_H, sba::KCDFS_W));
-        kcdfs::roll_balance_against(&kcdfs::default_dll(&env.repo), &kcdfs::kcdfs_dir(&env.repo), &imgs, roll.as_deref(), dmin, true)
+        let (imgs, roll) = crate::analysis_images_dedup(crops, roll, |c| picture::analysis_image_sized(c, &oem.negmat, &oem.lut, picture::KCDFS_H, picture::KCDFS_W));
+        kcdfs::roll_balance(&kcdfs::kcdfs_dir(&env.repo), &imgs, roll.as_deref(), dmin)
     };
     match run() {
         Ok(res) => Some(res),

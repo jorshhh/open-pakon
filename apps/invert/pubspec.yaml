@@ -37,6 +37,7 @@ flutter:
     - assets/pakon/oem/ansel/flesh/
     - assets/pakon/oem/ansel/flesh/CondProbTables/
     - assets/pakon/oem/ansel/flesh/FleshDPI/
+    - assets/pakon/oem/ansel/fugc/
     - assets/pakon/oem/ansel/noiseTable/
     - assets/pakon/oem/ansel/nra/
     - assets/pakon/oem/ansel/sba/

@@ -19,7 +19,6 @@ identity="${SIGN_IDENTITY:-$(security find-identity -v -p codesigning | awk -F'"
 built="$here/build/macos/Build/Products/Release/Pakon Invert.app"
 out="$here/dist"
 dmg="$out/Pakon-Invert.dmg"
-ent="$here/tool/notarize.entitlements"
 feed="${INVERT_SPARKLE_FEED:-https://github.com/jorshhh/open-pakon-invert/releases/latest/download/appcast.xml}"
 key="$(echo "${INVERT_SPARKLE_PUBLIC_KEY:-$(cat "$root/packaging/macos/sparkle-public-key")}" | tr -d '[:space:]')"
 mkdir -p "$out"
@@ -49,12 +48,11 @@ else
     sign=(codesign --force --options runtime --timestamp --sign "$identity")
 fi
 echo "identity: $identity"
-# inside out: Sparkle's helpers, each framework, then the app (with the JIT entitlements the colour engine's
-# emulator needs)
+# inside out: Sparkle's helpers, each framework, then the app
 "${sign[@]}" "$fw/Versions/B/Autoupdate"
 "${sign[@]}" "$fw/Versions/B/Updater.app"
 for f in "$app"/Contents/Frameworks/*.framework; do "${sign[@]}" "$f"; done
-"${sign[@]}" --entitlements "$ent" "$app"
+"${sign[@]}" "$app"
 codesign --verify --deep --strict --verbose=2 "$app"
 
 hdiutil create -quiet -volname "Pakon Invert" -srcfolder "$stage" -fs HFS+ -format UDZO -ov "$dmg"
