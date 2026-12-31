@@ -31,8 +31,8 @@ UI: shadcn_ui, zinc dark, following openpakon's page rules:
 - `rust/crates/pakon-invert/`: a Rust cdylib with a JSON C API (`pf_open`, `pf_scan_preview`, `pf_frame`, `pf_set_engine`,
   `pf_preview`, `pf_pick_neutral`, `pf_set_colour_lock`, `pf_export`, `pf_close`).
   It uses `pakon-folder` to open and cut, and `pakon-roll` for previews and export.
-- Both crates are members of the repository's Rust workspace (`rust/Cargo.toml`), beside pakon-roll, pakon-image
-  and pakon-oem.
+- Both crates are members of the repository's Rust workspace (`rust/Cargo.toml`), beside pakon-roll
+  and pakon-image.
 - `hook/build.dart`: Flutter's native-assets hook runs cargo. Dart reaches the library through
   `@Native` bindings (`lib/src/native.dart`), and every call runs off the UI isolate.
 - `lib/src/roll.dart`: the app state (boxes, edits, previews cache, export).

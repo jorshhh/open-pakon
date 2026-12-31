@@ -20,8 +20,8 @@ Python app and C tools are kept at the git tag `python-final`.
 | `pakon-usb` | Transport only, on `nusb`: enumeration, FX2 firmware load (from Intel HEX or a captured `.pakfw`), bulk and control I/O. No packet knowledge. Refuses vendor request `0xA2`. |
 | `pakon-proto` | Pure logic, no USB: frames, setup / configure / scan start / teardown streams, light-calibration steps, EEPROM decoder, DX decoder, calibration cache, capture scripts. |
 | `pakon-scan` | The one crate that uses both: OEM reply rules and busy polls (`cmd`), the event service, opening and model detection (`session`), light calibration (`calib`), the code-built scan (`scan`), eject and advance (`transport`), EEPROM read (`eeprom_read`), replay of captured scripts (`replay`). Everything goes through the `Link` trait, so the rules are tested against a simulated scanner. |
-| `pakon-image` | Raw stream to pictures: row layout, marker alignment and R/G/B registration (`decode`, `ribbon`), flat field (`flat`), OEM colour (`colour`), the PSI 2.4 render (`psi24`: Kodak CMM table, then `ebp`: Enhanced Black Printing), the no-EEPROM fallback (`fallback`), slide path (`slide`), film base and roll balance (`balance`), saturation / tone (`adjust`), TLX framing (`framing`), our IR dust removal (`ice`), DX film metadata (`film`), TIFF / JPEG / thumbnails / contact sheet (`output`), numpy-exact percentile and median (`stats`). |
-| `pakon-oem` | The OEM DLLs run under Unicorn: Digital ICE (`oem/DMLDICELib.dll`, `dice`) and Kodak Ansel scene and roll balance (`oem/PakonIMAu.dll`, `sba`), with PSI 3's flesh (`flesh`) and CNA (`cna`) analyses, PSI 2.4's KCDFS balance (`oem/psi24/PakonIMAu.dll`, `kcdfs`), with its own PE32 loader (`pe`) and the machine and import stubs the two `PakonIMAu.dll` hosts share (`emu`). |
+| `pakon-image` | Raw stream to pictures: row layout, marker alignment and R/G/B registration (`decode`, `ribbon`), flat field (`flat`), OEM colour (`colour`), the PSI 2.4 render (`psi24`: Kodak CMM table, then `ebp`: Enhanced Black Printing), the no-EEPROM fallback (`fallback`), slide path (`slide`), film base and roll balance (`balance`), saturation / tone (`adjust`), TLX framing (`framing`), the OEM's Digital ICE ported (`dice`), our own IR dust removal (`ice`), the ports of Kodak's Ansel analyses (`ansel`), DX film metadata (`film`), TIFF / JPEG / thumbnails / contact sheet (`output`), numpy-exact percentile and median (`stats`). |
+| `pakon-oem` | The OEM DLLs run under Unicorn, for the tests only: the reference the Rust ports in `pakon-image` are checked against. Digital ICE (`oem/DMLDICELib.dll`: `dice`) and Kodak's Ansel (`oem/PakonIMAu.dll`: `sba`, `flesh`, `cna`, `dra`, `contrast`; PSI 2.4's: `kcdfs`). No crate of the app depends on it. With its own PE32 loader (`pe`) and the machine and import stubs the `PakonIMAu.dll` hosts share (`emu`). |
 | `pakon-roll` | A roll from raw to exported frames: prescan (ribbon cache, preview strip), auto-frame, export (crop, ICE, balance, render, write). The colour engines (`engine/`: PSI 3, PSI 3 Premium, PSI 2.4) behind one `Engine` trait. Reads the image switches (`Env::from_env`). |
 | `pakon-web` | The web service (axum + tokio): the `/api/*` routes and event streams the page uses, the order folders, EEPROM auto-archive, telemetry, update check. Binary `pakon_web`. |
 | `pakon-app` | The window (tao + wry + muda): WKWebView on macOS, WebView2 on Windows, WebKitGTK on Linux, around the service on a free localhost port. Binary `pakon_app` (`Pakon` in the Mac bundle). |
@@ -32,7 +32,7 @@ Python app and C tools are kept at the git tag `python-final`.
 
 ```
 pakon-app ──► pakon-web ──► pakon-roll ──► pakon-image
-                  │              └───────► pakon-oem
+                  │
                   ├──► pakon-fdia ──► fdia-core
                   └──► pakon-scan ──► pakon-proto
                             └───────► pakon-usb
@@ -40,6 +40,7 @@ pakon-cli ──► pakon-scan
 ```
 
 `pakon-fdia` also uses `pakon-roll`'s engine API.
+`pakon-oem` uses `pakon-image`, to test it; nothing uses `pakon-oem`.
 `pakon-sidecar` sits under all of them: `pakon-scan` writes it,
 `pakon-image`, `pakon-roll` and `pakon-web` read and update it.
 
@@ -108,14 +109,15 @@ service answers every page with how to build it.
 
 ### Prerequisites
 
-Stable Rust from [rustup](https://rustup.rs), CMake and libclang: the
-`unicorn-engine` crate builds Unicorn from source and links it in. No libusb.
+Stable Rust from [rustup](https://rustup.rs). No libusb. `cargo test` for the
+whole workspace also needs CMake and libclang: the tests of `pakon-oem` run the
+OEM DLLs in Unicorn, which its crate builds from source. The app does not.
 Node.js 20.19+ or 22.12+ for the page (see [The page](#the-page)).
 
 | OS | Install |
 |---|---|
-| macOS | Xcode command-line tools (libclang), `brew install cmake` |
-| Debian / Ubuntu | `sudo apt install build-essential cmake pkg-config libclang-dev libgtk-3-dev libwebkit2gtk-4.1-dev` |
+| macOS | Xcode command-line tools (libclang); for the tests `brew install cmake` |
+| Debian / Ubuntu | `sudo apt install build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev`; for the tests `cmake libclang-dev` |
 | Windows | The package is cross-built from macOS or Linux with MinGW (`x86_64-pc-windows-gnu`), see `packaging/windows/README.md`. Building on Windows itself is not documented. |
 
 ### Build and test
@@ -135,6 +137,8 @@ crunch real data. What `cargo test` covers:
 | `pakon-usb` unit tests | Intel HEX parsing; the firmware load built from HEX equals all 1104 transfers of `resources/f135.pakfw`; `0xA2` refused |
 | `pakon-scan/tests/sim.rs` | Reply rules, busy polls, event service, scan loop, end of roll, teardown guards and "an unsafe sequence sends nothing", on a simulated scanner |
 | `pakon-oem/tests/pe.rs` | The PE loader on the OEM DLLs |
+| `pakon-oem/tests/native.rs` | The Rust ports of the Ansel analyses and KCDFS (`pakon-image/src/ansel`) equal the DLLs' own code under emulation, on the same pictures, at both x87 precisions |
+| `pakon-oem/tests/dice_native.rs` | The Rust port of Digital ICE (`pakon-image/src/dice.rs`) equals the DLL under emulation, all four planes, at both x87 precisions |
 | `pakon-oem/tests/flesh.rs` | PSI 3's flesh analysis under emulation: no shift on grey, one equal shift on a skin patch |
 | `pakon-web/tests/api.rs` | The HTTP routes |
 | unit tests in each crate | EEPROM fixtures in `test/fixtures/eeprom`, DX in `test/fixtures/dx`, and the rest |
@@ -331,8 +335,8 @@ counts as unset.
 | `PAKON_PSI3_EBP=1` | PSI 3: run PSI 2.4's EBP on the finished render (experiment) |
 | `PAKON_SBA_DMIN=0` | Don't give the scene balance the strip's measured film base |
 | `PAKON_OEM_IR_CROSSTALK=0` | No red-to-infrared correction for colour negatives scanned on the base F-135 |
-| `PAKON_OEM_DICE=0` | Use our ICE port instead of the OEM's Digital ICE |
-| `PAKON_DICE_DLL=FILE` | Another `DMLDICELib.dll` |
+| `PAKON_OEM_DICE=0` | Use our own dust removal instead of the OEM's Digital ICE |
+| `PAKON_DICE_DLL=FILE` | Tests: another `DMLDICELib.dll` |
 | `PAKON_EXPORT_THREADS=N` | Frames exported at once (default: by cores and memory, see below) |
 | `PAKON_TELEMETRY=0/1` | 0 turns crash reports and usage statistics off everywhere; 1 lets a checkout send them (still opt-in) |
 | `PAKON_UPDATE_CHECK=0` | No check for a newer release |
@@ -446,7 +450,8 @@ replaced.
 | TLX framing, all formats, both polarities | exact |
 | Saturation / tone tables, slide adjustments | bit-exact |
 | IR plane and our ICE | bit-exact |
-| OEM Digital ICE and scene balance under Unicorn | bit-exact |
+| OEM Digital ICE (then under Unicorn; the Rust port equals that) | bit-exact |
+| Scene balances and AutoTone analyses (Rust ports) against the OEM DLLs | bit-exact |
 | Prescan / auto-frame / export of a whole 36-frame roll (ICE, SBA with FOS and the film base, adjustments, B&W) | every exported TIFF bit-identical |
 | HTTP API: Python and Rust servers on the same requests and a whole roll | 51 of 51 checks equal, TIFFs bit-identical |
 | A real scan decoded by both | identical |
@@ -487,26 +492,31 @@ Pipeline parts, against the Python pipeline on the same data:
 The app against the Python app, same requests, Apple M4 Pro: process 3.3–6.2×
 faster, export without ICE 1.9×, a whole 33-frame roll (process, export with
 sharpening, save) 2.6×. The contact sheet decodes and shrinks its frames in
-parallel: 0.29 s for 33. In the app, Digital ICE per frame measures about
-10 % slower than the Python app's (see [ROADMAP.md](ROADMAP.md)).
+parallel: 0.29 s for 33.
 
-The x87 helpers the OEM DLLs call run inside the stub code itself, with no
-nested emulation. Digital ICE is one emulated thread, so one frame runs on
-one core.
+These figures are from when Digital ICE ran under emulation. The Rust port
+takes 0.13 to 0.25 s per Base 16 frame where the emulated DLL took 3 to 10 s
+(6-core Intel Core i7-8700B, several at once).
 
 ### Memory and the export worker rule
 
 Before export the app holds 2.3 GB for a 36-frame roll (the Python app held
-8.7 GB). Per frame being exported, measured on a 36-frame Base 16 roll with
-sharpening, 6 at once: 0.35 GB without ICE; with Digital ICE 0.48 GB for a
-full frame and 0.68 GB for a panorama crop (the largest). These are upper
-bounds, as they include the cached ribbon being paged in.
+8.7 GB). Exporting 16 Base 16 frames, on a 6-core Intel Core i7-8700B with
+32 GB (peak resident memory, the cached ribbon being paged in included):
 
-`pakon-roll` budgets 0.5 GB per frame without ICE and 0.75 GB with it.
-Frames exported at once (`workers_for`) = as many as there are cores, while
-each frame's budget fits in half the physical memory, and at least 2
-(`PAKON_EXPORT_THREADS` overrides). On a 14-core M4 Pro, 36 ICE frames take
-16.1 s at 6 at once, 10.6 s at 10, 8.5 s at 12, 8.6 s at 14.
+| At once | Digital ICE | Time | Memory |
+|---|---|---|---|
+| 1 | yes | 10.6 s | 0.87 GB |
+| 2 | yes | 7.9 s | 1.07 GB |
+| 4 | yes | 6.7 s | 1.53 GB |
+| 8 | yes | 6.5 s | 2.20 GB |
+| 1 | no | 8.2 s | 0.80 GB |
+| 4 | no | 6.3 s | 1.38 GB |
+
+The image steps already use every core, so `pakon-roll` exports at most 4
+frames at once: as many as there are cores, while 0.5 GB per frame fits in
+half the physical memory, and at least 2 (`workers_for`). Low-memory mode
+exports 2. `PAKON_EXPORT_THREADS` overrides both, up to one per core.
 
 ### Output files
 
@@ -529,16 +539,13 @@ for checking with other readers.
 
 ### The OEM DLLs and the hardened runtime
 
-`pakon-oem` maps each 32-bit x86 DLL at its preferred base with its own PE
-loader, binds the imports to stubs and calls functions under Unicorn. Unicorn
-JIT-compiles the x86 code, so the macOS app needs two hardened-runtime
-entitlements (`packaging/macos/entitlements.plist`):
-`com.apple.security.cs.allow-jit` and
-`com.apple.security.cs.allow-unsigned-executable-memory`. Unicorn is built
-from source and linked statically; the app links only system libraries, and
-`build.sh` fails if it links anything else or needs a macOS newer than 13.
-The DLLs stay as shipped (`oem/README.md`). Unicorn's licence is an open
-issue: see [ROADMAP.md](ROADMAP.md).
+Everything the app does is Rust; it runs none of the OEM's DLLs. The tests
+do, to check the ports: `pakon-oem` maps each 32-bit x86 DLL at its preferred
+base with its own PE loader, binds the imports to stubs and calls functions
+under Unicorn. Unicorn compiles x86 code at run time, for which the macOS app
+once needed two hardened-runtime entitlements; it needs none now. The app
+links only system libraries, and `build.sh` fails if it links anything else
+or needs a macOS newer than 13. The DLLs stay as shipped (`oem/README.md`).
 
 ### The window app
 

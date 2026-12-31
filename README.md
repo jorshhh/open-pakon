@@ -211,7 +211,7 @@ pakon stands on other people's work:
   the base F-135 EEPROM dump (serial 2233) used as a test fixture, via
   pakon-reference, pointing us to nkscan for Digital ICE, the contrast fix
   ([#118](https://github.com/jorshhh/open-pakon/pull/118)) and the PSI 2.4
-  colour engine: its KCDFS balance under emulation and the EBP port
+  colour engine: its KCDFS balance (first run under emulation) and the EBP port
   ([#119](https://github.com/jorshhh/open-pakon/pull/119),
   [#122](https://github.com/jorshhh/open-pakon/pull/122)), and the Frontier
   engine: the port of Fuji's FDIA (`fdia-core`) and its fit to Pakon scans.
@@ -230,10 +230,12 @@ pakon stands on other people's work:
   was reverse-engineered for interoperability (`docs/PROTOCOL.md`,
   `docs/IMAGING.md`); the
   colour engine `PakonIMAu.dll` (PSI 3.x, and PSI 2.4's build for the
-  PSI 2.4 engine), its scene-balance and KCDFS data, the DX
-  product-code table and the Digital ICE library `DMLDICELib.dll` (Applied
-  Science Fiction) are used as-is (`oem/`), as are the colour profiles in
+  PSI 2.4 engine) was ported to Rust in part, with the original kept as the
+  reference for the tests; its scene-balance and KCDFS data and the DX
+  product-code table are used as-is (`oem/`), as are the colour profiles in
   `profiles/` (© Eastman Kodak Company).
+- **Applied Science Fiction**: Digital ICE. Its library `DMLDICELib.dll` was
+  ported to Rust too, with the original kept as the reference for the tests.
 - **Fujifilm**: FDIA, the image engine of the Frontier scanner software. Its
   pixel stages were reimplemented from the disassembly of its Windows DLLs
   (`rust/crates/fdia-core`); its parameter files and tables are in `oem/fdia`,
@@ -248,8 +250,8 @@ pakon stands on other people's work:
   [rayon](https://github.com/rayon-rs/rayon) (the image pipeline),
   [image](https://github.com/image-rs/image) and
   [jpeg-encoder](https://github.com/vstroebel/jpeg-encoder);
-  [Unicorn](https://www.unicorn-engine.org) (to run the OEM scene balance
-  and Digital ICE), [LittleCMS](https://www.littlecms.com) (the `rpd.pf`
+  [Unicorn](https://www.unicorn-engine.org) (to test the ports of the OEM
+  code against the original), [LittleCMS](https://www.littlecms.com) (the `rpd.pf`
   and `romm.pf` tables were computed with it),
   [NSIS](https://nsis.sourceforge.io) and [MinGW-w64](https://www.mingw-w64.org)
   (the Windows installer and tools), [libwdi](https://github.com/pbatard/libwdi)

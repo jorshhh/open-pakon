@@ -33,9 +33,10 @@ Rust crates (rust/Cargo.toml, versions pinned in rust/Cargo.lock)
     source tree; cargo downloads them.
 
 Unicorn (unicorn-engine, unicorn-engine-sys)
-    The CPU emulator that runs the OEM DLLs, built from source by its crate
-    and linked into the binary. GPL-2.0 (with bundled QEMU and GLib parts
-    under their own terms). Not distributed as part of this source tree.
+    The CPU emulator the tests run the OEM DLLs in (rust/crates/pakon-oem),
+    built from source by its crate. GPL-2.0 (with bundled QEMU and GLib parts
+    under their own terms). Not part of the app's binary, nor distributed as
+    part of this source tree.
 
 WebView2Loader.dll (Windows installer only)
     Microsoft's WebView2 loader, shipped beside Pakon.exe from the
@@ -48,8 +49,9 @@ oem/ (except oem/fdia/), profiles/
     product-code table (oem/ansel/common/common-ProdCodeTable.dpi), the
     Digital ICE dust removal library DMLDICELib.dll (Applied Science
     Fiction), and the colour profiles and correction data (© Eastman Kodak
-    Company). They are
-    NOT covered by the AGPL. See oem/README.md and profiles/README.md.
+    Company). The two DLLs (and PSI 2.4's PakonIMAu.dll) are there for the
+    tests only; the app does not run them and its packages leave them out.
+    They are NOT covered by the AGPL. See oem/README.md and profiles/README.md.
 
 oem/fdia/
     Data for the Frontier colour engine, from FDIA, the image engine of

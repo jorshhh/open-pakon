@@ -23,7 +23,7 @@ Rust workspace. The app is a Flutter UI over a small Rust C API (`rust/crates/pa
 
 ## Build
 
-Needs Flutter (stable), rustup, CMake (Unicorn is built from source) and Xcode. From this folder (`apps/invert`):
+Needs Flutter (stable), rustup and Xcode. From this folder (`apps/invert`):
 
     ./tool/sync_resources.sh      # copies the repository's oem/ and profiles/ into assets/ (once, and when they change)
     flutter run -d macos          # the build hook (hook/build.dart) compiles rust/crates/pakon-invert with cargo

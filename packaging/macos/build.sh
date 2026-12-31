@@ -8,8 +8,7 @@
 #   PAKON_ARCH=arm64 packaging/macos/build.sh [VERSION]    Apple silicon only
 #
 # Needs rustup with the aarch64-apple-darwin target (and x86_64-apple-darwin
-# for the universal app), cmake (Unicorn is built from source by its crate)
-# and Python 3 with Pillow for the icon, the first time only.
+# for the universal app) and Python 3 with Pillow for the icon, the first time only.
 # Node.js 20.19+ or 22.12+ (npm) builds the page (packaging/build-web.sh).
 #
 # In-place updates (Sparkle, sparkle.sh): with the EdDSA public key in
@@ -101,11 +100,6 @@ for A in $ARCHS; do
     rustup target list --installed | grep -qx "$T" \
         || { echo "missing Rust target: rustup target add $T" >&2; exit 1; }
     (cd "$REPO/rust" && cargo build --release --locked -p pakon-app --target "$T")
-    # Unicorn's JIT must emit this arch's code (packaging/macos/cc-x86_64)
-    H="$( [ "$A" = arm64 ] && echo AARCH64 || echo X86_64 )"
-    CH="$(ls -t "$REPO"/rust/target/"$T"/release/build/unicorn-engine-sys-*/out/build/config-host.h | head -1)"
-    grep -q "^#define HOST_$H 1" "$CH" || { echo "Unicorn built for the wrong host ($CH):" \
-        "cargo clean --release -p unicorn-engine-sys --target $T" >&2; exit 1; }
 done
 BIN="$CACHE/pakon_app"
 rm -f "$BIN.universal"   # an earlier universal build's, not this one's
@@ -131,6 +125,8 @@ assemble() {  # binary app
     cp "$REPO"/resources/f135plus/*.pakscan "$res/resources/f135plus/"
     cp "$REPO"/firmware/*.hex "$REPO/firmware/README.md" "$res/firmware/" 2>/dev/null || true
     cp -R "$REPO/profiles" "$REPO/oem" "$res/"
+    # the OEM DLLs are for the tests: the app runs none of them
+    find "$res/oem" -name '*.dll' -delete
     cp "$REPO/LICENSE" "$REPO/NOTICE" "$res/"
     cp "$CACHE/AppIcon.icns" "$res/AppIcon.icns"
     local sparkle=""
@@ -210,14 +206,13 @@ package() {  # app dmg-name
     fi
 
     step "sign ($(basename "$app"))"
-    # the hardened runtime needs JIT for Unicorn (the OEM DLLs' emulator)
     local fw="$app/Contents/Frameworks/Sparkle.framework"
     if [ -d "$fw" ]; then  # inside out
         "${SIGN[@]}" "$fw/Versions/B/Autoupdate"
         "${SIGN[@]}" "$fw/Versions/B/Updater.app"
         "${SIGN[@]}" "$fw"
     fi
-    "${SIGN[@]}" --entitlements "$HERE/entitlements.plist" "$app"
+    "${SIGN[@]}" "$app"
     codesign --verify --deep --strict "$app"
 
     step "dmg ($2)"

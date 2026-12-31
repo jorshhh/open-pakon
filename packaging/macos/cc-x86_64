@@ -1,6 +1,6 @@
 #!/bin/sh
-# C compiler for x86_64-apple-darwin (rust/.cargo/config.toml). Unicorn's
+# C compiler for x86_64-apple-darwin (rust/.cargo/config.toml). Unicorn's (pakon-oem, tests only)
 # CMake and QEMU configure pick the JIT backend from `cc -dM -E` without
-# -arch, which on Apple silicon reports arm64: the Intel app then ran ARM64
-# code and crashed (1.0.2).
+# -arch, which on Apple silicon reports arm64: the Intel build then ran ARM64
+# code and crashed (the app itself in 1.0.2, when it still ran Unicorn).
 exec clang -arch x86_64 "$@"

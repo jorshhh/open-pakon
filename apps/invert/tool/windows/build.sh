@@ -142,14 +142,13 @@ STAGE="$DIST/stage/$NAME"
 rm -rf "$DIST/stage" && mkdir -p "$STAGE/data"
 
 step "pakon_invert.dll ($TRIPLE)"
-# Unicorn's build script links pthread as a DLL: a folder searched first whose "import library" is the
+# should anything link pthread as a DLL: a folder searched first whose "import library" is the
 # static libwinpthread.a, so the DLL needs no libwinpthread-1.dll (as open-pakon's build.sh)
 STATIC="$OUT/static-libs"
 mkdir -p "$STATIC"
 cp "$("$CC" -print-file-name=libwinpthread.a)" "$STATIC/libpthread.dll.a"
 cp "$STATIC/libpthread.dll.a" "$STATIC/libpthread.a"
 CARGO_TARGET_DIR="$OUT/target" CC_x86_64_pc_windows_gnu="$CC" CXX_x86_64_pc_windows_gnu="$CXX" \
-    BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="-I$("$CC" -print-file-name=include) --sysroot=/usr/x86_64-w64-mingw32" \
     cargo rustc --manifest-path "$ROOT/rust/Cargo.toml" --release --locked -p pakon_invert --lib --crate-type cdylib --target "$TRIPLE" \
     -- -L "native=$STATIC" -C target-feature=+crt-static
 x86_64-w64-mingw32-strip -o "$STAGE/pakon_invert.dll" "$OUT/target/$TRIPLE/release/pakon_invert.dll"
