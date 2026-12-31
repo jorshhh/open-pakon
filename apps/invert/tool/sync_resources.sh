@@ -7,6 +7,8 @@ lib="$here/../.."
 rm -rf "$here/assets/pakon"
 mkdir -p "$here/assets/pakon"
 cp -R "$lib/oem" "$lib/profiles" "$here/assets/pakon/"
+# oem/fdia is the Frontier engine's (pakon-fdia), which this app does not use
+rm -rf "$here/assets/pakon/oem/fdia"
 # pubspec.yaml lists every folder (Flutter assets are not recursive): say if one is missing there
 missing=$(cd "$here/assets" && find pakon -mindepth 1 -type d | sort | while read -r d; do grep -q "assets/$d/$" "$here/pubspec.yaml" || echo "$d"; done)
 if [ -n "$missing" ]; then

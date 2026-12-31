@@ -1,0 +1,2 @@
+# The Frontier data is checked against its sha256 when loaded: keep every byte as committed (no line-ending conversion).
+oem/fdia/** -text

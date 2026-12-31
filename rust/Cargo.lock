@@ -820,6 +820,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "fdia-core"
+version = "0.1.0"
+
+[[package]]
 name = "field-offset"
 version = "0.3.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2583,6 +2587,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "pakon-fdia"
+version = "0.1.0"
+dependencies = [
+ "fdia-core",
+ "memmap2",
+ "ndarray",
+ "ndarray-npy",
+ "pakon-image",
+ "pakon-oem",
+ "pakon-proto",
+ "pakon-roll",
+ "rayon",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "pakon-folder"
 version = "0.1.0"
 dependencies = [
@@ -2678,6 +2700,8 @@ dependencies = [
  "dunce",
  "http-body-util",
  "libc",
+ "ndarray",
+ "pakon-fdia",
  "pakon-folder",
  "pakon-image",
  "pakon-proto",

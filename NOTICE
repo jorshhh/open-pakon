@@ -42,7 +42,7 @@ WebView2Loader.dll (Windows installer only)
     webview2-com-sys crate under the Microsoft WebView2 SDK license. Not
     distributed as part of this source tree.
 
-oem/, profiles/
+oem/ (except oem/fdia/), profiles/
     Files from the original Kodak/Pakon F-X35 software, used as-is: the
     colour engine PakonIMAu.dll, its scene-balance parameters, the DX
     product-code table (oem/ansel/common/common-ProdCodeTable.dpi), the
@@ -51,6 +51,14 @@ oem/, profiles/
     Company). They are
     NOT covered by the AGPL. See oem/README.md and profiles/README.md.
 
+oem/fdia/
+    Data for the Frontier colour engine, from FDIA, the image engine of
+    Fujifilm's Frontier scanner software: parameter files, colour tables and
+    the face detector's cascade, some as shipped and some rearranged or
+    converted for this program. They are NOT covered by the AGPL. A few small
+    files there are not Fuji's but were made for this program (the fit to
+    Pakon scans). See oem/README.md for each file's origin.
+
 test/fixtures/eeprom/
     Eight unmodified EEPROM section dumps (base F-135 serial 2233, F-135+
     serial 16402) from Ali Bosworth's pakon-reference, credited contributor
@@ -58,6 +66,6 @@ test/fixtures/eeprom/
     parser test fixtures. See test/fixtures/eeprom/README.md and LICENSE there
     for attribution and provenance.
 
-Kodak and Pakon are trademarks of their respective owners. This project is
-reverse-engineered and unofficial, and is not affiliated with or endorsed by
-them.
+Kodak, Pakon, Fujifilm and Frontier are trademarks of their respective
+owners. This project is reverse-engineered and unofficial, and is not
+affiliated with or endorsed by them.

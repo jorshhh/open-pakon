@@ -1,0 +1,44 @@
+{
+ "format": 1,
+ "fdia_port": "c967745",
+ "det_long": 375,
+ "base_long": 1500,
+ "files": {
+  "cascade_image.bin": {
+   "size": 2936832,
+   "sha256": "e2bd6fd33a9d95b302673c56983b98b077eab024f12d446c8bca5a7da20eda58"
+  },
+  "cascade_program.bin": {
+   "size": 1136220,
+   "sha256": "ae0ba6c65e322af011063d8a23a64d449215579641489d36c3a66627cd5bce7a"
+  },
+  "conv_lut.bin": {
+   "size": 4096,
+   "sha256": "05ce529cb47182284dde85941d67f82568aa086dfea49fdca61718581c71e160"
+  },
+  "nega_awb.bin": {
+   "size": 6944,
+   "sha256": "7996edfc2191a19c7eb08d3e5aaeb16a635e338079ba5da098a3718c8a37a4a1"
+  },
+  "nega_ref_full.bin": {
+   "size": 19552,
+   "sha256": "f52080bccf0c3300aa8afe8a1881829899713035c3dd30d8fefb9c684b92e6f3"
+  },
+  "par.bin": {
+   "size": 73728,
+   "sha256": "8ec995b224a5db105b343907dbcf106559d56297c8191756e6414508f30eb7fb"
+  },
+  "tbl.bin": {
+   "size": 8192,
+   "sha256": "54d163e74690d6a9201c98aaf4d8fa22dc541b48fa4101688ccbb894709ff0bc"
+  },
+  "tbl_36054.bin": {
+   "size": 8192,
+   "sha256": "63d6daec5dfa16d83a68781644f3a26b85d0a9d6cbba56b836b1155f57bc0808"
+  },
+  "verify_blob.bin": {
+   "size": 425920,
+   "sha256": "670c111993a808cdbb331baa9a1ff67adee818c5cbc0a17c95d861318c6e1e3e"
+  }
+ }
+}
