@@ -153,6 +153,10 @@ async fn routes_without_a_scanner() {
     assert_eq!((s, v), (StatusCode::BAD_REQUEST, json!({"error": "unknown film type: kodachrome"})));
     let (s, v) = call(&r, "POST", "/api/scan", Some(json!({"base": 5}))).await;
     assert_eq!((s, v), (StatusCode::BAD_REQUEST, json!({"error": "unknown resolution: Base 5"})));
+    let (s, _) = call(&r, "GET", "/api/loupe?row=0&column=0&rows=240", None).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
+    let (s, _) = call(&r, "GET", "/api/loupe?row=0&column=0&rows=240&columns=160", None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
     let (s, v) = call(&r, "POST", "/api/scan/stop", None).await;
     assert_eq!((s, v), (StatusCode::CONFLICT, json!({"error": "no scan is running"})));
 

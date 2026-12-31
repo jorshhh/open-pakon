@@ -1510,6 +1510,37 @@ pub struct Autoframe {
     pub format: Format,
 }
 
+/// The most pixels a [`loupe`] picture has on a side.
+pub const LOUPE_MAX_PX: usize = 1000;
+/// How much the loupe lifts the shadows (1 = as rendered).
+const LOUPE_GAMMA: f32 = 0.5;
+
+/// The ribbon's `rows` x `columns` at full resolution as a JPEG, turned as the
+/// preview strip and in the roll's mean colours, the shadows lifted so that a
+/// dark picture's edge stands out from the film: Frames shows a crop's corners
+/// with it.
+pub fn loupe(env: &Env, meta: &Meta, rows: std::ops::Range<usize>, columns: std::ops::Range<usize>) -> Result<Vec<u8>, String> {
+    let npy = Npy::open(Path::new(&meta.ribbon))?;
+    let rgb = npy.view3()?;
+    let (height, width, _) = rgb.dim();
+    if rows.is_empty() || columns.is_empty() || rows.end > height || columns.end > width || rows.len().max(columns.len()) > LOUPE_MAX_PX {
+        return Err("no such part of the scan".into());
+    }
+    let part = rgb.slice(s![rows, columns, ..]);
+    let grey = meta.film.grey();
+    let positive = if meta.film == FilmKind::Slide {
+        slide::render_slide(part, &env.slide_path()?, meta.flare.map(|f| f.map(|v| v as f32)))
+    } else if let Some(o) = env.oem_path() {
+        let balance = meta.rpd_balance.map(|[gain, offset]| Balance { gain: gain.map(|v| v as f32), offset: offset.map(|v| v as f32) });
+        colour::render_oem_scp(part, &o.negmat, &o.lut, &o.table, None, balance.as_ref(), None, None, None, None, grey)
+    } else {
+        fallback::invert_c41(part, meta.base.map(|v| v as f32), &colour::c41_lut())
+    };
+    let lifted = positive.mapv(|v| ((v as f32 / 65535.0).powf(LOUPE_GAMMA) * 65535.0).round() as u16);
+    let picture = if grey { Picture16Owned::Grey(colour::to_grey(lifted.view())) } else { Picture16Owned::Rgb(lifted) };
+    output::jpeg_bytes(output::preview_strip(output::to_u8(&picture.picture()).view()).view(), 90, None)
+}
+
 /// `strips`: the roll's strips ([`Meta::strips`]), framed one by one.
 pub fn autoframe(ribbon: &Path, film: FilmKind, fmt: Format, strips: &[StripInfo]) -> Result<Autoframe, String> {
     let npy = Npy::open(ribbon)?;

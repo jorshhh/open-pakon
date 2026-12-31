@@ -7,6 +7,8 @@ import { onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 defineOptions({ inheritAttrs: false });
 const props = defineProps<{ src: string; alt?: string; lazy?: boolean }>();
+// the picture on show, width over height
+const emit = defineEmits<{ ratio: [value: number] }>();
 const host = ref<HTMLElement | null>(null);
 const shown = ref('');
 let visible = !props.lazy;
@@ -22,7 +24,7 @@ function next() {
   const img = new Image();
   img.src = s;
   img.decode()
-    .then(() => { if (alive) { shown.value = s; failed = ''; } })
+    .then(() => { if (alive) { shown.value = s; failed = ''; emit('ratio', img.naturalWidth / img.naturalHeight); } })
     .catch(() => { if (alive) failed = s; })
     .finally(() => {
       loading = '';

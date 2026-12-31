@@ -16,6 +16,7 @@
 //! POST /api/open                    pick a .raw on the host (keeps its crops)
 //! POST /api/process                 SSE: decode the opened .raw or the last scan
 //! POST /api/autoframe               place the boxes with the OEM framing (format full|half|pano)
+//! GET  /api/loupe                   a part of the roll at full resolution (row, column, rows, columns)
 //! GET  /api/frames                  list decoded frames
 //! GET  /api/frames/{n}/thumb        JPEG thumbnail
 //! POST /api/save                    SSE: save the frames to the work folder (jpeg|tiff|raw|contact)
@@ -632,6 +633,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/process", post(jobs::api_process))
         .route("/api/autoframe", post(jobs::api_autoframe))
         .route("/api/preview", get(jobs::api_preview))
+        .route("/api/loupe", get(jobs::api_loupe))
         .route("/api/engines", get(jobs::api_engines))
         .route("/api/adjust/open", post(jobs::api_adjust_open))
         .route("/api/adjust/{n}", get(jobs::api_adjust_preview))
