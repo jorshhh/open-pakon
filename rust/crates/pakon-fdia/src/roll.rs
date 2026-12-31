@@ -74,7 +74,7 @@ pub fn lin_from_tlx(v: u16) -> f64 { ((v as u32 * 4).min(65535) as f64 / 65535.0
 /// The open gate on load_pakon's linear scale: the flat field puts it at 16000 of 14 bits (ribbon 64300) on every
 /// scan, live or TLX.
 pub const GATE_LIN: f64 = 16000.0 * 4.0 / 65535.0;
-/// A pixel with any channel at or above this is open gate: clear film base reads ~40-48 % of the gate.
+/// A pixel with any channel at or above this is open gate: clear film base reads ~33-38 % of the gate.
 pub const GATE_CUT: f64 = 0.9 * GATE_LIN;
 /// Minimum linear level for a valid leader base (above `lin_from_ribbon(RAW_BLACK)` = 6.1e-5).
 pub const LEADER_MIN_LIN: f64 = 1e-4;

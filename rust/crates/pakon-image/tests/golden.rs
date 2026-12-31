@@ -6,11 +6,24 @@ use std::path::PathBuf;
 
 use ndarray::Array3;
 use ndarray_npy::read_npy;
-use pakon_image::{decode, ribbon};
+use pakon_image::{decode, flat, ribbon};
 
 fn golden() -> Option<PathBuf> {
     let d = PathBuf::from(std::env::var_os("PAKON_GOLDEN")?);
     d.join("info.json").is_file().then_some(d)
+}
+
+/// The ribbon with Python's flat field: its black drift was over every pixel the sidecar names (20), where ours
+/// now stops at the sensor's black ones. `r.info.flat` is the production build's.
+fn python_ribbon(raw: &std::path::Path) -> ribbon::Ribbon {
+    let ours = ribbon::build(raw, &ribbon::Options::default(), &mut |_, _| {}).unwrap();
+    let mut r = ribbon::build(raw, &ribbon::Options { no_flat: true, ..Default::default() }, &mut |_, _| {}).unwrap();
+    if let Some(f) = &ours.flat {
+        let width = r.rgb.dim().1;
+        flat::apply_flat_field(&mut r.rgb, &flat::flat_field(f, width, f.black_px).unwrap());
+    }
+    r.info.flat = ours.info.flat;
+    r
 }
 
 /// Python's density LUT, its fractions left in.
@@ -27,7 +40,7 @@ fn ribbon_matches_python() {
     };
     let info: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("info.json")).unwrap()).unwrap();
     let t = std::time::Instant::now();
-    let r = ribbon::build(&dir.join("slice.raw"), &ribbon::Options::default(), &mut |_, _| {}).unwrap();
+    let r = python_ribbon(&dir.join("slice.raw"));
     eprintln!("rust ribbon {:?} in {:?}", r.rgb.dim(), t.elapsed());
 
     assert_eq!(r.info.marker.map(|m| m as i64), info["marker"].as_i64());
@@ -57,7 +70,7 @@ fn layout_detection() {
 fn full_roll_ribbon() {
     let (Ok(raw), Ok(want)) = (std::env::var("PAKON_GOLDEN_RAW"), std::env::var("PAKON_GOLDEN_FULL")) else { return };
     let t = std::time::Instant::now();
-    let r = ribbon::build(std::path::Path::new(&raw), &ribbon::Options::default(), &mut |_, _| {}).unwrap();
+    let r = python_ribbon(std::path::Path::new(&raw));
     eprintln!("rust full ribbon {:?} in {:?}, leads {:?}", r.rgb.dim(), t.elapsed(), r.info.leads);
     let want: Array3<u16> = read_npy(want).unwrap();
     assert_eq!(r.rgb.dim(), want.dim());
