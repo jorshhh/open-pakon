@@ -306,7 +306,7 @@ With no archive at all, PSI 2.4 takes its generic matrix,
 `_ClientColNegMat.txt` (the F-235 engine's), slides the factory PosMatrix,
 and PSI 3, which has no generic matrix, is not offered. The log names
 the source for each roll and why, e.g.
-`EEPROM F135PLUS-1234-… (serial 1234 from the scan)`. Scanning and eject
+`Using calibration for scanner #1234 (F135PLUS-1234-…).`. Scanning and eject
 always use the connected scanner's archive. `PAKON_EEPROM_DIR=DIR` is a
 manual override: it wins over all of these, for every roll.
 

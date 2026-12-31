@@ -33,7 +33,7 @@ export interface Status {
   eeprom?: string | null;
   eeprom_unit?: { model?: string; serial?: number; error?: string } | null;
   // the open roll's colour matrices: from its scan, else its unit's archive; `missing`: its unit's archive is not here, another unit's stands in
-  roll_eeprom?: { path: string; archive: string | null; why: string; from_scan: boolean; missing: boolean } | null;
+  roll_eeprom?: { path: string; archive: string | null; serial?: number | null; why: string; from_scan: boolean; missing: boolean } | null;
   work_dir?: string;
   next_order?: string;
   native_picker?: boolean;

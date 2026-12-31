@@ -402,33 +402,49 @@ pub struct EepromChoice {
 }
 
 impl EepromChoice {
-    /// One line for the log, e.g. `EEPROM F135PLUS-1234-… (serial 1234 from the scan)`.
+    /// One line for the log and UI tooltip, e.g. `Using calibration for scanner #1234 (F135PLUS-1234-…)`.
     pub fn describe(&self) -> String {
-        let name = self.dir.as_ref().map_or("none".into(), |d| d.file_name().unwrap_or(d.as_os_str()).to_string_lossy().into_owned());
-        let stand_in = || match self.dir.as_deref() {
-            Some(d) => match archive_serial(d) {
-                Some(t) => format!("serial {t}'s stands in"),
-                None => "it stands in".to_string(),
+        let name = self.dir.as_ref().map(|d| d.file_name().unwrap_or(d.as_os_str()).to_string_lossy().into_owned());
+        let stand_in_label = || match (self.dir.as_deref(), name.as_deref()) {
+            (Some(d), Some(n)) => match archive_serial(d) {
+                Some(t) => Some(format!("#{t} ({n})")),
+                None => Some(n.to_string()),
             },
-            None => "none stands in".to_string(),
+            _ => None,
         };
-        let why = match &self.why {
-            EepromWhy::Override => "PAKON_EEPROM_DIR".to_string(),
-            EepromWhy::Raw(s) => format!("serial {s} from the scan"),
-            EepromWhy::Connected(s) => format!("serial {s} of the connected scanner; the scan records none"),
-            EepromWhy::OnlyUnit(Some(s)) => format!("serial {s}, the only unit with an archive; the scan records none"),
-            EepromWhy::OnlyUnit(None) => "the only archive here; the scan records no serial".to_string(),
-            EepromWhy::Missing(s) => format!("no archive for serial {s}, the unit that scanned it; {}", stand_in()),
-            EepromWhy::Unknown => format!("the scan records no serial and the archives here are not all one unit's; {}", stand_in()),
-            EepromWhy::None => "no archive found".to_string(),
-        };
-        format!("EEPROM {name} ({why})")
+        match &self.why {
+            EepromWhy::Override => match name {
+                Some(n) => format!("Using {n} (from PAKON_EEPROM_DIR)."),
+                None => "PAKON_EEPROM_DIR is set, but that folder was not found.".to_string(),
+            },
+            EepromWhy::Raw(s) => format!("Using calibration for scanner #{s} ({}).", name.as_deref().unwrap_or("none")),
+            EepromWhy::Connected(s) => format!("Using connected scanner #{s} ({}) — scan didn't record a serial.", name.as_deref().unwrap_or("none")),
+            EepromWhy::OnlyUnit(Some(s)) => format!("Using scanner #{s} ({}), the only saved calibration — scan didn't record a serial.", name.as_deref().unwrap_or("none")),
+            EepromWhy::OnlyUnit(None) => format!("Using {}, the only saved calibration — scan didn't record a serial.", name.as_deref().unwrap_or("none")),
+            EepromWhy::Missing(s) => match stand_in_label() {
+                Some(other) => format!("No saved calibration for scanner #{s} — using {other} instead."),
+                None => format!("No saved calibration for scanner #{s}, and no other scanner is saved here."),
+            },
+            EepromWhy::Unknown => match stand_in_label() {
+                Some(other) => format!("No scanner serial in this scan, and multiple scanners are saved here — using {other}."),
+                None => "No scanner serial in this scan, and no scanner calibration is saved here.".to_string(),
+            },
+            EepromWhy::None => "No scanner calibration saved here.".to_string(),
+        }
     }
 
     /// The roll's own unit's archive was not found, or the unit is not
     /// known: it renders with another unit's matrix, or none.
     pub fn is_missing(&self) -> bool {
         matches!(self.why, EepromWhy::Missing(_) | EepromWhy::Unknown)
+    }
+
+    /// The scanner serial whose calibration is missing, when the scan recorded one.
+    pub fn missing_serial(&self) -> Option<u64> {
+        match self.why {
+            EepromWhy::Missing(s) => Some(s),
+            _ => None,
+        }
     }
 
     /// The archive is known to be another unit's than the roll's
@@ -1959,7 +1975,7 @@ impl Renderer {
         let mut balance = engine::SceneBalance::default();
         if slide.is_none() && ext.is_none() {
             if oem.is_some() && engine.balance_on(env) {
-                emit(progress, "OEM scene balance", 0.0);
+                emit(progress, "Balancing colour", 0.0);
             }
             let inner: Vec<ArrayView3<u16>> = crops.iter().map(|c| measured(c.view(), req.measure_inset)).collect();
             let roll_inner: Option<Vec<ArrayView3<u16>>> = roll.map(|r| r.iter().map(|c| measured(c.view(), req.measure_inset)).collect());
@@ -2783,11 +2799,12 @@ mod tests {
         assert_eq!(choose(None, None), EepromChoice { dir: Some(a.clone()), why: EepromWhy::OnlyUnit(Some(1111)) });
         let c = choose(Some(999), None);
         assert_eq!(c, EepromChoice { dir: Some(a.clone()), why: EepromWhy::Missing(999) });
-        assert!(c.is_missing() && c.stands_in() && c.describe().contains("no archive for serial 999, the unit that scanned it; serial 1111's stands in"));
+        assert_eq!(c.missing_serial(), Some(999));
+        assert!(c.is_missing() && c.stands_in() && c.describe().contains("No saved calibration for scanner #999 — using #1111 (F135PLUS-1111-20261125) instead."));
         let b = fake_archive(&root, "F135-2222-20261207", 2222, 60);
         // the raw's serial first, over the connected scanner's and the newest
         assert_eq!(choose(Some(1111), Some(2222)), EepromChoice { dir: Some(a.clone()), why: EepromWhy::Raw(1111) });
-        assert!(choose(Some(1111), None).describe().contains("(serial 1111 from the scan)"));
+        assert!(choose(Some(1111), None).describe().contains("Using calibration for scanner #1111"));
         assert!(!choose(Some(1111), None).is_missing() && !choose(Some(1111), None).stands_in());
         // no serial in the raw: the connected scanner's
         assert_eq!(choose(None, Some(1111)), EepromChoice { dir: Some(a.clone()), why: EepromWhy::Connected(1111) });
@@ -2807,7 +2824,7 @@ mod tests {
         // no archives at all
         let c = choose_eeprom_in(None, &root.join("none"), Some(2222), None);
         assert_eq!(c, EepromChoice { dir: None, why: EepromWhy::Missing(2222) });
-        assert!(c.describe().ends_with("none stands in)"));
+        assert!(c.describe().ends_with("no other scanner is saved here."));
         assert_eq!(choose_eeprom_in(None, &root.join("none"), None, None), EepromChoice { dir: None, why: EepromWhy::None });
         // one archive with no report.json (copied in by hand): the only one, and named as the stand-in
         let solo = root.join("solo");
@@ -2815,7 +2832,7 @@ mod tests {
         std::fs::create_dir_all(&s).unwrap();
         std::fs::write(s.join("eeprom_0x52_sectionA_primary.bin"), [0u8; 4]).unwrap();
         assert_eq!(choose_eeprom_in(None, &solo, None, None), EepromChoice { dir: Some(s.clone()), why: EepromWhy::OnlyUnit(None) });
-        assert!(choose_eeprom_in(None, &solo, Some(9999), None).describe().ends_with("no archive for serial 9999, the unit that scanned it; it stands in)"));
+        assert!(choose_eeprom_in(None, &solo, Some(9999), None).describe().ends_with("No saved calibration for scanner #9999 — using F135-copied instead."));
         std::fs::remove_dir_all(&root).ok();
     }
 

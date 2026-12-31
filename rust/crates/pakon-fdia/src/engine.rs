@@ -72,15 +72,15 @@ fn uo_level(v: i32) -> u8 {
 /// FDIA's controls for the Adjust page; `class_stage`: with the face detector and under/over.
 fn fdia_controls(class_stage: bool) -> Vec<Control> {
     let mut v = vec![
-        Control { id: "ht_highlight", name: "Highlights", about: "FDIA's manual Hyper Tone on the highlights.", kind: ControlKind::Slider { max: 25, unit: 2, less: "Softer highlights", more: "Harder highlights" } },
-        Control { id: "ht_shadow", name: "Shadows", about: "FDIA's manual Hyper Tone on the shadows.", kind: ControlKind::Slider { max: 25, unit: 2, less: "Softer shadows", more: "Harder shadows" } },
+        Control { id: "ht_highlight", name: "Highlights", about: "Soften or harden bright highlights (Frontier Hyper-Tone).", kind: ControlKind::Slider { max: 25, unit: 2, less: "Softer highlights", more: "Harder highlights" } },
+        Control { id: "ht_shadow", name: "Shadows", about: "Lift or deepen dark shadows (Frontier Hyper-Tone).", kind: ControlKind::Slider { max: 25, unit: 2, less: "Softer shadows", more: "Harder shadows" } },
         // Hyper Tone is always on (auto) from the page: hidden, its slot kept so faces and under/over keep theirs.
         Control { id: "ht_mode", name: "Hyper Tone", about: "", kind: ControlKind::Hidden {} },
     ];
     if class_stage {
         v.extend([
             Control { id: "faces", name: "Face detector", about: "", kind: ControlKind::Check { on: 0, off: 1 } },
-            Control { id: "uo", name: "Under / over", about: "FDIA's automatic correction for under- and over-exposed negatives.", kind: ControlKind::Choice { options: UO_LEVELS } },
+            Control { id: "uo", name: "Under / over", about: "Automatic correction for under- and over-exposed frames.", kind: ControlKind::Choice { options: UO_LEVELS } },
         ]);
     }
     v
