@@ -514,7 +514,7 @@ checked bit for bit against it.
 | hue weighting table | `Makesfs` `0x102ac820` | `Sfs/sfsTable35`; out = object `+0x2c` |
 | per frame: 24×36 sample grid | `createAlgData` `0x1028ceb0` | planar 16-bit RPD, `minDmin` aim |
 | per frame: pass 1 | `Sba()` `0x1028b8d0`, mode 1 | DPI block (`FUN_10214e30`), command switches |
-| roll: FOS | `SbaCalcFosResults` `0x1028f570` | first `maxFramesToFos` frames, reference `fpo` |
+| roll: FOS | `SbaCalcFosResults` `0x1028f570` | first `maxFramesToFos` frames, the same DPI block (`fpo`, `orderFpo*`) |
 | per frame: pass 2 | `Sba()` mode 2, then `Preference()` `0x1028c780` | frame Dmin lowered to the roll's `fosDmin` |
 
 The result is the shift at object `+0x3a38` (`getShifts`): R, G, B in RPD
@@ -523,9 +523,24 @@ codes. The shift both balances colour and sets each frame's density.
 **FOS** (film-order analysis): the roll's film base is each channel's lowest
 frame Dmin, and the near-neutral samples of all frames give the film's grey
 axis (a closed-form 3×3 eigen solve in the opponent axes N = (R+G+B)/√3,
-GM = (2G−R−B)/√6, ILL = (B−R)/√2). With fewer than `mff` (4) frames each
-frame is balanced alone (`Sba()` mode 0, then `Preference`), as the OEM
-does. The OEM's FOS (`FUN_1023ff80`) loads the scan history only when
+GM = (2G−R−B)/√6, ILL = (B−R)/√2). Those samples are the ones near the roll's
+middle colour: the mean GM and ILL of the frames within 250 codes of the film
+base's colour, blended with the film base's. When 3 frames or fewer lie that
+near, `orderFpoUseExpandedSatLimit` (1 in every shipped `.dpi`) takes the mean
+over all frames instead, each weighted by its distance: `orderFpoMaxWeight`
+(100) up to `orderFpoLowSatLimit` (250), falling to `orderFpoMinWeight` (0) at
+`orderFpoHighSatLimit` (900). With the option off, or a total weight of 300 or
+less, the film base's colour stands alone.
+
+`SbaCalcFosResults` takes these from its third argument, the block `Sba()`
+gets: its only caller (`FUN_1023ff80`, at `0x1024087c`) passes the FOS object's
+`+0x40`, where the constructor put the first 0x26 bytes of what `FUN_10214e30`
+fills in. The host used to pass `fpo` alone (releases up to 1.4.1), so the
+option did nothing. It matters on short rolls, and on longer ones whose frames
+nearly all have a strong cast.
+
+With fewer than `mff` (4) frames each frame is balanced alone (`Sba()` mode 0,
+then `Preference`), as the OEM does. The OEM's FOS (`FUN_1023ff80`) loads the scan history only when
 `useHistory` is set; every shipped `.dpi` has it at 0. With `mff` frames or
 more it runs `SbaCalcFosResults` and then updates the history
 (`FUN_1023fd20`), which nothing reads back.
