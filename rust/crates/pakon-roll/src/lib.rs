@@ -1471,7 +1471,12 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
             Picture16Owned::Rgb(p)
         }
     };
-    let strip = output::preview_strip(output::to_u8(&pos.picture()).view());
+    // a long roll's sharp strip is hundreds of MB at each stage: let go of each as the next is made
+    drop((small, sharp));
+    let pos8 = output::to_u8(&pos.picture());
+    drop(pos);
+    let strip = output::preview_strip(pos8.view());
+    drop(pos8);
     output::write_jpeg(&env.preview_path(), strip.view(), 85, None)?;
     let (prev_h, prev_w, _) = strip.dim();
 
@@ -3347,6 +3352,8 @@ mod tests {
         assert_eq!(sharp_step(13_000, 2000), 2);
         assert_eq!(sharp_step(115_000, 2000), 2); // 36 frames
         assert_eq!(sharp_step(140_000, 2000), 3); // too long for a JPEG at 2
+        assert_eq!(sharp_step(2 * JPEG_MAX, 2000), 2);
+        assert_eq!(sharp_step(2 * JPEG_MAX + 1, 2000), 3);
         assert_eq!(sharp_step(13_000, 1000), 1);
         assert_eq!(sharp_step(13_000, 500), 1);
     }
