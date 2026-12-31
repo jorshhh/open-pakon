@@ -54,14 +54,6 @@ fn npy_header(shape: &[usize]) -> Vec<u8> {
 
 /// Where the Pakon's film base sits in raw counts (R, G, B).
 pub const TARGET: [f32; 3] = [7200.0, 15000.0, 27000.0];
-
-/// A density `d` above the film base -> raw counts for channel `c`, keeping the 300-count black offset
-/// the density LUT subtracts. Scaling the whole count (without the offset) made the smallest channel
-/// (red) fall into the offset first in the densest parts of the negative, turning highlights red.
-fn counts_for_density(c: usize, d: f32) -> f32 {
-    let black = pakon_image::RAW_BLACK;
-    black + (TARGET[c] - black) * 10f32.powf(-d)
-}
 /// Camera photos: density contrast around the neutral.
 pub const GAIN: f32 = 1.2;
 /// Camera photos: colour spread from the neutral.
@@ -72,6 +64,14 @@ pub const SPREAD: f32 = 1.3;
 /// every tone on three Sony ARW rolls. About the median, not the film base: the roll's overall colour stays
 /// where it was (from the base, a dense roll of warm scenes went red, the roll balance taking out only half).
 pub const CHANNEL: [f32; 3] = [1.3, 1.0, 1.0];
+
+/// A density `d` above the film base -> raw counts for channel `c`, keeping the 300-count black offset
+/// the density LUT subtracts. Scaling the whole count (without the offset) made the smallest channel
+/// (red) fall into the offset first in the densest parts of the negative, turning highlights red.
+fn counts_for_density(c: usize, d: f32) -> f32 {
+    let black = pakon_image::RAW_BLACK;
+    black + (TARGET[c] - black) * 10f32.powf(-d)
+}
 
 /// Camera photos' densities `d` (R, G, B) with [`GAIN`] and [`SPREAD`], eased off in the highlights: in full up
 /// to the roll's median neutral density `mid`, then the contrast's slope and the colour's spread ease to none
@@ -1129,18 +1129,26 @@ mod tests {
 
     #[test]
     fn density_to_counts_keeps_the_black_offset() {
-        let black = pakon_image::RAW_BLACK;
         for c in 0..3 {
             assert!((counts_for_density(c, 0.0) - TARGET[c]).abs() < 1e-3);
         }
-        // Equal densities above the base must raise the LUT density equally in every channel; before the
-        // offset was kept, red rose much further in dense (bright) areas and highlights turned red.
-        let d = 1.25f32;
-        for c in 0..3 {
-            let x = (counts_for_density(c, d) - black) / 4.0;
-            let x0 = (TARGET[c] - black) / 4.0;
-            let rise = 3500.0 * (x0 / x).log10();
-            assert!((rise - 3500.0 * d).abs() < 1e-2, "ch {c}: {rise} vs {}", 3500.0 * d);
+        // Equal densities above the base must raise the LUT density equally in every channel through the
+        // u16 ribbon encoding and pakon_image's density LUT; without the black offset, red fell into
+        // RAW_BLACK at d >= ~1.38 and highlights turned red.
+        let lut = colour::c41_lut();
+        let m = colour::pos_matrix_default();
+        let to_rpd = |d: f32| {
+            let px = [0, 1, 2].map(|c| counts_for_density(c, d).clamp(0.0, 65535.0) as u16 as f32);
+            colour::rpd(px, &m, &lut, false)
+        };
+        let base = to_rpd(0.0);
+        for d in [1.25f32, 1.5] {
+            let got = to_rpd(d);
+            let want = 0.25 * 3500.0 * d;
+            for c in 0..3 {
+                let rise = got[c] - base[c];
+                assert!((rise - want).abs() < 5.0, "d={d} ch {c}: {rise} vs {want}");
+            }
         }
     }
 
