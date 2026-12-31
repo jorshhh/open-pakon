@@ -129,26 +129,30 @@ pub fn scan_of(part: ArrayView3<u16>) -> Scan {
     Scan { lin, h, w }
 }
 
-/// The unit's input matrix from its EEPROM archive (the NegMatrix of section A, falling back from
-/// primary to backup when primary is missing or corrupt), else the profile's matrix as fitted (no per-unit correction).
-fn matrix_for(dir: Option<&Path>, base: &[f64; 9], j_ref: &[f64; 9]) -> [f64; 9] {
-    let neg = dir.and_then(|d| {
-        let mut last_err = None;
-        for name in ["eeprom_0x52_sectionA_primary.bin", "eeprom_0x52_sectionA_backup.bin"] {
-            match std::fs::read(d.join(name))
-                .map_err(|e| format!("{name}: {e}"))
-                .and_then(|b| unit::negmatrix_section_a(&b).map_err(|e| format!("{name}: {e}")))
-            {
-                Ok(m) => return Some(m),
-                Err(e) => last_err = Some(e),
+/// The unit's input matrix: from the scan's sidecar `neg_matrix` when recorded, else from its EEPROM archive
+/// (the NegMatrix of section A, falling back from primary to backup when primary is missing or corrupt), else
+/// the profile's matrix as fitted (no per-unit correction).
+fn matrix_for(neg_matrix: Option<&[[f32; 10]; 3]>, dir: Option<&Path>, base: &[f64; 9], j_ref: &[f64; 9]) -> [f64; 9] {
+    let neg = neg_matrix.filter(|m| m.iter().flatten().all(|v| v.is_finite())).copied().or_else(|| {
+        let m = dir.and_then(|d| {
+            let mut last_err = None;
+            for name in ["eeprom_0x52_sectionA_primary.bin", "eeprom_0x52_sectionA_backup.bin"] {
+                match std::fs::read(d.join(name))
+                    .map_err(|e| format!("{name}: {e}"))
+                    .and_then(|b| unit::negmatrix_section_a(&b).map_err(|e| format!("{name}: {e}")))
+                {
+                    Ok(m) => return Some(m),
+                    Err(e) => last_err = Some(e),
+                }
             }
-        }
-        if let Some(e) = last_err {
-            eprintln!("FDIA: no NegMatrix from {} ({e}); no per-unit colour correction", d.display());
-        }
-        None
+            if let Some(e) = last_err {
+                eprintln!("FDIA: no NegMatrix from {} ({e}); no per-unit colour correction", d.display());
+            }
+            None
+        });
+        if dir.is_none() { eprintln!("FDIA: no EEPROM archive; no per-unit colour correction"); }
+        m
     });
-    if dir.is_none() { eprintln!("FDIA: no EEPROM archive; no per-unit colour correction"); }
     unit::input_matrix(neg.as_ref(), base, j_ref)
 }
 
@@ -239,7 +243,7 @@ impl EngineFactory for Fdia {
     fn open(&self, ctx: &EngineCtx, frames: &[ArrayView3<u16>]) -> Result<Box<dyn RollEngine>, String> {
         let a = assets::shared()?;
         let base = crate::roll::BaseOpts::from_env(&a);
-        let m = matrix_for(ctx.eeprom_dir.as_deref(), &a.profile_matrix(base.profile), &a.unit_ref_jacobian);
+        let m = matrix_for(ctx.neg_matrix.as_ref(), ctx.eeprom_dir.as_deref(), &a.profile_matrix(base.profile), &a.unit_ref_jacobian);
         // Take the roll's film base from the clear leader by default (PAKON_FDIA_LEADER=0|false|off to opt out);
         // out-of-range, open-gate, or fogged leaders safely fall back to the frame-derived base.
         let base_level = leader_base_level(ctx.leader, leader_on());
@@ -454,10 +458,37 @@ mod tests {
         // Corrupt primary + valid backup -> must select backup, not the uncorrected matrix
         std::fs::write(dir.join("eeprom_0x52_sectionA_primary.bin"), b"corrupt").unwrap();
         std::fs::write(dir.join("eeprom_0x52_sectionA_backup.bin"), &buf).unwrap();
-        let got = matrix_for(Some(&dir), &base, &j_ref);
+        let got = matrix_for(None, Some(&dir), &base, &j_ref);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, want);
         assert_ne!(got, base);
+    }
+
+    #[test]
+    fn matrix_for_prefers_scan_neg_matrix() {
+        let buf = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../test/fixtures/eeprom/F135-2233/eeprom_0x52_sectionA_primary.bin")).unwrap();
+        let archive_neg = unit::negmatrix_section_a(&buf).unwrap();
+        let mut scan_neg = archive_neg;
+        scan_neg[0][0] *= 1.1; // distinct scanning unit matrix from sidecar
+        let j_ref = [3.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 3.0];
+        let base = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        let want_scan = unit::input_matrix(Some(&scan_neg), &base, &j_ref);
+        let want_archive = unit::input_matrix(Some(&archive_neg), &base, &j_ref);
+        assert_ne!(want_scan, want_archive);
+
+        let dir = std::env::temp_dir().join(format!("pakon_fdia_scan_mat_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("eeprom_0x52_sectionA_primary.bin"), &buf).unwrap();
+
+        // Sidecar matrix works without any EEPROM archive and overrides a stand-in archive
+        assert_eq!(matrix_for(Some(&scan_neg), None, &base, &j_ref), want_scan);
+        assert_eq!(matrix_for(Some(&scan_neg), Some(&dir), &base, &j_ref), want_scan);
+        // Non-finite sidecar matrix falls back to the archive
+        let mut bad = scan_neg;
+        bad[0][0] = f32::NAN;
+        assert_eq!(matrix_for(Some(&bad), Some(&dir), &base, &j_ref), want_archive);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -501,13 +532,13 @@ mod tests {
 
             // TLX path: ctx.leader = None
             std::env::remove_var("PAKON_FDIA_LEADER");
-            let ctx_none = EngineCtx { eeprom_dir: None, leader: None, duty_ratio: None, progress: None };
+            let ctx_none = EngineCtx { eeprom_dir: None, neg_matrix: None, leader: None, duty_ratio: None, progress: None };
             let r_none = fdia.open(&ctx_none, &views).unwrap();
             let out_none = r_none.render(0, frame.view(), None, 1).unwrap().0;
 
             // Default-on with valid clear leader brighter than the frame -> shifts render
             let valid_leader = Some([32000.0, 28000.0, 27000.0]);
-            let ctx_ldr = EngineCtx { eeprom_dir: None, leader: valid_leader, duty_ratio: None, progress: None };
+            let ctx_ldr = EngineCtx { eeprom_dir: None, neg_matrix: None, leader: valid_leader, duty_ratio: None, progress: None };
             let r_ldr = fdia.open(&ctx_ldr, &views).unwrap();
             let out_ldr = r_ldr.render(0, frame.view(), None, 1).unwrap().0;
             assert_ne!(out_ldr, out_none, "default-on leader should be used when ctx.leader is valid");
@@ -521,7 +552,7 @@ mod tests {
             // Bad leaders (open gate, fogged/dark, zero) with default-on -> fall back to frame base
             std::env::remove_var("PAKON_FDIA_LEADER");
             for bad in [[64300.0, 25000.0, 24000.0], [4000.0, 4000.0, 4000.0], [0.0, 0.0, 0.0]] {
-                let ctx_bad = EngineCtx { eeprom_dir: None, leader: Some(bad), duty_ratio: None, progress: None };
+                let ctx_bad = EngineCtx { eeprom_dir: None, neg_matrix: None, leader: Some(bad), duty_ratio: None, progress: None };
                 let r_bad = fdia.open(&ctx_bad, &views).unwrap();
                 let out_bad = r_bad.render(0, frame.view(), None, 1).unwrap().0;
                 assert_eq!(out_bad, out_none, "bad leader {bad:?} must fall back to frame base");
@@ -567,8 +598,8 @@ mod tests {
 
             // Default (off): duty_ratio is ignored -> bit-identical to duty_ratio = None
             std::env::remove_var("PAKON_FDIA_OPEN_GATE");
-            let ctx_no_duty = EngineCtx { eeprom_dir: None, leader, duty_ratio: None, progress: None };
-            let ctx_duty = EngineCtx { eeprom_dir: None, leader, duty_ratio, progress: None };
+            let ctx_no_duty = EngineCtx { eeprom_dir: None, neg_matrix: None, leader, duty_ratio: None, progress: None };
+            let ctx_duty = EngineCtx { eeprom_dir: None, neg_matrix: None, leader, duty_ratio, progress: None };
             let out_no_duty = fdia.open(&ctx_no_duty, &views).unwrap().render(0, frame.view(), None, 1).unwrap().0;
             let out_off = fdia.open(&ctx_duty, &views).unwrap().render(0, frame.view(), None, 1).unwrap().0;
             assert_eq!(out_off, out_no_duty, "PAKON_FDIA_OPEN_GATE unset must ignore duty_ratio");
@@ -578,7 +609,7 @@ mod tests {
             let r_on = fdia.open(&ctx_duty, &views).unwrap();
             let _ = r_on.render(0, frame.view(), None, 1).unwrap().0;
 
-            let ctx_bad = EngineCtx { eeprom_dir: None, leader, duty_ratio: Some([0.0, 2.0, 5.0]), progress: None };
+            let ctx_bad = EngineCtx { eeprom_dir: None, neg_matrix: None, leader, duty_ratio: Some([0.0, 2.0, 5.0]), progress: None };
             let out_bad = fdia.open(&ctx_bad, &views).unwrap().render(0, frame.view(), None, 1).unwrap().0;
             assert_eq!(out_bad, out_no_duty, "invalid duty_ratio must fall back to C-41 default base");
         }
@@ -745,7 +776,7 @@ mod tests {
         }
         let frame = Array3::from_shape_vec((h, w, 3), raw.clone()).unwrap();
         let views = [frame.view()];
-        let ctx = EngineCtx { eeprom_dir: None, leader: None, duty_ratio: None, progress: None };
+        let ctx = EngineCtx { eeprom_dir: None, neg_matrix: None, leader: None, duty_ratio: None, progress: None };
 
         let sliders: [(&str, Adjust); 9] = [
             ("rest", Adjust::default()),
@@ -804,7 +835,7 @@ mod tests {
         }
         let frame = Array3::from_shape_vec((h, w, 3), raw).unwrap();
         let a = assets::shared().unwrap();
-        let m = matrix_for(None, &a.profile_matrix(crate::roll::BaseOpts::from_env(&a).profile), &a.unit_ref_jacobian);
+        let m = matrix_for(None, None, &a.profile_matrix(crate::roll::BaseOpts::from_env(&a).profile), &a.unit_ref_jacobian);
         let roll = FdiaRoll::new_with(a, 1, m, None, |_| Ok(scan_of(frame.view()))).unwrap();
 
         for (label, sharp) in [("sharp0", 0i64), ("sharp3", 3i64)] {
@@ -847,7 +878,7 @@ mod tests {
         assert!(rotated.as_slice().is_none(), "rotated view must be non-contiguous");
 
         let a = assets::shared().unwrap();
-        let m = matrix_for(None, &a.profile_matrix(crate::roll::BaseOpts::from_env(&a).profile), &a.unit_ref_jacobian);
+        let m = matrix_for(None, None, &a.profile_matrix(crate::roll::BaseOpts::from_env(&a).profile), &a.unit_ref_jacobian);
         let views = [frame.view(), rotated];
         let c = Controls::default();
 
@@ -886,7 +917,7 @@ mod tests {
         let rotated = frame.view().permuted_axes([1, 0, 2]);
         let views = [frame.view(), rotated];
         let a = assets::shared().unwrap();
-        let m = matrix_for(None, &a.profile_matrix(crate::roll::BaseOpts::from_env(&a).profile), &a.unit_ref_jacobian);
+        let m = matrix_for(None, None, &a.profile_matrix(crate::roll::BaseOpts::from_env(&a).profile), &a.unit_ref_jacobian);
         let roll = FdiaRoll::new_with_views(a, &views, m, None).unwrap();
         let c = Controls { ht: HtMode::Auto, sharp: 2, uo: 2, ..Controls::default() };
 
@@ -922,7 +953,7 @@ mod tests {
         }
         let frame = Array3::from_shape_vec((h, w, 3), raw).unwrap();
         let views = [frame.view()];
-        let ctx = EngineCtx { eeprom_dir: None, leader: None, duty_ratio: None, progress: None };
+        let ctx = EngineCtx { eeprom_dir: None, neg_matrix: None, leader: None, duty_ratio: None, progress: None };
         let r = Fdia { ref8: false }.open(&ctx, &views).unwrap();
         let before = r.render_preview_u8(0, frame.view(), None, 2).unwrap();
         r.release_kept();

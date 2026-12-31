@@ -191,6 +191,8 @@ pub enum ControlKind {
 pub struct EngineCtx<'a> {
     /// The scanner's EEPROM archive (per-unit data), if any.
     pub eeprom_dir: Option<PathBuf>,
+    /// The scanning unit's NegMatrix from the raw's sidecar, if recorded; takes precedence over `eeprom_dir`.
+    pub neg_matrix: Option<[[f32; 10]; 3]>,
     /// The clear leader's film base in ribbon samples (`Meta::leader`), if the prescan found one.
     pub leader: Option<[f64; 3]>,
     /// RGB scan-to-calibration LED duty ratio (`scan_duties / cal_duties`) from the raw's flat field,

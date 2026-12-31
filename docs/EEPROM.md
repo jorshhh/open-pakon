@@ -135,9 +135,12 @@ another unit's.
 `(R, G, B)`: `m0·R + m1·G + m2·B + m3·R² + m4·G² + m5·B² + m6·RG + m7·BR +
 m8·GB + m9` [C, `TLB.dll` `FN_bReadMatrix_3x10`]. pakon-reference gives the
 cross terms as RG, GB, BR; the engine's order is RG, BR, GB, and the colour
-path follows the engine. On every unit read the quadratic and cross columns
-are ≈ 0, so NegMatrix acts as a 3×4 affine; PosMatrix is the plain 0.25
-diagonal.
+path follows the engine. On every unit read the quadratic and cross
+coefficients are small (~10⁻⁵, against ~0.3 for the linear ones), but they
+multiply densities in the thousands, so NegMatrix is not a plain affine map:
+on F-135+ units Blue's `G²`, `B²` and `GB` terms add up to ~24 RPD codes on
+dense negatives, and Blue's crosstalk from Green goes from about −0.11 on
+thin film to −0.23 on dense film. PosMatrix is the plain 0.25 diagonal.
 
 ## What the values are used for
 
@@ -271,6 +274,41 @@ that serial; otherwise the fresh read is discarded and the existing archive
 is used. A read that is incomplete or does not decode is discarded and shown
 as an error; nothing is archived from it. A new archive is assembled in a
 temporary folder and renamed into place.
+
+**A roll's colour matrices:** a roll is rendered with the colour matrices
+(NegMatrix and PosMatrix, section A) of the unit that scanned it.
+Open-pakon's own scans record them in `<raw>.json`, in its `flat` section
+(`"neg_matrix"`, `"pos_matrix"`, beside `"serial"`), so the roll keeps its
+unit's colour on any computer. A raw without them is read with an archive:
+
+- the newest archive for the serial the raw records;
+- a raw that records no serial (PakonScan `.raw`, TLX, TIFF, older scans)
+  takes the connected scanner's archive, else the only unit's archive here;
+- if the roll's unit has no archive here, or is not known, another unit's
+  stands in: the connected scanner's, else the newest. The page and the log
+  warn.
+
+Another unit's matrix stands in because it comes closer to the unit's own
+colour than none. One roll scanned on an F-135+ and an F-135, each unit's
+render compared with its own-matrix render (36 frames, 16x16 patch mean
+ΔE2000): with the other unit's matrix PSI 2.4 was 1.29 and 1.88 off, with
+the generic matrix 3.29 and 2.50; PSI 3 1.78 and 3.36, against 4.41 and
+2.94 with the generic one. Comparing the two units' renders with each
+other ranks it the other way (PSI 2.4: own 2.80, generic 3.21, swapped
+4.51; PSI 3: own 3.11, generic 4.04, swapped 6.00), because a swap applies
+the difference between the units twice: that measures how well the units
+agree, not how close each comes to its colour. An archive known to be
+another unit's lends only its colour matrices, not its CCD flat field; when
+the roll's unit is not known, the archive taken may be its own, and a raw
+without a flat field of its own takes that archive's, as before.
+
+With no archive at all, PSI 2.4 takes its generic matrix,
+`_ClientColNegMat.txt` (the F-235 engine's), slides the factory PosMatrix,
+and PSI 3, which has no generic matrix, is not offered. The log names
+the source for each roll and why, e.g.
+`EEPROM F135PLUS-1234-… (serial 1234 from the scan)`. Scanning and eject
+always use the connected scanner's archive. `PAKON_EEPROM_DIR=DIR` is a
+manual override: it wins over all of these, for every roll.
 
 **Files:**
 
