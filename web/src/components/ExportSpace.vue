@@ -96,7 +96,7 @@ const scheduleMeasure = () => {
   if (app.space !== 'export' || measureRaf) return;
   measureRaf = requestAnimationFrame(measure);
 };
-watch(() => [app.space, n.value], () => { if (app.space === 'export') nextTick(scheduleMeasure); });
+watch(() => [app.space, n.value, details.perFrame], () => { if (app.space === 'export') nextTick(scheduleMeasure); });
 onMounted(() => { window.addEventListener('resize', scheduleMeasure); nextTick(scheduleMeasure); });
 onBeforeUnmount(() => {
   window.removeEventListener('resize', scheduleMeasure);
@@ -146,16 +146,16 @@ async function save() {
   <Card v-else ruled class="mb-0!">
     <template #title>Save {{ n }} frame{{ n === 1 ? '' : 's' }}</template>
     <template #tools>
-      <div class="flex items-center gap-3 text-body">
+      <div class="flex min-w-0 items-center gap-3 text-body">
         <span class="max-w-[40vw] truncate font-mono text-small font-semibold text-muted" :title="exported.folder">{{ exported.folder || 'the work folder' }}</span>
-        <Btn v-if="details.perFrame" variant="ghost" @click="selectAll">Select all</Btn>
+        <Btn v-if="details.perFrame" variant="ghost" class="shrink-0 py-1! text-small!" @click="selectAll">Select all</Btn>
       </div>
     </template>
 
-    <div ref="body" class="flex items-start gap-4" :style="{ height: boxH + 'px' }">
+    <div ref="body" class="flex flex-col gap-4 md:h-(--box-h) md:flex-row" :style="{ '--box-h': boxH + 'px' }">
       <!-- the frames -->
-      <div class="h-full min-w-0 flex-1 overflow-y-auto border-2 border-ink bg-ink p-2.5 [scrollbar-color:var(--color-muted)_transparent] [scrollbar-width:thin]">
-        <div class="grid grid-cols-[repeat(auto-fill,minmax(170px,1fr))] gap-2">
+      <div class="max-h-[45vh] min-h-48 min-w-0 flex-1 overflow-y-auto border-2 border-ink bg-ink p-2.5 [scrollbar-color:var(--color-muted)_transparent] [scrollbar-width:thin] md:h-full md:max-h-none md:min-h-0">
+        <div class="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-2">
           <button v-for="(f, k) in exported.frames" :key="f.index" type="button" :aria-label="`Frame ${f.index}`" :aria-pressed="details.perFrame && sel.includes(k)"
                   :disabled="!details.perFrame" @click="pick(k, $event)"
                   :class="['relative aspect-[3/2] overflow-hidden bg-black p-0', details.perFrame && 'cursor-pointer', details.perFrame && sel.includes(k) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
@@ -166,49 +166,63 @@ async function save() {
         </div>
       </div>
 
-      <!-- the right column: the roll's details, the selection's date, saving -->
-      <div class="flex h-full w-80 shrink-0 flex-col gap-3">
-        <div class="grid gap-2 border-2 border-ink bg-paper p-3 font-mono text-body font-semibold">
+      <!-- the right column: details scroll when the window is short; save stays pinned -->
+      <div class="flex min-h-0 w-full shrink-0 flex-col gap-2.5 md:h-full md:w-84">
+        <div class="grid min-h-0 shrink content-start gap-1.5 border-2 border-ink bg-paper p-2.5 font-mono text-small font-semibold md:overflow-y-auto [scrollbar-color:var(--color-muted)_transparent] [scrollbar-width:thin]">
           <div class="flex items-center justify-between">
             <h3 class="font-display text-heading font-bold uppercase">Details</h3>
-            <InfoTip label="About details" tip="Written into JPEGs and TIFFs." place="left" />
+            <InfoTip label="About details" tip="Written into JPEGs and TIFFs." place="left" class="tip-below" />
           </div>
-          <label class="flex items-center justify-between gap-2">Camera
-            <input v-model="details.camera" type="text" class="h-8! w-44" placeholder="Nikon FM2" aria-label="Camera">
+          <label class="grid grid-cols-[4.5rem_minmax(0,1fr)] items-center gap-2">
+            <span>Camera</span>
+            <input v-model="details.camera" type="text" class="h-8! w-full min-w-0" placeholder="Nikon FM2" aria-label="Camera">
           </label>
-          <label class="flex items-center justify-between gap-2">Lens
-            <input v-model="details.lens" type="text" class="h-8! w-44" placeholder="50mm f/1.8" aria-label="Lens">
+          <label class="grid grid-cols-[4.5rem_minmax(0,1fr)] items-center gap-2">
+            <span>Lens</span>
+            <input v-model="details.lens" type="text" class="h-8! w-full min-w-0" placeholder="50mm f/1.8" aria-label="Lens">
           </label>
-          <label class="flex items-center justify-between gap-2">Film
-            <input v-model="details.film" type="text" class="h-8! w-44" placeholder="From DX" aria-label="Film">
+          <label class="grid grid-cols-[4.5rem_minmax(0,1fr)] items-center gap-2">
+            <span>Film</span>
+            <input v-model="details.film" type="text" class="h-8! w-full min-w-0" placeholder="From DX" aria-label="Film">
           </label>
-          <label v-if="!details.perFrame" class="flex items-center justify-between gap-2">Date
-            <input v-model="details.date" type="date" class="h-8! w-44" aria-label="Date of the roll">
+          <label v-if="!details.perFrame" class="grid grid-cols-[4.5rem_minmax(0,1fr)] items-center gap-2">
+            <span>Date</span>
+            <input v-model="details.date" type="date" class="h-8! w-full min-w-0" aria-label="Date of the roll">
           </label>
-          <label class="flex cursor-pointer items-center gap-2">
+          <label class="flex cursor-pointer items-center gap-2 py-0.5">
             <input v-model="details.perFrame" type="checkbox"> Date per frame
           </label>
-          <textarea v-model="details.notes" rows="3" class="w-full resize-y" placeholder="Notes" aria-label="Notes"></textarea>
+          <div v-if="details.perFrame" class="grid gap-1.5 border-t-2 border-ink pt-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-display text-body font-bold uppercase">{{ selTitle }}</span>
+              <Btn variant="ghost" class="px-2! py-0.5! text-tiny!" :disabled="!selDate" title="This date on every frame" @click="syncDates">Same on all</Btn>
+            </div>
+            <label class="grid grid-cols-[4.5rem_minmax(0,1fr)] items-center gap-2">
+              <span>Date</span>
+              <input v-model="selDate" type="date" class="h-8! w-full min-w-0" :disabled="!sel.length" aria-label="Date of the selected frames">
+            </label>
+          </div>
+          <textarea v-model="details.notes" rows="2" class="w-full resize-y text-body!" placeholder="Notes" aria-label="Notes"></textarea>
         </div>
 
-        <div v-if="details.perFrame" class="grid gap-2 border-2 border-ink bg-paper p-3 font-mono text-body font-semibold">
-          <h3 class="font-display text-heading font-bold uppercase">{{ selTitle }}</h3>
-          <label class="flex items-center justify-between gap-2">Date
-            <input v-model="selDate" type="date" class="h-8! w-44" :disabled="!sel.length" aria-label="Date of the selected frames">
-          </label>
-          <Btn variant="ghost" class="py-1!" :disabled="!selDate" title="This date on every frame" @click="syncDates">Same date on all</Btn>
-        </div>
-
-        <div class="grid gap-2 border-2 border-ink bg-paper p-3">
-          <h3 class="font-display text-heading font-bold uppercase">Save</h3>
-          <label v-for="f in formats" :key="f.fmt" class="flex cursor-pointer items-center gap-2 font-mono text-body font-semibold">
-            <input v-model="picked" type="checkbox" :value="f.fmt" :disabled="saving"> {{ f.name }}
-          </label>
-          <Btn class="mt-1" :disabled="saving || !picked.length" @click="save">Save</Btn>
-          <ProgressBar :show="prog.show" :value="prog.value" :label="prog.label" />
-          <MsgLine :msg="result" />
-          <!-- only where the service can open a folder here (Mac, Linux desktop) -->
-          <Btn v-if="savedPath && exported.reveal" variant="ghost" @click="postJSON('/api/reveal', { path: savedPath })">{{ exported.reveal }}</Btn>
+        <div class="grid shrink-0 gap-2 border-2 border-ink bg-paper p-2.5">
+          <div class="flex items-center justify-between gap-2">
+            <h3 class="font-display text-heading font-bold uppercase">Save</h3>
+            <MsgLine v-if="result.text && result.kind === 'ok'" :msg="result" class="text-small!" />
+          </div>
+          <div class="grid grid-cols-2 gap-x-2 gap-y-1.5">
+            <label v-for="f in formats" :key="f.fmt" class="flex cursor-pointer items-center gap-1.5 font-mono text-small font-semibold">
+              <input v-model="picked" type="checkbox" :value="f.fmt" :disabled="saving">
+              <span class="truncate">{{ f.name }}</span>
+            </label>
+          </div>
+          <ProgressBar :show="prog.show" :value="prog.value" :label="prog.label" class="mt-0!" />
+          <MsgLine v-if="result.text && result.kind !== 'ok'" :msg="result" tag="div" class="text-small!" />
+          <div class="flex flex-wrap gap-2">
+            <Btn class="flex-1" :disabled="saving || !picked.length" @click="save">Save</Btn>
+            <!-- only where the service can open a folder here (Mac, Linux desktop) -->
+            <Btn v-if="savedPath && exported.reveal" variant="ghost" class="shrink-0 px-3! whitespace-nowrap" @click="postJSON('/api/reveal', { path: savedPath })">{{ exported.reveal }}</Btn>
+          </div>
         </div>
       </div>
     </div>
