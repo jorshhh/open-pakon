@@ -15,6 +15,7 @@
 
 use ndarray::{Array3, ArrayView3};
 use pakon_image::ansel::{fugc::Fugc, sba::FrameBalance};
+use pakon_image::cmm::Cmm31;
 use pakon_image::colour::{self, Adjust, Balance, Matrix, Tone};
 use pakon_image::ebp::HqParams;
 use pakon_image::output;
@@ -55,6 +56,11 @@ pub(crate) trait Engine: Sync {
 
     /// That profile sampled to sRGB: a 52³ u8 table.
     fn rpd_table(&self) -> &'static [u8];
+
+    /// Kodak's own 31³ CMM grid + output curve when the engine uses it for neutral renders (None: use `rpd_table`).
+    fn rpd_cmm(&self) -> Option<&'static Cmm31> {
+        None
+    }
 
     /// The NegMatrix to use when there is no EEPROM archive; None: the engine needs the unit's archive.
     fn generic_neg_matrix(&self, _env: &Env) -> Option<Matrix> {
@@ -127,8 +133,19 @@ pub(crate) fn render_table(r: &Renderer, o: &Oem, i: usize, part: ArrayView3<u16
         falloff: r.falloff.as_ref().filter(|l| frame.is_none_or(|f| l.runs_at(f.exposure))),
         tone: r.tone_of(i),
     };
-    let out = colour::render_stages(part, &o.negmat, &o.lut, t.as_deref().unwrap_or(&o.table), &stages, adj, r.grey);
     let keep_colour = adj.is_some_and(|a| a.tone != Tone::None);
+    if let Some(cmm) = o.cmm {
+        let delta = t.as_deref().map(|adj_t| (adj_t, &o.table));
+        let (out16, out8) = colour::render_stages_cmm(part, &o.negmat, &o.lut, cmm, delta, &stages, adj, r.grey);
+        return if r.grey && !keep_colour {
+            let pos = Picture16Owned::Grey(colour::to_grey(out16.view()));
+            let u8s = output::to_u8(&pos.picture());
+            Ok((pos, u8s))
+        } else {
+            Ok((Picture16Owned::Rgb(out16), out8))
+        };
+    }
+    let out = colour::render_stages(part, &o.negmat, &o.lut, t.as_deref().unwrap_or(&o.table), &stages, adj, r.grey);
     let pos = if r.grey && !keep_colour { Picture16Owned::Grey(colour::to_grey(out.view())) } else { Picture16Owned::Rgb(out) };
     let u8s = output::to_u8(&pos.picture());
     Ok((pos, u8s))

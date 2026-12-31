@@ -38,6 +38,10 @@ impl Engine for Psi3 {
         pakon_image::RPD_TABLE_U8
     }
 
+    fn rpd_cmm(&self) -> Option<&'static pakon_image::cmm::Cmm31> {
+        Some(pakon_image::cmm::psi3())
+    }
+
     fn generic_neg_matrix(&self, env: &Env) -> Option<Matrix> {
         Some(env.default_neg_matrix())
     }

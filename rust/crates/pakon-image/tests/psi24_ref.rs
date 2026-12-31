@@ -54,6 +54,7 @@ fn kcdfs_matches_the_real_dll_on_1_look() {
     let ours = Kcdfs::new(&kcdfs_dir(&repo)).unwrap().balance(&thumbs, None, [467, 804, 1125], true).unwrap();
     let luts: Vec<u16> = ours.scp_luts.unwrap().iter().flatten().copied().collect();
     assert_eq!(luts, u16s(&format!("{dir}/scp_lut.u16")), "SCP LUTs");
+    assert_eq!(ours.shifts.len(), SH.len(), "frame count");
     for (f, (got, want)) in ours.shifts.iter().zip(&SH).enumerate() {
         assert_eq!(got, want, "frame {}", f + 1);
     }
