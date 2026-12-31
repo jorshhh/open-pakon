@@ -261,8 +261,6 @@ pub(crate) struct AnselState {
     /// End of currently mapped guest heap (`HEAP_BASE..heap_mapped_end`); grows in `HEAP_CHUNK`
     /// increments so Windows only commits what the DLL actually allocates.
     heap_mapped_end: u32,
-    /// Highest address ever written on the bump heap; fresh pages above it are OS-zeroed.
-    heap_high_water: u32,
     /// Reusable scratch buffer for `memset`/`memcpy`.
     scratch: Vec<u8>,
     fault: Option<String>,
@@ -330,41 +328,30 @@ fn stub_code(name: &str) -> Vec<u8> {
     }
 }
 
-/// `n` bytes (at least 1) from the bump heap, zeroed or holding `data`.
-/// Nothing is freed: one machine per roll.
+/// `n` bytes (at least 1) from the bump heap, holding `data` and zeros after it.
+/// Nothing is freed: one machine per roll. The zeros are always written, so a block never depends on what
+/// was in that memory before.
 pub(crate) fn bump<D: AnselHost>(uc: &mut Unicorn<D>, n: u32, data: Option<&[u8]>) -> Result<u32, String> {
-    let (p, end, old_mapped, dirty_end) = {
-        let st = uc.get_data_mut().ansel_mut();
-        let p = (st.heap + 15) & !15;
-        let sz = n.max(1);
-        let end = p.checked_add(sz).ok_or_else(|| "emulated heap exhausted".to_string())?;
-        if end > HEAP_BASE + HEAP_SIZE - 0x40000 {
-            return Err("emulated heap exhausted".into());
-        }
-        let old_mapped = st.heap_mapped_end;
-        let dirty_end = st.heap_high_water.min(end);
-        (p, end, old_mapped, dirty_end)
-    };
+    let st = uc.get_data_mut().ansel_mut();
+    let p = (st.heap + 15) & !15;
+    let sz = n.max(1);
+    let end = p.checked_add(sz).ok_or_else(|| "emulated heap exhausted".to_string())?;
+    if end > HEAP_BASE + HEAP_SIZE - 0x40000 {
+        return Err("emulated heap exhausted".into());
+    }
+    let old_mapped = st.heap_mapped_end;
     if end > old_mapped {
         let new_mapped = align(end as u64, HEAP_CHUNK as u64).min((HEAP_BASE + HEAP_SIZE) as u64) as u32;
         uc.mem_map(old_mapped as u64, (new_mapped - old_mapped) as u64, Prot::ALL).map_err(uc_err)?;
         uc.get_data_mut().ansel_mut().heap_mapped_end = new_mapped;
     }
-    {
-        let st = uc.get_data_mut().ansel_mut();
-        st.heap = end;
-        if end > st.heap_high_water {
-            st.heap_high_water = end;
-        }
+    uc.get_data_mut().ansel_mut().heap = end;
+    let d = data.unwrap_or_default();
+    if !d.is_empty() {
+        uc.mem_write(p as u64, d).map_err(uc_err)?;
     }
-    match data {
-        Some(d) => uc.mem_write(p as u64, d).map_err(uc_err)?,
-        None => {
-            // Fresh Unicorn pages above `heap_high_water` are already zeroed; only zero recycled memory.
-            if p < dirty_end {
-                write_zeros(uc, p, (dirty_end - p) as usize)?;
-            }
-        }
+    if d.len() < sz as usize {
+        write_zeros(uc, p + d.len() as u32, sz as usize - d.len())?;
     }
     Ok(p)
 }
@@ -492,7 +479,6 @@ impl<D: AnselHost> Machine<D> {
         st.stubs_vec = stubs_vec;
         st.heap = HEAP_BASE;
         st.heap_mapped_end = HEAP_BASE;
-        st.heap_high_water = HEAP_BASE;
         uc.mem_write(RET_MAGIC as u64, &[0xF4]).map_err(uc_err)?; // hlt
         uc.add_code_hook(STUB_BASE as u64, hook_end as u64, move |uc, addr, _| stub(uc, addr as u32))
             .map_err(uc_err)?;
