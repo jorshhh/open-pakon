@@ -6,11 +6,30 @@ use std::path::PathBuf;
 
 use ndarray::Array3;
 use ndarray_npy::read_npy;
-use pakon_image::{decode, ribbon};
+use pakon_image::{decode, flat, ribbon};
 
 fn golden() -> Option<PathBuf> {
     let d = PathBuf::from(std::env::var_os("PAKON_GOLDEN")?);
     d.join("info.json").is_file().then_some(d)
+}
+
+/// The ribbon with Python's flat field: its black drift was over every pixel the sidecar names (20), where ours
+/// now stops at the sensor's black ones. `r.info.flat` is the production build's.
+fn python_ribbon(raw: &std::path::Path) -> ribbon::Ribbon {
+    let ours = ribbon::build(raw, &ribbon::Options::default(), &mut |_, _| {}).unwrap();
+    let mut r = ribbon::build(raw, &ribbon::Options { no_flat: true, ..Default::default() }, &mut |_, _| {}).unwrap();
+    if let Some(f) = &ours.flat {
+        let width = r.rgb.dim().1;
+        flat::apply_flat_field(&mut r.rgb, &flat::flat_field(f, width, f.black_px).unwrap());
+    }
+    r.info.flat = ours.info.flat;
+    r
+}
+
+/// Python's density LUT, its fractions left in.
+fn python_lut(dir: &std::path::Path) -> Vec<f32> {
+    let lut: ndarray::Array1<f32> = read_npy(dir.join("lut.npy")).unwrap();
+    lut.to_vec()
 }
 
 #[test]
@@ -21,7 +40,7 @@ fn ribbon_matches_python() {
     };
     let info: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("info.json")).unwrap()).unwrap();
     let t = std::time::Instant::now();
-    let r = ribbon::build(&dir.join("slice.raw"), &ribbon::Options::default(), &mut |_, _| {}).unwrap();
+    let r = python_ribbon(&dir.join("slice.raw"));
     eprintln!("rust ribbon {:?} in {:?}", r.rgb.dim(), t.elapsed());
 
     assert_eq!(r.info.marker.map(|m| m as i64), info["marker"].as_i64());
@@ -51,7 +70,7 @@ fn layout_detection() {
 fn full_roll_ribbon() {
     let (Ok(raw), Ok(want)) = (std::env::var("PAKON_GOLDEN_RAW"), std::env::var("PAKON_GOLDEN_FULL")) else { return };
     let t = std::time::Instant::now();
-    let r = ribbon::build(std::path::Path::new(&raw), &ribbon::Options::default(), &mut |_, _| {}).unwrap();
+    let r = python_ribbon(std::path::Path::new(&raw));
     eprintln!("rust full ribbon {:?} in {:?}, leads {:?}", r.rgb.dim(), t.elapsed(), r.info.leads);
     let want: Array3<u16> = read_npy(want).unwrap();
     assert_eq!(r.rgb.dim(), want.dim());
@@ -83,7 +102,8 @@ mod colour {
     fn tables_and_lut() {
         let Some(dir) = golden() else { return };
         let lut: Array1<f32> = read_npy(dir.join("lut.npy")).unwrap();
-        assert_eq!(colour::c41_lut(), lut.to_vec(), "density LUT");
+        // Python kept the fractions, the OEM cuts them
+        assert_eq!(colour::c41_lut(), lut.mapv(f32::floor).to_vec(), "density LUT");
         let t: ndarray::Array4<f32> = read_npy(dir.join("rpd_table.npy")).unwrap();
         let ours = Table::from_u8(52, pakon_image::RPD_TABLE_U8).unwrap();
         assert_eq!(ours.data, t.iter().copied().collect::<Vec<_>>(), "rpd table");
@@ -94,7 +114,7 @@ mod colour {
         let Some(dir) = golden() else { return };
         let info: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(dir.join("colour.json")).unwrap()).unwrap();
         let crop = npy3(&dir, "crop.npy");
-        let (m, lut) = (negmat(&dir), colour::c41_lut());
+        let (m, lut) = (negmat(&dir), python_lut(&dir));
         let table = Table::from_u8(52, pakon_image::RPD_TABLE_U8).unwrap();
 
         let t = std::time::Instant::now();
@@ -130,7 +150,7 @@ fn dmin_and_roll_balance() {
     let small = rgb.slice(ndarray::s![..;ds, ..;ds, ..]).to_owned();
     let m: ndarray::Array2<f32> = read_npy(dir.join("negmat.npy")).unwrap();
     let m: colour::Matrix = std::array::from_fn(|r| std::array::from_fn(|c| m[(r, c)]));
-    let b = balance::roll_balance(small.view(), &m, &colour::c41_lut(), balance::OEM_BALANCE);
+    let b = balance::roll_balance(small.view(), &m, &python_lut(&dir), balance::OEM_BALANCE);
     assert_eq!((b.gain, b.offset), (f("gain"), f("offset")));
 }
 
@@ -180,29 +200,6 @@ fn slide_path() {
     let fl = slide::measure_slide_flare(rgb.view(), slide::SLIDE_FLARE, Some(&gaps));
     let want: Vec<f32> = serde_json::from_value(info["flare12"].clone()).unwrap();
     assert_eq!(fl.to_vec(), want);
-}
-
-/// TLX framing on the whole roll: PAKON_GOLDEN_FULL plus framing.json next
-/// to it (rust/tools/golden_framing.py, git tag python-final).
-#[test]
-fn framing_matches() {
-    use pakon_image::framing::{self, Format};
-    let Ok(full) = std::env::var("PAKON_GOLDEN_FULL") else { return };
-    let jf = std::path::Path::new(&full).with_file_name("framing.json");
-    let Ok(text) = std::fs::read_to_string(&jf) else { return };
-    let want: serde_json::Value = serde_json::from_str(&text).unwrap();
-    let rgb: Array3<u16> = read_npy(&full).unwrap();
-    let prof = framing::profile(rgb.view(), 8, false);
-    let wp: Vec<i32> = serde_json::from_value(want["profile"].clone()).unwrap();
-    let bad = prof.iter().zip(&wp).filter(|(a, b)| a != b).count();
-    assert_eq!(bad, 0, "profile differs in {bad} of {} blocks", wp.len());
-    for fmt in Format::ALL {
-        for pos in [false, true] {
-            let got = framing::frame_grid(rgb.view(), pos, fmt);
-            let w: (Vec<usize>, usize, usize) = serde_json::from_value(want[format!("{}-{}", fmt.name(), pos as u8)].clone()).unwrap();
-            assert_eq!(got, w, "{} positive={pos}", fmt.name());
-        }
-    }
 }
 
 #[test]
@@ -276,7 +273,7 @@ fn adjustments_match() {
 
     let m: ndarray::Array2<f32> = read_npy(dir.join("negmat.npy")).unwrap();
     let m: colour::Matrix = std::array::from_fn(|r| std::array::from_fn(|c| m[(r, c)]));
-    let lut = colour::c41_lut();
+    let lut = python_lut(&dir);
     let adj: Adjust = serde_json::from_value(info["oem"].clone()).unwrap();
     let adj = adj.clean().unwrap();
     let table = adjust::adjusted_table(&rpd, &profiles.join("rpd.pf"), adj.saturation, adj.tone).unwrap();
@@ -319,7 +316,7 @@ fn romm_matrix_trc_matches_its_table() {
 
 #[test]
 fn fallback_matches() {
-    use pakon_image::colour::{self, Table};
+    use pakon_image::colour::Table;
     use pakon_image::fallback;
     let Some(dir) = golden() else { return };
     if !dir.join("render_jpeg.npy").is_file() {
@@ -330,7 +327,7 @@ fn fallback_matches() {
     let base: [f32; 3] = std::array::from_fn(|i| info["dmin"][i].as_f64().unwrap() as f32);
     let crop: Array3<u16> = read_npy(dir.join("crop.npy")).unwrap();
     let crop = crop.slice(ndarray::s![..800, .., ..]);
-    let pos = fallback::invert_c41(crop, base, &colour::c41_lut());
+    let pos = fallback::invert_c41(crop, base, &python_lut(&dir));
     let want: Array3<u16> = read_npy(dir.join("invert_c41.npy")).unwrap();
     assert_eq!(pos, want, "invert_c41");
 

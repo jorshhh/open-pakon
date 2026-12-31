@@ -74,6 +74,11 @@ impl Cal {
         }
     }
 
+    /// The dark start of a block the lines are aligned on.
+    fn edge_px(&self) -> usize {
+        lc::edge_px(self.line_px - self.px0)
+    }
+
     fn table_mean(t: &[f64], line_px: usize, c: usize, p0: usize, p1: usize) -> f64 {
         if p1 > p0 { t[c * line_px + p0..c * line_px + p1].iter().sum::<f64>() / (p1 - p0) as f64 } else { 0.0 }
     }
@@ -81,6 +86,30 @@ impl Cal {
 
 fn leds(cur: [u32; 4]) -> LedValues {
     LedValues { r: cur[0] as u8, g: cur[1] as u8, b: cur[2] as u8, ir: cur[3] as u8 }
+}
+
+/// LED currents and duties for the fixed-pattern dark table: RGB off, and
+/// with an IR lane the IR LED at its calibrated current and duty (as TLB.dll's
+/// `FN_bCalibrateFixedPatternIrLag`, `0x1001fb80`; its shift is [`dark_shift`])
+/// so the dark table captures the full cross-CCD IR lag.
+fn dark_table_leds(ir: bool, cur: [u32; 4], duty: [u16; 4]) -> (LedValues, [u16; 4]) {
+    if ir {
+        (LedValues { r: 0, g: 0, b: 0, ir: cur[3] as u8 }, [0, 0, 0, duty[3]])
+    } else {
+        (LedValues { r: 0, g: 0, b: 0, ir: 0 }, [0; 4])
+    }
+}
+
+/// How far each of R, G, B's dark table lies above the level that puts its
+/// lowest scan column at 300. With an IR lane TLB.dll takes this off the table
+/// it subtracts (`0x1001fc7f`..`0x1001fdf0`), but works out the gain and the
+/// smear without it, so it is recorded beside the table. `None` with IR off.
+fn dark_shift(res: &Cal) -> Option<[f64; 3]> {
+    let (lp, px0) = (res.line_px, res.px0);
+    if !res.ir || px0 >= lp || res.dark.len() < 3 * lp {
+        return None;
+    }
+    Some(std::array::from_fn(|c| res.dark[c * lp + px0..(c + 1) * lp].iter().copied().fold(f64::INFINITY, f64::min) - lc::DARK_TARGET))
 }
 
 fn run(link: &mut dyn Link, seq: &Seq, t: Duration) -> Result<(), ScanError> {
@@ -118,8 +147,8 @@ fn probe_read(link: &mut dyn Link, st: &SetupState, t: Duration, out: Out) -> Re
 
 /// Line origin of a read: on the line marker; with IR on and no marker in
 /// the read, on the lit IR / RGB blocks.
-fn origin(s: &[u16], line_px: usize, black_px: usize, ir: bool, out: Out) -> Option<usize> {
-    let o = lc::origin(s, line_px, black_px, ir, MIN_CONTRAST);
+fn origin(s: &[u16], line_px: usize, edge_px: usize, ir: bool, out: Out) -> Option<usize> {
+    let o = lc::origin(s, line_px, edge_px, ir, MIN_CONTRAST);
     if ir && o.is_some() && lc::marker_origin(s, lc::blocks(true) * line_px).is_none() {
         out("light-cal: no line marker in this read; aligned on the IR block");
     }
@@ -127,12 +156,12 @@ fn origin(s: &[u16], line_px: usize, black_px: usize, ir: bool, out: Out) -> Opt
 }
 
 fn stats(s: &[u16], g: &Cal, out: Out) -> Result<(lc::Stats, lc::Stats), ScanError> {
-    let Some(o) = origin(s, g.line_px, g.black_px, g.ir, out) else {
+    let Some(o) = origin(s, g.line_px, g.edge_px(), g.ir, out) else {
         out(if g.ir { "light-cal: no light to align lines on" } else { "light-cal: no line marker to align on" });
         return Err(ScanError::Proto("no line alignment".into()));
     };
     let origin = o + PROBE_SKIP_LINES * lc::blocks(g.ir) * g.line_px;
-    let act0 = if g.px0 > 0 { g.px0 + 3 } else { g.black_px + 20 };
+    let act0 = if g.px0 > 0 { g.px0 + 3 } else { g.edge_px() + 20 };
     let black = lc::stats_range(s, g.line_px, g.ir, origin, 0, g.black_px);
     let active = lc::stats_range(s, g.line_px, g.ir, origin, act0, g.line_px - 10);
     black.zip(active).ok_or_else(|| ScanError::Proto("not enough data".into()))
@@ -145,8 +174,8 @@ fn measure(link: &mut dyn Link, st: &SetupState, t: Duration, g: &Cal, out: Out)
 }
 
 /// The calibration line's geometry: the register window at Base 16 and 4,
-/// measured at Base 8 (LOW 0x89 = 1 narrows the line); the scan window and
-/// black pixels scale with it.
+/// measured at Base 8 (LOW 0x89 = 1 narrows the line); the scan window
+/// scales with it.
 fn geometry_set(st: &SetupState, ir: bool, offset: u16, lp: usize, res: &mut Cal, out: Out) -> Result<(), ScanError> {
     let win = (st.reg5 - st.reg4) as usize;
     let scan_win = st.reg5 as usize - offset as usize;
@@ -158,7 +187,7 @@ fn geometry_set(st: &SetupState, ir: bool, offset: u16, lp: usize, res: &mut Cal
     res.ir = ir;
     res.line_px = lp;
     res.px0 = lp.saturating_sub(scan_px);
-    res.black_px = (lc::BLACK_PX * scan_px + 1000) / 2000;
+    res.black_px = lc::black_px(st.reg4 == 3);
     out(&format!(
         "calibration line: {lp} px (register window {win} px); scan {scan_px} px from pixel {}, {} black{}",
         res.px0,
@@ -181,7 +210,7 @@ fn geometry(st: &SetupState, ir: bool, offset: u16, s: &[u16], res: &mut Cal, ou
 }
 
 /// Per-pixel means over >= 128 aligned lines.
-fn capture_columns(link: &mut dyn Link, st: &SetupState, ir: bool, t: Duration, line_px: usize, black_px: usize, out: Out) -> Result<(Vec<f64>, usize), ScanError> {
+fn capture_columns(link: &mut dyn Link, st: &SetupState, ir: bool, t: Duration, line_px: usize, edge_px: usize, out: Out) -> Result<(Vec<f64>, usize), ScanError> {
     let mut mean = vec![0.0f64; NCH * line_px];
     let mut lines = 0usize;
     for read in 0..8 {
@@ -190,7 +219,7 @@ fn capture_columns(link: &mut dyn Link, st: &SetupState, ir: bool, t: Duration, 
         }
         rearm(link, st, t)?;
         let s = probe_read(link, st, t, out)?;
-        let Some(o) = origin(&s, line_px, black_px, ir, out) else {
+        let Some(o) = origin(&s, line_px, edge_px, ir, out) else {
             let mx = s.iter().copied().max().unwrap_or(0);
             let avg = if s.is_empty() { 0.0 } else { s.iter().map(|&v| v as f64).sum::<f64>() / s.len() as f64 };
             out(&format!("light-cal: could not align lines (table read {read}: {} samples, mean {avg:.0}, max {mx})", s.len()));
@@ -407,22 +436,24 @@ fn light_cal_inner(link: &mut dyn Link, s: &Session, t: Duration, film: Film, wi
         return Err(ScanError::Proto("duties did not converge".into()));
     }
 
-    // 4. Fixed-pattern tables: dark (RGB LEDs off, the IR LED on for the
-    // alignment), then bright at the calibrated values, which also leaves
-    // the LEDs where the scan start expects them.
+    // 4. Fixed-pattern tables: dark (RGB LEDs off; with an IR lane, the IR
+    // LED at its calibrated current and duty to capture the full cross-CCD IR
+    // lag), then bright at the calibrated values, which also leaves the LEDs
+    // where the scan start expects them.
     if with_tables {
         let line_px = res.line_px;
+        let (dark_tbl_cur, dark_tbl_duty) = dark_table_leds(ir, curv, duty);
         let mut seq = Seq::new();
-        setup::leds(&mut seq, st, dark_en, ir_only, dark_duty, period).map_err(bad)?;
+        setup::leds(&mut seq, st, dark_en, dark_tbl_cur, dark_tbl_duty, period).map_err(bad)?;
         run(link, &seq, t)?;
         sleep(200);
-        let (dark, ld) = capture_columns(link, st, ir, t, line_px, res.black_px, out).inspect_err(|_| out("light-cal: dark table capture failed"))?;
+        let (dark, ld) = capture_columns(link, st, ir, t, line_px, res.edge_px(), out).inspect_err(|_| out("light-cal: dark table capture failed"))?;
         let mut seq = Seq::new();
         setup::leds(&mut seq, st, lit_en, leds(curv), duty, period).map_err(bad)?;
         run(link, &seq, t)?;
         sleep(200);
-        let (bright, lb) = capture_columns(link, st, ir, t, line_px, res.black_px, out).inspect_err(|_| out("light-cal: bright table capture failed"))?;
-        let act0 = if res.px0 > 0 { res.px0 } else { res.black_px + 20 };
+        let (bright, lb) = capture_columns(link, st, ir, t, line_px, res.edge_px(), out).inspect_err(|_| out("light-cal: bright table capture failed"))?;
+        let act0 = if res.px0 > 0 { res.px0 } else { res.edge_px() + 20 };
         for (c, n) in ["R", "G", "B"].iter().enumerate() {
             let bd = Cal::table_mean(&dark, line_px, c, 0, res.black_px);
             let ad = Cal::table_mean(&dark, line_px, c, act0, line_px);
@@ -573,6 +604,9 @@ pub fn flat_json(model: Model, serial: u32, offset: u16, base: u32, film: Film, 
         })
         .collect();
     f += &format!("  \"smear\": [{}],\n", smear.join(", "));
+    if let Some(s) = dark_shift(res) {
+        f += &format!("  \"dark_shift\": [{:.1}, {:.1}, {:.1}],\n", s[0], s[1], s[2]);
+    }
     for (k, (key, tab)) in [("dark", &res.dark), ("bright", &res.bright)].iter().enumerate() {
         f += &format!("  \"{key}\": [\n");
         for c in 0..NCH {
@@ -629,5 +663,27 @@ mod tests {
         let s = iso_now();
         assert_eq!(s.len(), 20);
         assert!(s.ends_with('Z') && s.as_bytes()[10] == b'T');
+    }
+
+    #[test]
+    fn the_dark_shift_is_the_lowest_scan_column() {
+        let (lp, px0) = (30, 4);
+        let mut res = Cal { line_px: lp, px0, black_px: 2, ir: true, dark: vec![340.0; NCH * lp], bright: vec![60000.0; NCH * lp], ..Default::default() };
+        // lowest columns (positive and negative shifts); the black pixels before the scan window do not count
+        (res.dark[10], res.dark[lp + 20], res.dark[2 * lp + px0], res.dark[0]) = (306.0, 327.7, 299.2, 100.0);
+        let j = flat_json(Model::F135Plus, 17157, 68, 16, Film::C41, &res, None);
+        assert!(j.contains("\"dark_shift\": [6.0, 27.7, -0.8],"), "{j}");
+        res.ir = false;
+        assert!(!flat_json(Model::F135Plus, 17157, 68, 16, Film::C41, &res, None).contains("dark_shift"));
+    }
+
+    #[test]
+    fn dark_table_uses_calibrated_ir() {
+        let (c, d) = dark_table_leds(true, [4, 15, 9, 4], [380, 235, 82, 547]);
+        assert_eq!((c.r, c.g, c.b, c.ir), (0, 0, 0, 4));
+        assert_eq!(d, [0, 0, 0, 547]);
+        let (c, d) = dark_table_leds(false, [4, 15, 9, 4], [380, 235, 82, 547]);
+        assert_eq!((c.r, c.g, c.b, c.ir), (0, 0, 0, 0));
+        assert_eq!(d, [0, 0, 0, 0]);
     }
 }

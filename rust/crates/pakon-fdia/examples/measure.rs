@@ -1,5 +1,5 @@
 //! Measurements on a live open-pakon scan: open-gate pixels in the roll's crops, what they do to FDIA's roll
-//! light, and the leader's film base (sba::film_base) beside the frame-derived level.
+//! light, and the leader's film base (picture::film_base) beside the frame-derived level.
 //!     cargo run --release --example measure -- RAW WORK
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -80,7 +80,7 @@ fn main() {
 
     // leader
     let rows_per_mm = framing::geometry(rgb.len_of(Axis(1)), Format::Full).1 as f64 / 36.0;
-    match meta.first_frame.and_then(|ff| pakon_oem::sba::film_base(rgb.view(), ff, rows_per_mm, 1.0, 2.0)) {
+    match meta.first_frame.and_then(|ff| pakon_image::ansel::picture::film_base(rgb.view(), ff, rows_per_mm, 1.0, 2.0)) {
         Some(b) => {
             let l = b.map(|v| lin_from_ribbon(v.round() as u16));
             println!("\nleader base raw16 {:?} -> lin {:?}", b.map(|v| v.round()), l.map(|v| (v * 1e5).round() / 1e5));

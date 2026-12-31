@@ -40,7 +40,7 @@ rerun with the Rust code; the Rust code builds the same command streams
 | Film types: colour negative, silver B&W, B&W C-41, slide (E-6) | Per-film LED duties at scan; decode per film | C driver, a strip of each; no Rust run recorded except colour negative |
 | Teardown, motor stop | In code, guaranteed on drop | Rust (macOS) |
 | Film advance and eject | In code; eject reads the DX film sensors | Rust, CLI (macOS). Not yet from the app window. |
-| Decode, framing, OEM colour, OEM scene balance, Digital ICE, export | `pakon-image`, `pakon-oem`, `pakon-roll` | Rust, app (macOS), bit-identical to the Python pipeline on real rolls |
+| Decode, framing, OEM colour, OEM scene balance, Digital ICE, export | `pakon-image`, `pakon-roll` | Rust, app (macOS), bit-identical to the Python pipeline on real rolls |
 
 Without an EEPROM archive the F-135 falls back to replaying the captured
 Base 16 scan.
@@ -150,18 +150,6 @@ Brief; the detail is in [PROTOCOL.md](PROTOCOL.md) and
 
 ## Known issues
 
-### Licence: Unicorn (parked)
-
-Unicorn, which runs the OEM DLLs, is GPL-2.0 and is linked into the
-AGPL-3.0 binary; the two licences do not allow that combination. Relicensing
-the app as GPL-2.0 is no way out: tao, sync_wrapper, ring, zopfli and
-ab_glyph are Apache-2.0 only, which is incompatible with GPL-2.0. Options:
-
-- run the OEM DLLs in a separate GPL-2.0 helper process;
-- ask Unicorn's maintainers for a linking exception;
-- a build without the OEM path: no OEM Digital ICE or scene balance; our
-  own ICE port and the OEM colour path without scene balance remain.
-
 ### Dust in the film gate during calibration
 
 The light calibration measures the open gate, and the flat field divides
@@ -172,13 +160,6 @@ calibrate again. The app reuses a calibration for up to an hour and has no
 button to force a new one; from the CLI, `pakon_replay --scan-code
 --recalibrate` does. A dust check in the calibration (a narrow dip in the
 open-gate profile) is a possible feature.
-
-### Digital ICE is about 10 % slower per frame
-
-In the app, OEM Digital ICE takes about 10 % longer per frame than it did in
-the Python app, although the same code measured faster in isolation (1.9 s
-against 2.35 s a frame). No cause has been found yet. How many frames export at
-once is in [TECHNICAL.md](TECHNICAL.md) (export worker rule).
 
 ### Other
 

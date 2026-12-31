@@ -5,10 +5,10 @@
 //! analysis grid in RPD. Then, per chosen frame: our render with that balance vs the OEM final, and the
 //! per-channel RPD shift that would make the render agree (coordinate descent on MAE, exact path).
 use ndarray::Array3;
+use pakon_image::ansel::{kcdfs, picture};
 use pakon_image::colour::{smooth_scp, ScpTable};
 use pakon_image::ebp::Gamma;
 use pakon_image::psi24;
-use pakon_oem::{kcdfs, sba};
 use rayon::prelude::*;
 
 const W: usize = 3000;
@@ -20,7 +20,7 @@ fn load(p: &std::path::Path) -> Vec<u16> {
 }
 
 fn analysis(raw: &[u16]) -> Array3<i16> {
-    let (ah, aw) = if std::env::var("SMALL").is_ok() { (sba::ANALYSIS_H, sba::ANALYSIS_W) } else { (sba::KCDFS_H, sba::KCDFS_W) };
+    let (ah, aw) = if std::env::var("SMALL").is_ok() { (picture::ANALYSIS_H, picture::ANALYSIS_W) } else { (picture::KCDFS_H, picture::KCDFS_W) };
     let (sy, sx) = (H / ah, W / aw);
     let (y0, x0) = ((H - sy * ah) / 2, (W - sx * aw) / 2);
     let mut out = Array3::<i16>::zeros((ah, aw, 3));
@@ -112,7 +112,7 @@ fn main() {
         let p: Vec<i64> = v.split(',').map(|x| x.parse().unwrap()).collect();
         [p[0], p[1], p[2]]
     });
-    let res = kcdfs::roll_balance_against(&kcdfs::default_dll(repo), &kcdfs::kcdfs_dir(repo), &imgs, None, dmin, true).expect("kcdfs");
+    let res = kcdfs::roll_balance(&kcdfs::kcdfs_dir(repo), &imgs, None, dmin).expect("kcdfs");
     if std::env::var("SHIFTS_ONLY").is_ok() {
         for n in &chosen {
             let i = names.iter().position(|x| x == &format!("{n}A.raw")).expect("frame");

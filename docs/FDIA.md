@@ -92,8 +92,10 @@ fixed-point `× 8192`) and per-channel gains (`1.108, 1.053, 0.893`).
    clear film comes from the clear leader measured during prescan
    (`EngineCtx::leader`), validated against open gate (`>= 0.9 × GATE_LIN`)
    and against the frames' own 99.9th percentiles so fogged or light-struck
-   leaders are rejected. When no valid leader is present, the frames'
-   open-gate-guarded 99.9th percentile is used instead. `roll_light` chooses a
+   leaders are rejected. When no valid leader is present—including rolls with a
+   short leader or where framing places pictures on the leader, leaving under
+   2 mm of clear film before the first picture—the frames' open-gate-guarded
+   99.9th percentile is used instead. `roll_light` chooses a
    per-roll `white` so that clear film lands at the generic C-41 base
    `[0.25, 0.65, 0.95]` D.
 3. **Per-unit input matrix (`unit.rs`):** For each pixel:

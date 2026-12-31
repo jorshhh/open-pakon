@@ -22,7 +22,7 @@
 # PAKON_SPARKLE_PUBLIC_KEY (its key), as the Mac build does.
 #
 # Needs: rustup with the x86_64-pc-windows-gnu target, gcc-mingw-w64-x86-64
-# g++-mingw-w64-x86-64 cmake libclang-dev nsis python3-venv; without them it builds in
+# g++-mingw-w64-x86-64 nsis python3-venv; without them it builds in
 # Docker (Dockerfile here). Node.js 20.19+ or 22.12+ (npm) builds the page, outside
 # Docker (packaging/build-web.sh). Output: dist/windows/Pakon-Setup.exe
 set -euo pipefail
@@ -84,20 +84,15 @@ echo '1 ICON "pakon.ico"' > "$OUT/app.rc"
 step "Pakon.exe ($TRIPLE)"
 # its own target folder: rust/target holds the Mac's build scripts
 TARGET="$OUT/target"
-# bindgen (Unicorn's bindings) parses the headers as MinGW's GCC sees them
-MINGW_INC="$("$CC" -print-file-name=include)"
-MINGW_SYSROOT="$(dirname "$(dirname "$(command -v "$CC")")")/x86_64-w64-mingw32"
-[ -d "$MINGW_SYSROOT" ] || MINGW_SYSROOT=/usr/x86_64-w64-mingw32
-# Unicorn's build script links pthread as a DLL (-lpthread, which rustc
-# wraps in -Bdynamic): a folder searched first whose "import library" is
-# the static libwinpthread.a, so Pakon.exe needs no libwinpthread-1.dll
+# should anything link pthread as a DLL (-lpthread, which rustc wraps in
+# -Bdynamic): a folder searched first whose "import library" is the static
+# libwinpthread.a, so Pakon.exe needs no libwinpthread-1.dll
 STATIC="$OUT/static-libs"
 mkdir -p "$STATIC"
 cp "$("$CC" -print-file-name=libwinpthread.a)" "$STATIC/libpthread.dll.a"
 cp "$STATIC/libpthread.dll.a" "$STATIC/libpthread.a"
 (cd "$REPO/rust" && CARGO_TARGET_DIR="$TARGET" \
     CC_x86_64_pc_windows_gnu="$CC" CXX_x86_64_pc_windows_gnu=x86_64-w64-mingw32-g++ \
-    BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu="-I$MINGW_INC --sysroot=$MINGW_SYSROOT" \
     cargo rustc --release --locked -p pakon-app --bin pakon_app --target "$TRIPLE" \
         -- -L "native=$STATIC" -C link-arg="$OUT/app-res.o" -C target-feature=+crt-static)
 cp "$TARGET/$TRIPLE/release/pakon_app.exe" "$APP/Pakon.exe"
@@ -125,6 +120,8 @@ cp "$REPO"/resources/*.pakscan "$REPO"/resources/*.pakfw "$APP/resources/"
 cp "$REPO"/resources/f135plus/*.pakscan "$APP/resources/f135plus/"
 cp "$REPO"/firmware/*.hex "$REPO/firmware/README.md" "$APP/firmware/" 2>/dev/null || true
 cp -r "$REPO/profiles" "$REPO/oem" "$APP/"
+# the OEM DLLs are for the tests: the app runs none of them
+find "$APP/oem" -name '*.dll' -delete
 cp "$REPO/LICENSE" "$REPO/NOTICE" "$APP/"
 
 # what the Mac app reads from Info.plist

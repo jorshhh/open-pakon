@@ -38,6 +38,10 @@ impl Engine for Psi3 {
         pakon_image::RPD_TABLE_U8
     }
 
+    fn rpd_cmm(&self) -> Option<&'static pakon_image::cmm::Cmm31> {
+        Some(pakon_image::cmm::psi3())
+    }
+
     fn generic_neg_matrix(&self, env: &Env) -> Option<Matrix> {
         Some(env.default_neg_matrix())
     }
@@ -46,8 +50,12 @@ impl Engine for Psi3 {
         crate::lens_falloff(env)
     }
 
-    fn nra(&self, env: &Env) -> Option<pakon_image::nra::Nra> {
-        crate::noise_reduction(env)
+    fn fugc(&self, env: &Env) -> Option<pakon_image::ansel::fugc::Fugc> {
+        crate::film_curve(env)
+    }
+
+    fn nra(&self, env: &Env, iso: u32) -> Option<pakon_image::nra::Nra> {
+        crate::noise_reduction(env, iso)
     }
 
     fn balance_on(&self, env: &Env) -> bool {
@@ -63,7 +71,7 @@ impl Engine for Psi3 {
             env
         };
         match sba_shifts(env, crops, oem, roll, req.sba_dpi.as_deref(), req.scene_dmin) {
-            Some(b) => SceneBalance { shifts: Some(b.shifts), scp_luts: b.scp, tones: b.tones, aggr: b.aggr },
+            Some(b) => SceneBalance { shifts: Some(b.shifts), frames: Some(b.frames), scp_luts: b.scp, tones: b.tones, aggr: b.aggr },
             None => SceneBalance::default(),
         }
     }

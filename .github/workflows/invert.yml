@@ -83,9 +83,6 @@ jobs:
           workspaces: rust
           cache-targets: false
 
-      - name: Tools
-        run: brew list cmake >/dev/null 2>&1 || brew install cmake
-
       - name: Signing certificate
         uses: ./.github/actions/macos-signing
         with:

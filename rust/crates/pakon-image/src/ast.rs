@@ -2,7 +2,8 @@
 //! each pixel's neutral, with the colour around it scaled by the LUT's slope.
 //!
 //! Premium Color Path renders a frame through AST instead of Citras when its AutoTone aggressiveness
-//! is low (`exportAutoTone`, `FUN_10106f30`): CNA's ELMO test fired, or ToneHelper found no detail.
+//! is low (`exportAutoTone`, `FUN_10106f30`): CNA's ELMO test fired, or the frame is
+//! blank ([`crate::ansel::contrast::aggressiveness`]). Exact against the real DLL (`tests/psi3_real.rs`).
 //!
 //! - Analysis (`FUN_10227160`, built-in `ast-default-default` settings from the impl constructor
 //!   `FUN_102264d0`: nominalSlope 1.0, slopeDelta 10, minSlope -8, maxSlope 8, low / high

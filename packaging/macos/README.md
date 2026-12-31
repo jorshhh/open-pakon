@@ -10,7 +10,6 @@ one app for Apple silicon and a universal one that also runs on Intel Macs.
 | File                 | What it is |
 |----------------------|------------|
 | `build.sh`           | Builds the binary for macOS 13, assembles the bundle, signs, makes the `.dmg`, notarizes |
-| `entitlements.plist` | Hardened-runtime exceptions: JIT for Unicorn (the OEM DLLs' emulator) |
 | `make_icon.py`       | Draws the app icon |
 | `pakon_app.py`       | The Python window app, still run by the Linux and Windows packages |
 | `requirements.txt`   | Its pinned pywebview, read by the Linux and Windows builds |
@@ -30,9 +29,8 @@ half on an Apple silicon Mac (with Rosetta) with
 `arch -x86_64 dist/macos/Pakon-Universal.app/Contents/MacOS/Pakon`.
 
 Needs rustup with the `aarch64-apple-darwin` target (and `x86_64-apple-darwin`
-for the universal app), Xcode's command-line tools, CMake (the Unicorn crate
-builds Unicorn from source) and, the first time only, Python 3 with Pillow
-for the icon.
+for the universal app), Xcode's command-line tools and, the first time only,
+Python 3 with Pillow for the icon.
 
 `build.sh` fails if the binary needs a newer macOS than 13 or links a library
 outside the system, and lists any weak imports to check.

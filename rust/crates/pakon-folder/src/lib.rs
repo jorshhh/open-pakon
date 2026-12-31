@@ -29,7 +29,7 @@ use pakon_image::colour;
 use pakon_image::framing::Format;
 use pakon_image::output::{self, Picture16};
 use pakon_image::fallback;
-use pakon_oem::sba;
+use pakon_image::ansel::{picture, sba};
 use pakon_roll::{emit_progress as emit, Env, FilmKind, Meta, Npy, Progress};
 
 fn write_npy<A: WriteNpyExt>(path: &Path, a: &A) -> Result<(), String> {
@@ -953,7 +953,7 @@ fn meta(env: &Env, built: &Built, base: [f32; 3], film: FilmKind, fmt: Format, i
     let (sba_dpi, scene_dmin) = match &oem {
         Some(o) => (
             sba::dpi_for(&sba::sba_dir(&env.repo), None, None, sba::SOURCE_NEGATIVE_35).ok(),
-            env.sba_dmin.then(|| sba::film_base_rpd(base, &o.negmat, &o.lut)),
+            env.sba_dmin.then(|| picture::film_base_rpd(base, &o.negmat, &o.lut)),
         ),
         None => (None, None),
     };

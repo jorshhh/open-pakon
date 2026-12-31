@@ -6,6 +6,8 @@
 //! `PAKON_PSI24_FILM` does the same for a captured roll with stage dumps (`psi24-film2`, `psi24-film2b`: 3000 x 2000,
 //! `kcdfs/scp_lut.u16`, `kcdfs/shifts.csv`, `frames/psiNN/psiNN{.raw,_s0.u8,_look.rgb}`), and also checks that the
 //! image entering EBP equals the DLL's `s0` dump byte for byte.
+use ndarray::Array3;
+use pakon_image::ansel::kcdfs::{kcdfs_dir, Kcdfs};
 use pakon_image::{ebp::Gamma, psi24};
 
 const SH: [[f32; 3]; 4] = [[714.0, 312.0, -101.0], [562.0, 162.0, -236.0], [796.0, 405.0, 3.0], [810.0, 434.0, 45.0]];
@@ -34,6 +36,27 @@ fn reference_frames_match_the_real_dll() {
         let (out, _) = psi24::render(&rpd, Gamma::Auto { cap: psi24::GAMMA_CAP });
         let real = std::fs::read(format!("{dir}/look0{f}.rgb")).unwrap();
         assert_eq!(differing(&out, &real, w, h), 0, "frame {f}: samples that differ from the DLL's picture");
+    }
+}
+
+#[test]
+fn kcdfs_matches_the_real_dll_on_1_look() {
+    let Ok(dir) = std::env::var("PAKON_PSI24_REF") else { return };
+    let (w, h) = (250usize, 375usize);
+    let thumbs: Vec<Array3<i16>> = (1..=4)
+        .map(|f| {
+            let v = u16s(&format!("{dir}/thumb0{f}.raw"));
+            assert_eq!(v.len(), 3 * w * h);
+            Array3::from_shape_fn((h, w, 3), |(y, x, c)| v[(c * h + y) * w + x] as i16)
+        })
+        .collect();
+    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let ours = Kcdfs::new(&kcdfs_dir(&repo)).unwrap().balance(&thumbs, None, [467, 804, 1125], true).unwrap();
+    let luts: Vec<u16> = ours.scp_luts.unwrap().iter().flatten().copied().collect();
+    assert_eq!(luts, u16s(&format!("{dir}/scp_lut.u16")), "SCP LUTs");
+    assert_eq!(ours.shifts.len(), SH.len(), "frame count");
+    for (f, (got, want)) in ours.shifts.iter().zip(&SH).enumerate() {
+        assert_eq!(got, want, "frame {}", f + 1);
     }
 }
 

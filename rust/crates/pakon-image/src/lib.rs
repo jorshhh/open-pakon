@@ -8,12 +8,15 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod adjust;
+pub mod ansel;
 pub mod balance;
 pub mod ast;
 pub mod pfd;
 pub mod citras;
+pub mod cmm;
 pub mod colour;
 pub mod decode;
+pub mod dice;
 pub mod ebp;
 pub mod fallback;
 pub mod film;

@@ -2,7 +2,7 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-	<!-- Off: the app reads and writes folders the user picks, and the colour engine runs an emulator (JIT). -->
+	<!-- Off: the app reads and writes folders the user picks; allow-jit is needed by Flutter in debug/profile builds. -->
 	<key>com.apple.security.app-sandbox</key>
 	<false/>
 	<key>com.apple.security.cs.allow-jit</key>

@@ -5,7 +5,7 @@ import 'dart:io';
 import 'package:code_assets/code_assets.dart';
 import 'package:hooks/hooks.dart';
 
-const _crates = ['pakon-folder', 'pakon-roll', 'pakon-image', 'pakon-oem', 'pakon-proto'];
+const _crates = ['pakon-folder', 'pakon-roll', 'pakon-image', 'pakon-proto'];
 
 void main(List<String> args) async {
   await build(args, (input, output) async {
@@ -67,9 +67,9 @@ Future<Uri> _cargoMac(CodeConfig code, Uri native, Uri targetDir) async {
     final a => throw UnsupportedError('no Rust target for $a'),
   };
   final home = Platform.environment['HOME'] ?? '';
-  // Xcode starts builds with a short PATH: cargo and cmake (Unicorn is built from source) live here
+  // Xcode starts builds with a short PATH: cargo lives here
   final path = ['$home/.cargo/bin', '/opt/homebrew/bin', '/usr/local/bin', Platform.environment['PATH'] ?? ''].join(':');
-  // the hook's environment is stripped: bindgen (Unicorn's bindings) needs the SDK to find the C headers
+  // the hook's environment is stripped: C sources need the SDK to find the headers
   final sdk = await Process.run('xcrun', ['--sdk', 'macosx', '--show-sdk-path']);
   await _run(native, ['build', '--release', '--lib', '--target', target, '--target-dir', targetDir.toFilePath()], {
     'PATH': path,
@@ -79,7 +79,7 @@ Future<Uri> _cargoMac(CodeConfig code, Uri native, Uri targetDir) async {
   return targetDir.resolve('$target/release/libpakon_invert.dylib');
 }
 
-/// On Windows, with Visual Studio's C++ tools, CMake and LLVM (bindgen) installed: the MSVC target.
+/// On Windows, with Visual Studio's C++ tools installed: the MSVC target.
 Future<Uri> _cargoWindows(CodeConfig code, Uri native, Uri targetDir) async {
   final target = switch (code.targetArchitecture) {
     Architecture.x64 => 'x86_64-pc-windows-msvc',

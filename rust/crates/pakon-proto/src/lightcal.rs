@@ -23,9 +23,24 @@ pub fn blocks(ir: bool) -> usize {
     if ir { 4 } else { 3 }
 }
 
-/// Fully black pixels at the start of a block (Base 16; scaled with the line
-/// at Base 8 / 4).
-pub const BLACK_PX: usize = 20;
+/// Optically black pixels at the start of a block that are averaged for the
+/// black level and its drift, as `CalibrateLEDs` (`TLB.dll` `0x10020dc0`)
+/// takes them: 6 at Base 16 and 8, 3 dual-tap (Base 4). Light reaches the
+/// pixels from the 9th on, so a wider mean is not black.
+pub fn black_px(dual_tap: bool) -> usize {
+    if dual_tap { 3 } else { 6 }
+}
+
+/// The dark start of a block as [`find_origin`] looks for it (Base 16;
+/// scaled with the line at Base 8 / 4). It takes in the ramp behind the
+/// black pixels, which is still dim against the lit line: a window as narrow
+/// as [`black_px`] fits as well a few pixels late.
+pub const EDGE_PX: usize = 20;
+
+/// [`EDGE_PX`] for a scan line of `scan_px` pixels.
+pub fn edge_px(scan_px: usize) -> usize {
+    (EDGE_PX * scan_px + 1000) / 2000
+}
 
 pub const GAIN_START: i32 = 13;
 pub const GAIN_MAX: i32 = 0x3E;
@@ -63,11 +78,11 @@ pub const CLIPPED: u32 = 65500;
 
 /// Line origin (start of an RGB block, `0 <= origin < 4 * line_px`): the
 /// offset maximising, over the mean of up to 64 lines, the contrast between
-/// each block's first `black_px` pixels and the rest of that block (RGB block
+/// each block's first `edge_px` pixels and the rest of that block (RGB block
 /// plus IR block). `None` with fewer than 2 lines or contrast under
 /// `min_contrast` (no light to align on).
-pub fn find_origin(s: &[u16], line_px: usize, black_px: usize, min_contrast: f64) -> Option<usize> {
-    let (l_len, b) = (4 * line_px, black_px);
+pub fn find_origin(s: &[u16], line_px: usize, edge_px: usize, min_contrast: f64) -> Option<usize> {
+    let (l_len, b) = (4 * line_px, edge_px);
     let lines = s.len().checked_div(l_len).unwrap_or(0);
     if b == 0 || line_px < 6 * b || lines < 2 {
         return None;
@@ -131,10 +146,10 @@ pub fn marker_origin(s: &[u16], line_len: usize) -> Option<usize> {
 /// Line origin of a calibration read, IR on or off: the line marker when the
 /// read has one, else (IR on only) [`find_origin`]. The marker is exact; the
 /// contrast search lands early on a unit whose IR block has fewer than
-/// `black_px` black pixels (serial 1101).
-pub fn origin(s: &[u16], line_px: usize, black_px: usize, ir: bool, min_contrast: f64) -> Option<usize> {
+/// `edge_px` black pixels (serial 1101).
+pub fn origin(s: &[u16], line_px: usize, edge_px: usize, ir: bool, min_contrast: f64) -> Option<usize> {
     marker_origin(s, blocks(ir) * line_px).or_else(|| {
-        if ir { find_origin(s, line_px, black_px, min_contrast) } else { None }
+        if ir { find_origin(s, line_px, edge_px, min_contrast) } else { None }
     })
 }
 
@@ -303,7 +318,7 @@ pub fn smear(black_bright: f64, black_dark: f64, active_bright: f64, active_dark
         return 0;
     }
     let v = 65536.0 * (black_bright - black_dark) / den;
-    if (1.0..=699.0).contains(&v) { v as u32 } else { 0 }
+    if (1.0..700.0).contains(&v) { v as u32 } else { 0 }
 }
 
 /// Film types the scan supports. The discriminant is stored in the
