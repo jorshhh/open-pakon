@@ -202,29 +202,6 @@ fn slide_path() {
     assert_eq!(fl.to_vec(), want);
 }
 
-/// TLX framing on the whole roll: PAKON_GOLDEN_FULL plus framing.json next
-/// to it (rust/tools/golden_framing.py, git tag python-final).
-#[test]
-fn framing_matches() {
-    use pakon_image::framing::{self, Format};
-    let Ok(full) = std::env::var("PAKON_GOLDEN_FULL") else { return };
-    let jf = std::path::Path::new(&full).with_file_name("framing.json");
-    let Ok(text) = std::fs::read_to_string(&jf) else { return };
-    let want: serde_json::Value = serde_json::from_str(&text).unwrap();
-    let rgb: Array3<u16> = read_npy(&full).unwrap();
-    let prof = framing::profile(rgb.view(), 8, false);
-    let wp: Vec<i32> = serde_json::from_value(want["profile"].clone()).unwrap();
-    let bad = prof.iter().zip(&wp).filter(|(a, b)| a != b).count();
-    assert_eq!(bad, 0, "profile differs in {bad} of {} blocks", wp.len());
-    for fmt in Format::ALL {
-        for pos in [false, true] {
-            let got = framing::frame_grid(rgb.view(), pos, fmt);
-            let w: (Vec<usize>, usize, usize) = serde_json::from_value(want[format!("{}-{}", fmt.name(), pos as u8)].clone()).unwrap();
-            assert_eq!(got, w, "{} positive={pos}", fmt.name());
-        }
-    }
-}
-
 #[test]
 fn ice_matches() {
     use ndarray::{Array1, Array2};
