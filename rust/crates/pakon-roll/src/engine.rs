@@ -54,7 +54,7 @@ pub(crate) trait Engine: Sync {
     fn rpd_table(&self) -> &'static [u8];
 
     /// The NegMatrix to use when there is no EEPROM archive; None: the engine needs the unit's archive.
-    fn generic_neg_matrix(&self) -> Option<Matrix> {
+    fn generic_neg_matrix(&self, _env: &Env) -> Option<Matrix> {
         None
     }
 

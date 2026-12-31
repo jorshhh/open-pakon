@@ -40,12 +40,34 @@ pub fn pos_matrix_default() -> Matrix {
 
 /// PSI 2.4's generic 3x4 linear negative matrix (`_ClientColNegMat.txt`,
 /// scaled by 1/4 from 14-bit to 12-bit RPD density space, with the standard
-/// F-135 RPD baseline intercepts), used when no per-unit EEPROM archive is present.
+/// F-135 RPD baseline intercepts), used for non-Pakon scans (`pakon-invert`).
 pub fn psi24_neg_matrix_default() -> Matrix {
     [
         [1.11882 / 4.0, -0.10130 / 4.0, -0.01161 / 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 164.0],
         [-0.20096 / 4.0, 1.10082 / 4.0, 0.11698 / 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 435.0],
         [-0.11657 / 4.0, 0.04834 / 4.0, 1.08274 / 4.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 645.0],
+    ]
+}
+
+/// Colour-only fallback NegMatrix for base F-135 scans when neither the scan's
+/// sidecar nor any EEPROM archive provides one (from a real F-135 calibration;
+/// never used for hardware scanning).
+pub fn f135_neg_matrix_default() -> Matrix {
+    [
+        [0.2803681, 0.0022795878, 0.0016844571, 6.2e-9, -2.0422e-6, -1.7243e-6, 1.753e-7, -1.8427e-6, 4.0605e-6, 167.08084],
+        [0.0004374732, 0.28019708, -0.008858074, 5.347e-7, 2.0895e-6, 3.225e-7, -3.1028e-6, 9.688e-7, 1.5023e-6, 452.45984],
+        [-0.0001023436, 0.009467886, 0.26598567, -1.459e-7, 8.0159e-6, 7.0803e-6, -1.9757e-6, 2.2394e-6, -1.63929e-5, 671.26013],
+    ]
+}
+
+/// Colour-only fallback NegMatrix for F-135+ (and unknown-model Pakon) scans
+/// when neither the scan's sidecar nor any EEPROM archive provides one (from a
+/// real F-135+ calibration; never used for hardware scanning).
+pub fn f135plus_neg_matrix_default() -> Matrix {
+    [
+        [0.28399318, 0.0031218075, -5.89517e-5, -8.214e-7, -1.2905e-6, -8.129e-7, 3.529e-7, -1.5317e-6, 2.5787e-6, 157.58838],
+        [-0.000271444, 0.28346062, -0.0068691266, 1.0536e-6, 2.8493e-6, 3.857e-7, -3.4288e-6, 8.35e-8, 1.1019e-6, 411.46222],
+        [-0.0010650309, 0.009135676, 0.2803463, -1.697e-7, 8.5258e-6, 1.03759e-5, -8.027e-7, 6.216e-7, -2.11086e-5, 620.3005],
     ]
 }
 

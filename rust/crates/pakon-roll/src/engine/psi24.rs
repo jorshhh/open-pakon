@@ -35,8 +35,8 @@ impl Engine for Psi24 {
         pakon_image::RPD24_TABLE_U8
     }
 
-    fn generic_neg_matrix(&self) -> Option<Matrix> {
-        Some(colour::psi24_neg_matrix_default())
+    fn generic_neg_matrix(&self, env: &Env) -> Option<Matrix> {
+        Some(env.default_neg_matrix())
     }
 
     fn balance_on(&self, env: &Env) -> bool {

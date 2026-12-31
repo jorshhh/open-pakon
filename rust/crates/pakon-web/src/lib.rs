@@ -413,6 +413,7 @@ impl App {
         env.low_memory = env.low_memory || self.settings.low_memory();
         env.stand_in = choice.stands_in();
         env.unit_matrices = own;
+        env.scan_model = raw.and_then(pakon_roll::raw_model);
         env
     }
 

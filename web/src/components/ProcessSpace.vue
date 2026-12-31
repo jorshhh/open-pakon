@@ -28,7 +28,9 @@ const eepromMsg = computed(() => {
       ? `No calibration saved for scanner #${e.serial} — using another scanner's colours for now. Plug it in once to save it.`
       : `No calibration saved for scanner #${e.serial} — using generic colours for now. Plug it in once to save it.`;
   }
-  return "This scan doesn't say which scanner made it — using the most recent scanner's colours. Plug in the original scanner to match it.";
+  return e.archive
+    ? "This scan doesn't say which scanner made it — using the most recent scanner's colours. Plug in the original scanner to match it."
+    : 'No scanner calibration saved on this computer — using generic colours for now. Plug your scanner in once to read it.';
 });
 
 const pencil = '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/>';

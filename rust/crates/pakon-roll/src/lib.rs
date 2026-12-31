@@ -215,6 +215,9 @@ pub struct Env {
     /// ([`EepromChoice::stands_in`]): only its colour matrices are used, not
     /// its CCD flat field.
     pub stand_in: bool,
+    /// The scanner model the roll records (or implies from its scan duties, [`raw_model`]): selects
+    /// the F-135 vs F-135+ colour-only fallback NegMatrix when no archive or embedded matrix is present.
+    pub scan_model: Option<Model>,
     pub layout: Option<Layout>,
     pub no_flat: bool,
     pub sba: bool,
@@ -351,6 +354,30 @@ pub fn raw_serial(raw: &Path) -> Option<u64> {
     v.get("serial")?.as_u64().filter(|s| *s != 0)
 }
 
+/// The scanner model a raw records (or implies from its scan duties), from its
+/// sidecar's `flat` section. None for imports without flat-field metadata.
+pub fn raw_model(raw: &Path) -> Option<Model> {
+    let v = pakon_sidecar::get(raw, pakon_sidecar::Section::Flat)?;
+    if let Some(name) = v.get("model").and_then(|x| x.as_str()) {
+        return [Model::F135, Model::F135Plus].into_iter().find(|m| m.name() == name);
+    }
+    let flat = FlatJson {
+        line_px: 0,
+        px0: 0,
+        black_px: 0,
+        dark: Vec::new(),
+        bright: Vec::new(),
+        film: None,
+        duties: v.get("duties").and_then(|x| serde_json::from_value(x.clone()).ok()),
+        scan_duties: v.get("scan_duties").and_then(|x| serde_json::from_value(x.clone()).ok()),
+        row_samples: None,
+        ir_lane: v.get("ir_lane").and_then(|x| x.as_bool()),
+        base: v.get("base").and_then(|x| x.as_u64()).map(|b| b as u32),
+        model: None,
+    };
+    scanned_on(&flat)
+}
+
 /// A unit's colour matrices (EEPROM section A): what a roll's colour depends on in its archive.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UnitMatrices {
@@ -433,10 +460,10 @@ impl EepromChoice {
         }
     }
 
-    /// The roll's own unit's archive was not found, or the unit is not
-    /// known: it renders with another unit's matrix, or none.
+    /// The roll's own unit's archive was not found, or no archive is saved, or the unit is not
+    /// known: it renders with another unit's or a default colour matrix.
     pub fn is_missing(&self) -> bool {
-        matches!(self.why, EepromWhy::Missing(_) | EepromWhy::Unknown)
+        matches!(self.why, EepromWhy::Missing(_) | EepromWhy::Unknown | EepromWhy::None)
     }
 
     /// The scanner serial whose calibration is missing, when the scan recorded one.
@@ -533,6 +560,7 @@ impl Env {
             eeprom_dir,
             unit_matrices: None,
             stand_in: false,
+            scan_model: None,
             layout,
             no_flat: var("PAKON_FLAT").as_deref() == Some("0"),
             sba: var("PAKON_OEM_SBA").as_deref() != Some("0"),
@@ -621,6 +649,26 @@ impl Env {
         self.eeprom().map(|e| e.map(|e| UnitMatrices { neg: e.neg_matrix, pos: e.pos_matrix }))
     }
 
+    /// Colour-only fallback NegMatrix when neither the scan's sidecar nor any EEPROM archive
+    /// supplies one (never used for hardware scanning). Picks F-135 vs F-135+ when the scan's
+    /// model is known, else F-135+.
+    pub fn default_neg_matrix(&self) -> colour::Matrix {
+        match self.scan_model {
+            Some(Model::F135) => colour::f135_neg_matrix_default(),
+            Some(Model::F135Plus) | None => colour::f135plus_neg_matrix_default(),
+        }
+    }
+
+    /// The NegMatrix to pass to a registered colour engine (`EngineCtx::neg_matrix`): the scan's
+    /// recorded matrix, else (only when no EEPROM archive is present and the scan is known to be
+    /// from a base F-135) the F-135 fallback matrix; F-135+ / unknown leaves it `None` so engines
+    /// like Frontier use their own fitted reference matrix.
+    fn ext_neg_matrix(&self) -> Option<colour::Matrix> {
+        self.unit_matrices
+            .map(|u| u.neg)
+            .or_else(|| (self.eeprom_dir.is_none() && self.scan_model == Some(Model::F135)).then(colour::f135_neg_matrix_default))
+    }
+
     pub fn oem_path_for(&self, engine: ColorEngine) -> Option<Oem> {
         let engine = engine.engine();
         if !self.profiles().join(engine.rpd_profile()).is_file() {
@@ -628,13 +676,11 @@ impl Env {
         }
         let negmat = match self.matrices() {
             Some(m) => m.ok()?.neg,
-            None if self.generic_matrix => engine.generic_neg_matrix().unwrap_or_else(colour::psi24_neg_matrix_default),
+            None if self.generic_matrix => colour::psi24_neg_matrix_default(),
             None => {
-                let m = engine.generic_neg_matrix()?;
-                // The generic matrix has different G/B cross terms from a real F135+ and moves
-                // blue-sky frames by 20-40 levels. Say so, once.
+                let m = engine.generic_neg_matrix(self)?;
                 static WARN: std::sync::Once = std::sync::Once::new();
-                WARN.call_once(|| eprintln!("WARNING: no scanner EEPROM archive (backups/eeprom or PAKON_EEPROM_DIR): using the generic _ClientColNegMat.txt matrix; colours will differ from the unit's own"));
+                WARN.call_once(|| eprintln!("WARNING: no scanner calibration archive found: using default Pakon colour matrix; colours will differ slightly from your unit's own"));
                 m
             }
         };
@@ -648,7 +694,7 @@ impl Env {
         self.profiles().join(engine.rpd_profile()).is_file()
             && match self.matrices() {
                 Some(m) => m.is_ok(),
-                None => self.generic_matrix || engine.generic_neg_matrix().is_some(),
+                None => self.generic_matrix || engine.generic_neg_matrix(self).is_some(),
             }
     }
 
@@ -1724,7 +1770,7 @@ impl ExtKey {
             id: id.clone(),
             film: req.film,
             eeprom_dir: env.eeprom_dir.clone(),
-            neg_matrix: env.unit_matrices.map(|u| u.neg),
+            neg_matrix: env.ext_neg_matrix(),
             roll_centres: req.roll_centres.clone(),
             frame_w: req.frame_w,
             leader: req.leader,
@@ -1961,7 +2007,7 @@ impl Renderer {
                     .collect();
                 let ctx = engine::EngineCtx {
                     eeprom_dir: env.eeprom_dir.clone(),
-                    neg_matrix: env.unit_matrices.map(|u| u.neg),
+                    neg_matrix: env.ext_neg_matrix(),
                     leader: req.leader.map(|b| b.map(f64::from)),
                     duty_ratio: req.duty_ratio.map(|r| r.map(f64::from)),
                     progress,
@@ -3098,14 +3144,44 @@ mod tests {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let mut env = Env::from_env(&repo, None);
         env.eeprom_dir = None;
-        assert!(!env.adjustable(ColorEngine::Psi3) && env.oem_path_for(ColorEngine::Psi3).is_none());
-        assert!(env.adjustable(ColorEngine::Psi24) && env.oem_path_for(ColorEngine::Psi24).is_some());
+        // Without an archive, both PSI 3 and PSI 2.4 fall back to the per-model Pakon default matrix (F-135+ by default).
+        for e in ColorEngine::ALL {
+            assert!(env.adjustable(e), "{e:?}");
+            assert_eq!(env.oem_path_for(e).unwrap().negmat, colour::f135plus_neg_matrix_default(), "{e:?}");
+        }
+        // When the scan is known to be from a base F-135, the F-135 default matrix is chosen.
+        env.scan_model = Some(Model::F135);
+        for e in ColorEngine::ALL {
+            assert_eq!(env.oem_path_for(e).unwrap().negmat, colour::f135_neg_matrix_default(), "{e:?}");
+        }
+        assert_eq!(env.ext_neg_matrix(), Some(colour::f135_neg_matrix_default()));
+        // pakon-invert (generic_matrix = true) keeps Kodak's linear matrix for non-Pakon scans.
+        env.generic_matrix = true;
+        assert_eq!(env.oem_path_for(ColorEngine::Psi3).unwrap().negmat, colour::psi24_neg_matrix_default());
+        env.generic_matrix = false;
+        // A broken / empty explicit archive directory still refuses rather than silently ignoring it.
         let dir = std::env::temp_dir().join(format!("pakon-roll-no-archive-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         env.eeprom_dir = Some(dir.clone());
         for e in ColorEngine::ALL {
             assert!(!env.adjustable(e) && env.oem_path_for(e).is_none(), "{e:?}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn raw_model_reads_model_or_duties() {
+        let dir = std::env::temp_dir().join(format!("pakon-roll-raw-model-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let raw = dir.join("scan.raw");
+        assert_eq!(raw_model(&raw), None);
+        pakon_sidecar::set(&raw, pakon_sidecar::Section::Flat, serde_json::json!({"model": "F-135"})).unwrap();
+        assert_eq!(raw_model(&raw), Some(Model::F135));
+        pakon_sidecar::set(&raw, pakon_sidecar::Section::Flat, serde_json::json!({"model": "F-135+"})).unwrap();
+        assert_eq!(raw_model(&raw), Some(Model::F135Plus));
+        // Older scan without model: inferred from base F-135 scan duties
+        pakon_sidecar::set(&raw, pakon_sidecar::Section::Flat, serde_json::json!({"base": 16, "ir_lane": true, "scan_duties": [1648, 1643, 1572, 1476]})).unwrap();
+        assert_eq!(raw_model(&raw), Some(Model::F135));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
