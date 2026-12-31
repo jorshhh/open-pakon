@@ -5,8 +5,8 @@
 //!
 //! - The op (`FUN_100aa3c0`) splits each pixel (`FUN_100aac50`) into a neutral
 //!   `n = ((R + G + B) * 0x5555 + 0x8000) >> 16` and two colour differences (`2G - R - B` over 4,
-//!   `R - B` over 2, rounded away from 0), runs the pedestal filter on the neutral (`FUN_10161ed0`),
-//!   sets the neutral to `lut[pedestal] + texture`, and goes back to R, G, B (`FUN_100aa980`),
+//!   `B - R` over 2, rounded to the nearest, except that a whole number under 0 goes down by 1),
+//!   runs the pedestal filter on the neutral (`FUN_10161ed0`), sets the neutral to `lut[pedestal] + texture`, and goes back to R, G, B (`FUN_100aa980`),
 //!   each clamped to 0..4095.
 //! - Pyramid (`FUN_1024ea10`): per level a 2x2 block mean to `(n + 1) / 2 + 1` (`FUN_10297300`,
 //!   the blocks offset by one pixel), the detail is the level minus its 9-3-3-1 expansion
@@ -18,7 +18,9 @@
 //!   the control (`FUN_102963e0`); the fine levels scale their detail by `128 - control`
 //!   (`FUN_10296760`), so noise in flat areas is dropped from the pedestal (and kept in the texture).
 //!
-//! Settings: `pfd-CN-35-default.dpi` (`pfd.map`, source type 1), validated by `FUN_10127dd0`.
+//! Settings: `pfd-CN-35-default.dpi` (`pfd.map`, source type 1). The op has `FUN_10127dd0` fit them
+//! to the picture's size (fewer levels for a small one), but on a copy that it drops: the filter
+//! always runs all 8 levels. Checked on the real DLL's 72 Premium pictures (`tests/psi3_real.rs`).
 
 use rayon::prelude::*;
 
@@ -150,9 +152,9 @@ fn add(a: &mut Plane, b: &Plane) {
 #[inline]
 fn mirror(i: isize, n: usize) -> usize {
     if i < 0 {
-        (-1 - i) as usize
+        ((-1 - i) as usize).min(n - 1)
     } else if i as usize >= n {
-        2 * n - 1 - i as usize
+        (2 * n - 1).saturating_sub(i as usize)
     } else {
         i as usize
     }
@@ -163,61 +165,55 @@ fn kernel_size(sigma: f64) -> usize {
     (1 - 2 * (sigma * -3.0) as i32).max(1) as usize
 }
 
-/// Index reflected at the edges without repeating them: -1 -> 1, n -> n - 2.
+/// Index reflected at the edges without repeating them: -1 -> 1, n -> n - 2. Under three pixels, where that
+/// leads out at the other end, it stops there.
 #[inline]
 fn reflect(i: isize, n: usize) -> usize {
     if i < 0 {
-        (-i) as usize
+        ((-i) as usize).min(n - 1)
     } else if i as usize >= n {
-        2 * n - 2 - i as usize
+        (2 * n - 2).saturating_sub(i as usize)
     } else {
         i as usize
     }
 }
 
-/// The separable Gaussian (`FUN_102b4cb0`, kernel `FUN_10296a00`): edges reflected, the vertical
-/// pass first, rounded after each pass.
-#[doc(hidden)]
-pub fn blur(p: &Plane, sigma: f64) -> Plane {
+/// The blur's weights are whole numbers over `1 << BLUR_SHIFT`.
+const BLUR_SHIFT: u32 = 14;
+
+/// The Gaussian of `sigma` in whole numbers. At PFD's own sigma, 0.9, the rounded weights add up to
+/// exactly 1; the DLL's correction for a sigma where they do not (0.7: 16385) is not ported.
+fn blur_weights(sigma: f64) -> Vec<i32> {
     let k = kernel_size(sigma);
-    let r = (k / 2) as isize;
-    let mut t: Vec<f64> = (0..k).map(|i| (-((i as isize - r).pow(2) as f64) / (2.0 * sigma * sigma)).exp()).collect();
+    let r = (k / 2) as i32;
+    let t: Vec<f64> = (0..k as i32).map(|i| (-((i - r).pow(2) as f64) / (2.0 * sigma * sigma)).exp()).collect();
     let s: f64 = t.iter().sum();
-    t.iter_mut().for_each(|v| *v /= s);
+    t.iter().map(|v| (v / s * f64::from(1 << BLUR_SHIFT)).round() as i32).collect()
+}
+
+/// The Gaussian blur (`FUN_102b4cb0`): columns, then rows, each a sum of whole numbers
+/// (`0x10164f30`, `0x10164f90`), rounded and shifted back.
+pub fn blur(p: &Plane, sigma: f64) -> Plane {
+    let t = blur_weights(sigma);
+    let r = (t.len() / 2) as isize;
+    let round = |s: i32| (s + (1 << (BLUR_SHIFT - 1))) >> BLUR_SHIFT;
     let (w, h) = (p.w, p.h);
     let mut tmp = vec![0i32; w * h];
     tmp.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, v) in row.iter_mut().enumerate() {
-            let s: f64 = t.iter().enumerate().map(|(i, k)| k * p.at(x, reflect(y as isize + i as isize - r, h)) as f64).sum();
-            *v = s.round() as i32;
+            *v = round(t.iter().enumerate().map(|(i, k)| k * p.at(x, reflect(y as isize + i as isize - r, h))).sum());
         }
     });
     let mut o = Plane::new(w, h);
     o.d.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
         for (x, v) in row.iter_mut().enumerate() {
-            let s: f64 = t.iter().enumerate().map(|(i, k)| k * tmp[y * w + reflect(x as isize + i as isize - r, w)] as f64).sum();
-            *v = s.round() as i16;
+            *v = round(t.iter().enumerate().map(|(i, k)| k * tmp[y * w + reflect(x as isize + i as isize - r, w)]).sum()) as i16;
         }
     });
     o
 }
 
 impl Pfd {
-    /// The level count for a picture whose smaller side is `min_dim` (`FUN_10127dd0`): halve while
-    /// at least the Gaussian's width, at most `n_levels`.
-    pub fn levels(&self, min_dim: usize) -> usize {
-        let k = kernel_size(self.pedestal_sigma);
-        let (mut l, mut d) = (1, min_dim);
-        loop {
-            d /= 2;
-            if d < k {
-                break;
-            }
-            l += 1;
-        }
-        l.min(self.n_levels)
-    }
-
     /// The first level whose detail is filtered (below it the base is): `nLevels - passes - 1`,
     /// kept when the level count drops (`FUN_10127dd0` / `FUN_1024d8b0`).
     fn base_start(&self, levels: usize) -> usize {
@@ -303,7 +299,7 @@ impl Pfd {
 
     /// The pedestal of a 12-bit neutral (`FUN_10161ed0` up to the texture), clamped to 0..4095.
     pub fn pedestal(&self, n: &Plane) -> Plane {
-        let levels = self.levels(n.w.min(n.h));
+        let levels = self.n_levels;
         if levels < 2 {
             return n.clone();
         }
@@ -407,7 +403,7 @@ fn neutral(r: i32, g: i32, b: i32) -> i32 {
 #[inline]
 fn colour(r: i32, g: i32, b: i32) -> (i32, i32) {
     let x = 2 * g - r - b;
-    let y = r - b;
+    let y = b - r;
     (if x < 0 { (x - 2) >> 2 } else { (x + 2) >> 2 }, if y < 0 { (y - 1) >> 1 } else { (y + 1) >> 1 })
 }
 
@@ -415,9 +411,9 @@ fn colour(r: i32, g: i32, b: i32) -> (i32, i32) {
 #[inline]
 fn inverse(n: i32, c1: i32, c2: i32) -> [i32; 3] {
     let t = if c1 < 0 { c1 * 0x15554 - 0x8000 } else { c1 * 0x15554 + 0x8000 };
-    let r = n - (t >> 17) + c2;
+    let r = n - (t >> 17) - c2;
     let g = n + (t >> 16);
-    let b = n - (t >> 17) - c2;
+    let b = n - (t >> 17) + c2;
     [r, g, b].map(|v| v.clamp(0, 4095))
 }
 
@@ -440,10 +436,20 @@ mod tests {
     fn pyramid_levels_and_thresholds() {
         let p = Pfd::default();
         assert_eq!(kernel_size(0.9), 5);
-        assert_eq!(p.levels(2000), 8);
-        assert_eq!(p.levels(100), 5);
+        assert_eq!(blur_weights(0.9), vec![617, 3931, 7288, 3931, 617]); // read from the running DLL
         assert_eq!(p.base_start(8), 6);
         assert_eq!(p.thresholds(8, 6), vec![65, 65, 59, 52, 45, 39, 82]);
+    }
+
+    /// Too small for the pyramid, but no panic: an even picture stays as it is.
+    #[test]
+    fn tiny_pictures() {
+        for (w, h) in [(1, 1), (1, 100), (2, 2), (2, 100), (100, 2), (3, 1), (3, 3), (4, 2)] {
+            let even = ramp(w, h, |_, _| 1500);
+            assert_eq!(Pfd::default().pedestal(&even), even, "{w} x {h}");
+            let p = Pfd::default().pedestal(&ramp(w, h, |x, y| 1000 + 37 * ((x + y) % 9) as i32));
+            assert_eq!((p.w, p.h), (w, h));
+        }
     }
 
     #[test]
@@ -459,16 +465,20 @@ mod tests {
         }
     }
 
+    // The two tests below use pictures large enough that the coarsest of the 8 levels is still far
+    // finer than the picture. (On a small one the DLL's pedestal drifts from a ramp, and ours with it:
+    // `pakon-oem`'s `rust_pedestal_matches_the_dll`.)
     #[test]
     fn flat_and_smooth_pictures_pass_through() {
         let p = Pfd::default();
         let flat = ramp(160, 120, |_, _| 1500);
         assert_eq!(p.pedestal(&flat), flat);
         // A gentle ramp keeps its shape away from the borders (the pyramid's blocks are uneven there).
-        let r = ramp(160, 120, |x, y| 1000 + 5 * x as i32 + 3 * y as i32);
+        let (w, h) = (1280, 960);
+        let r = ramp(w, h, |x, y| 1000 + x as i32 + y as i32);
         let ped = p.pedestal(&r);
         let worst = (0..r.d.len())
-            .filter(|i| (32..128).contains(&(i % 160)) && (32..88).contains(&(i / 160)))
+            .filter(|i| (256..1024).contains(&(i % w)) && (256..704).contains(&(i / w)))
             .map(|i| (ped.d[i] - r.d[i]).abs())
             .max()
             .unwrap();
@@ -478,14 +488,16 @@ mod tests {
     #[test]
     fn noise_goes_to_the_texture_and_edges_stay() {
         let p = Pfd::default();
-        // A step at x = 80 with +-20 checkerboard noise.
-        let img = ramp(160, 120, |x, y| if x < 80 { 1000 } else { 2500 } + if (x + y) % 2 == 0 { 20 } else { -20 });
+        // A step at x = 640 with +-20 checkerboard noise.
+        let (w, h) = (1280, 960);
+        let img = ramp(w, h, |x, y| if x < 640 { 1000 } else { 2500 } + if (x + y) % 2 == 0 { 20 } else { -20 });
         let ped = p.pedestal(&img);
+        let row = &ped.d[480 * w..481 * w];
         // Flat areas: the pedestal near the clean level.
-        assert!((ped.d[60 * 160 + 30] as i32 - 1000).abs() <= 6, "left {}", ped.d[60 * 160 + 30]);
-        assert!((ped.d[60 * 160 + 130] as i32 - 2500).abs() <= 6, "right {}", ped.d[60 * 160 + 130]);
+        assert!((row[240] as i32 - 1000).abs() <= 6, "left {}", row[240]);
+        assert!((row[1040] as i32 - 2500).abs() <= 6, "right {}", row[1040]);
         // The edge stays sharp: two pixels either side keep their levels.
-        assert!((ped.d[60 * 160 + 77] as i32) < 1100 && (ped.d[60 * 160 + 82] as i32) > 2400, "edge {:?}", &ped.d[60 * 160 + 76..60 * 160 + 84]);
+        assert!((row[637] as i32) < 1100 && (row[642] as i32) > 2400, "edge {:?}", &row[636..644]);
     }
 
     #[test]

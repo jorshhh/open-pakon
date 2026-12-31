@@ -4,7 +4,7 @@
 //! balances, renders and writes each frame.
 //!
 //! The environment switches are the Python app's: PAKON_LINEWIDTH /
-//! PAKON_IR_LANE, PAKON_FLAT, PAKON_EEPROM_DIR / PAKON_DATA, PAKON_OEM_SBA, PAKON_OEM_FLESH, PAKON_OEM_NRA, PAKON_OEM_CITRAS, PAKON_OEM_DRA, PAKON_OEM_CONTRAST,
+//! PAKON_IR_LANE, PAKON_FLAT, PAKON_EEPROM_DIR / PAKON_DATA, PAKON_OEM_SBA, PAKON_OEM_FLESH, PAKON_OEM_NRA, PAKON_OEM_FUGC, PAKON_OEM_CITRAS, PAKON_OEM_DRA, PAKON_OEM_CONTRAST,
 //! PAKON_SBA_DMIN, PAKON_OEM_DICE, PAKON_OEM_IR_CROSSTALK, PAKON_EXPORT_THREADS, PAKON_ENGINE
 //! ([`Env::from_env`]).
 
@@ -15,7 +15,8 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 use ndarray::{s, Array2, Array3, ArrayView2, ArrayView3, Axis};
 use ndarray_npy::{ViewNpyExt, WriteNpyExt};
 use pakon_image::ansel::dpi::read_dpi;
-use pakon_image::ansel::{cna, contrast, dra, flesh, kcdfs, picture, sba, scp};
+use pakon_image::ansel::sba::FrameBalance;
+use pakon_image::ansel::{cna, contrast, dra, flesh, fugc, kcdfs, picture, sba, scp};
 use pakon_image::colour::{self, Adjust, Balance, Matrix, Table, Tone, EXTRA};
 use pakon_image::decode::Layout;
 use pakon_image::film::{Film, ProdTable};
@@ -205,6 +206,9 @@ pub struct Env {
     pub dra: bool,
     /// ContrastAdjust's slope limits after DRA, as Premium Color Path does (on, `PAKON_OEM_CONTRAST=0` turns it off).
     pub contrast_adjust: bool,
+    /// The OEM FUGC curve after the scene balance, darkening the thin end of the negative (PSI 3; on,
+    /// `PAKON_OEM_FUGC=0` turns it off).
+    pub fugc: bool,
     /// The OEM lens falloff after the scene balance (PSI 3; on, `PAKON_OEM_FALLOFF=0` turns it off).
     pub falloff: bool,
     /// The OEM flesh (skin) exposure correction added to the scene balance (PSI 3; on,
@@ -245,7 +249,7 @@ pub(crate) fn lens_falloff(env: &Env) -> Option<colour::Falloff> {
         let get = |k: &str| -> Result<f32, String> {
             d.get(k).and_then(|v| v.first()).ok_or(format!("{k} missing"))?.parse::<f32>().map_err(|e| format!("{k}: {e}"))
         };
-        Ok(colour::Falloff { scale: get("scale")?, max: get("max")?, stops: get("stops")? })
+        Ok(colour::Falloff { scale: get("scale")?, max: get("max")?, stops: get("stops")?, levels: [get("exposure_min")?, get("exposure_max")?] })
     };
     match read() {
         Ok(f) => Some(f),
@@ -257,12 +261,28 @@ pub(crate) fn lens_falloff(env: &Env) -> Option<colour::Falloff> {
     }
 }
 
-/// The OEM NRA noise reduction (PSI 3), unless `PAKON_OEM_NRA=0` or its noise table is missing.
-pub(crate) fn noise_reduction(env: &Env) -> Option<pakon_image::nra::Nra> {
+/// The OEM FUGC stage (PSI 3), unless `PAKON_OEM_FUGC=0` or its files are missing.
+pub(crate) fn film_curve(env: &Env) -> Option<fugc::Fugc> {
+    if !env.fugc {
+        return None;
+    }
+    match fugc::Fugc::read(&fugc::fugc_dir(&env.repo)) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| eprintln!("WARNING: OEM FUGC off ({e})"));
+            None
+        }
+    }
+}
+
+/// The OEM NRA noise reduction (PSI 3) for film of speed `iso` (0: not known), unless `PAKON_OEM_NRA=0` or its
+/// noise table is missing.
+pub(crate) fn noise_reduction(env: &Env, iso: u32) -> Option<pakon_image::nra::Nra> {
     if !env.nra {
         return None;
     }
-    match pakon_image::nra::Nra::load(&env.repo.join("oem/ansel")) {
+    match pakon_image::nra::Nra::load(&env.repo.join("oem/ansel"), iso) {
         Ok(n) => Some(n),
         Err(e) => {
             static WARN: std::sync::Once = std::sync::Once::new();
@@ -538,6 +558,7 @@ impl Env {
             pfd: var("PAKON_OEM_PFD").as_deref() != Some("0"),
             dra: var("PAKON_OEM_DRA").as_deref() != Some("0"),
             contrast_adjust: var("PAKON_OEM_CONTRAST").as_deref() != Some("0"),
+            fugc: var("PAKON_OEM_FUGC").as_deref() != Some("0"),
             falloff: var("PAKON_OEM_FALLOFF").as_deref() != Some("0"),
             flesh: var("PAKON_OEM_FLESH").as_deref() != Some("0"),
             nra: var("PAKON_OEM_NRA").as_deref() != Some("0"),
@@ -808,30 +829,14 @@ fn sba_inputs(env: &Env, raw: &Path, leader: Option<[f64; 3]>, oem: Option<&Oem>
 /// The OEM scene balance of a set of frames: the per-frame RPD shifts, the roll's SCP LUTs and the
 /// per-frame CNA tone scales, when those stages ran.
 pub(crate) struct OemBalance {
+    /// With the skin's part in.
     pub shifts: Vec<[f32; 3]>,
+    /// Each frame's film base and exposure level, for FUGC and the lens falloff.
+    pub frames: Vec<FrameBalance>,
     pub scp: Option<scp::ScpLuts>,
     pub tones: Option<Vec<Box<[f32; 4096]>>>,
     /// Per-frame AutoTone aggressiveness (1 low, 2 high) with the tones.
     pub aggr: Option<Vec<u8>>,
-}
-
-/// ToneHelper's aggressiveness for a picture under `AllOnTree1` (`toneHelper-default.dpi`, the
-/// CN-Enhanced path): the root splits the luma standard deviation at 1.0, and every picture above
-/// it lands on class 4, high (2). Below it (a blank frame) the tree ends in class 2 or 3; we take
-/// the flat branch, class 2, low (1) [INF: the luma is CNA's neutral histogram].
-fn tone_helper_aggr(lum: &[u32]) -> u8 {
-    let (mut n, mut s, mut s2) = (0f64, 0f64, 0f64);
-    for (i, &c) in lum.iter().enumerate() {
-        let (c, x) = (c as f64, i as f64);
-        n += c;
-        s += c * x;
-        s2 += c * x * x;
-    }
-    if n < 2.0 {
-        return 1;
-    }
-    let var = (s2 - s * s / n) / (n - 1.0);
-    if var.max(0.0).sqrt() > 1.0 { 2 } else { 1 }
 }
 
 /// Compute analysis images for `crops` and optional `roll` in parallel, deduplicating identical
@@ -908,11 +913,11 @@ fn whole(shifts: &[f32; 3]) -> [i16; 3] {
 
 /// Flesh: one exposure shift per frame from its skin, to add to the balance (PSI 3's
 /// analyzePostBalance adds it to the SBA shifts before anything reads them).
-fn flesh_shifts(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]]) -> Result<Vec<[i16; 3]>, String> {
+fn flesh_shifts(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]], frames: &[FrameBalance]) -> Result<Vec<[i16; 3]>, String> {
     use rayon::prelude::*;
     let f = flesh::Flesh::read(&flesh::flesh_dir(&env.repo))?;
     let out: Vec<[i16; 3]> =
-        mapped_imgs.par_iter().zip(shifts).map(|(img, s)| Ok(f.analyze(img.view(), whole(s))?.shift)).collect::<Result<_, String>>()?;
+        mapped_imgs.par_iter().zip(shifts).zip(frames).map(|((img, s), b)| Ok(f.analyze(img.view(), whole(s), b.exposure)?.shift)).collect::<Result<_, String>>()?;
     let found: Vec<String> = out.iter().enumerate().filter(|(_, s)| **s != [0; 3]).map(|(i, s)| format!("{}: {}", i + 1, s[1])).collect();
     eprintln!("OEM flesh: {} of {} frames shifted ({})", found.len(), mapped_imgs.len(), found.join(", "));
     Ok(out)
@@ -922,7 +927,10 @@ fn flesh_shifts(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]]) -> 
 /// histograms, then held by ContrastAdjust to the aggressiveness level's slope limits. Returns the
 /// tone scales and each frame's aggressiveness (1 low, 2 high). DRA or ContrastAdjust without its
 /// parameters is left out for every frame.
-fn auto_tone(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]]) -> Result<(Vec<Box<[f32; 4096]>>, Vec<u8>), String> {
+///
+/// CNA measures the picture as the render will have it, less the noise reduction: balance, FUGC and lens falloff
+/// in ([`fugc::analysis_picture`]).
+fn auto_tone(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]], frames: &[FrameBalance]) -> Result<(Vec<Box<[f32; 4096]>>, Vec<u8>), String> {
     use rayon::prelude::*;
     let cna = cna::Cna::from_dpi(&read_dpi(&cna::cna_dpi(&env.repo))?)?;
     let off = |stage: &str, e: String| eprintln!("WARNING: OEM {stage} off ({e})");
@@ -938,23 +946,25 @@ fn auto_tone(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]]) -> Res
         range: Option<(i16, i16)>,
         held: bool,
     }
-    let one = |img: &Array3<i16>, s: &[f32; 3]| -> Result<Tone, String> {
-        let c = cna.analyze(img.view(), whole(s))?;
-        // resolveContrastAggressiveNess: ToneHelper's level, capped low by CNA's ELMO test
-        // (userContrast is never set by Pakon, so 0: the tree decides).
-        let aggr = if c.elmo { 1 } else { tone_helper_aggr(&c.lum[..4096]) };
+    let (curve, falloff) = (film_curve(env), lens_falloff(env));
+    let one = |img: &Array3<i16>, s: &[f32; 3], f: &FrameBalance| -> Result<Tone, String> {
+        let curves = curve.as_ref().map(|k| k.curves(f.dmin, whole(s)));
+        let field = falloff.filter(|l| l.runs_at(f.exposure)).map(|l| l.field(img.dim().1, img.dim().0));
+        let fall = |x: usize, y: usize| field.as_ref().map_or(0, |l| l.analysis_at(x, y) as i32);
+        let c = cna.analyze(fugc::analysis_picture(img.view(), whole(s), curves.as_deref(), fall).view(), [0; 3])?;
         let (mut lut, mut range, mut held) = (c.lut, None, false);
         if let Some(d) = &dra {
             let (l, r) = d.lut(&c.lum, &c.edge, &lut);
             (lut, range) = (l, Some(r));
         }
+        let aggr = contrast::aggressiveness(&c.lum[..4096], &c.edge[..4096], &lut, c.elmo);
         if let Some(k) = &contrast {
             let (l, hit) = k.constrain(&lut, 0, aggr as u32);
             (lut, held) = (l, hit.iter().any(|&x| x));
         }
         Ok(Tone { lut: Box::new(lut.map(|v| v as f32)), aggr, range, held })
     };
-    let tones: Vec<Tone> = mapped_imgs.par_iter().zip(shifts).map(|(img, s)| one(img, s)).collect::<Result<_, String>>()?;
+    let tones: Vec<Tone> = mapped_imgs.par_iter().zip(shifts).zip(frames).map(|((img, s), f)| one(img, s, f)).collect::<Result<_, String>>()?;
 
     let ranges: Vec<String> = tones.iter().filter_map(|t| t.range).map(|r| format!("{r:?}")).collect();
     if !ranges.is_empty() {
@@ -1033,7 +1043,7 @@ pub fn oem_strip(
             Balance { gain: [1.0; 3], offset: sum.map(|v| v / s.len() as f32) }
         }
     };
-    let out = colour::render_oem_scp(small, &o.negmat, &o.lut, &o.table, scp.as_deref(), Some(&b), None, None, None, None, grey);
+    let out = colour::render_stages(small, &o.negmat, &o.lut, &o.table, &colour::Stages { scp_luts: scp.as_deref(), bal: Some(&b), ..Default::default() }, None, grey);
     (out, bal)
 }
 
@@ -1043,16 +1053,12 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
         return None;
     }
     let dir = sba::sba_dir(&env.repo);
-    let scp = if env.scp {
-        match scp::ScpParams::read(&scp::scp_dpi(&dir)) {
-            Ok(p) => Some(p),
-            Err(e) => {
-                eprintln!("OEM SCP stage off: {e}");
-                None
-            }
+    let scp = match scp::ScpParams::read(&scp::scp_dpi(&dir)) {
+        Ok(p) => Some(scp::ScpParams { use_scp: p.use_scp && env.scp, ..p }),
+        Err(e) => {
+            eprintln!("OEM SCP stage off: {e}");
+            None
         }
-    } else {
-        None
     };
     let run = || -> Result<OemBalance, String> {
         let (imgs, roll) = analysis_images_dedup(crops, roll, |c| picture::analysis_image(c, &oem.negmat, &oem.lut));
@@ -1060,7 +1066,8 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
             Some(d) => d.to_string(),
             None => sba::dpi_for(&dir, None, None, sba::SOURCE_NEGATIVE_35)?,
         };
-        let (mut shifts, scp) = sba::roll_balance(&dir, &imgs, &dpi, roll.as_deref(), dmin, scp.as_ref())?;
+        let (frames, scp) = sba::roll_balance(&dir, &imgs, &dpi, roll.as_deref(), dmin, scp.as_ref())?;
+        let mut shifts: Vec<[f32; 3]> = frames.iter().map(|f| f.shift.map(f32::from)).collect();
         // The analysis images as the balance saw them (after the SCP LUTs), mapped once for Flesh & AutoTone.
         let mapped_storage: Option<Vec<Array3<i16>>> = if env.flesh || env.cna {
             scp.as_ref().map(|l| {
@@ -1072,13 +1079,13 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
         };
         let mapped_imgs: &[Array3<i16>] = mapped_storage.as_deref().unwrap_or(&imgs);
         if env.flesh {
-            match flesh_shifts(env, mapped_imgs, &shifts) {
+            match flesh_shifts(env, mapped_imgs, &shifts, &frames) {
                 Ok(f) => shifts.iter_mut().zip(f).for_each(|(s, d)| s.iter_mut().zip(d).for_each(|(v, d)| *v += d as f32)),
                 Err(e) => eprintln!("WARNING: OEM flesh off ({e})"),
             }
         }
         let (tones, aggr) = if env.cna {
-            match auto_tone(env, mapped_imgs, &shifts) {
+            match auto_tone(env, mapped_imgs, &shifts, &frames) {
                 Ok((t, a)) => (Some(t), Some(a)),
                 Err(e) => {
                     eprintln!("WARNING: OEM CNA off ({e})");
@@ -1088,7 +1095,7 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
         } else {
             (None, None)
         };
-        Ok(OemBalance { shifts, scp, tones, aggr })
+        Ok(OemBalance { shifts, frames, scp, tones, aggr })
     };
     match run() {
         Ok(s) => {
@@ -1668,6 +1675,10 @@ struct Renderer {
     citras: bool,
     /// High-aggressiveness frames through PFD ([`Env::pfd`]).
     pfd: bool,
+    /// Each frame's film base and exposure level ([`engine::SceneBalance::frames`]).
+    frames: Option<Vec<FrameBalance>>,
+    /// The engine's film curve ([`engine::Engine::fugc`]).
+    fugc: Option<fugc::Fugc>,
     /// The engine's lens falloff ([`engine::Engine::falloff`]).
     falloff: Option<colour::Falloff>,
     /// The engine's noise reduction ([`engine::Engine::nra`]).
@@ -1834,13 +1845,15 @@ fn cached_epoch<K: std::hash::Hash + Eq + Copy, V: Clone, E>(
 
 impl Renderer {
     /// `crops`: the frames to render; the scene balance weighs them against
-    /// `roll` (the prescan's frames). `reused_ext`, when given, skips opening
+    /// `roll` (the prescan's frames). `oem`: the engine's colour path
+    /// ([`Env::oem_path_for`]). `reused_ext`, when given, skips opening
     /// a fresh registered engine (used when exporting from Adjust).
     fn new(
         env: &Env,
         req: &ExportRequest,
         crops: &[ArrayView3<u16>],
         roll: Option<&[ArrayView3<u16>]>,
+        oem: Option<Oem>,
         reused_ext: Option<SharedExt>,
         progress: Option<Progress>,
     ) -> Result<Renderer, String> {
@@ -1876,7 +1889,6 @@ impl Renderer {
             }
             _ => None,
         };
-        let oem = env.oem_path_for(req.color_engine);
         let mut balance = engine::SceneBalance::default();
         if slide.is_none() && ext.is_none() {
             if oem.is_some() && engine.balance_on(env) {
@@ -1886,10 +1898,11 @@ impl Renderer {
             let roll_inner: Option<Vec<ArrayView3<u16>>> = roll.map(|r| r.iter().map(|c| measured(c.view(), req.measure_inset)).collect());
             balance = engine.balance(env, req, &inner, oem.as_ref(), roll_inner.as_deref());
         }
-        let engine::SceneBalance { shifts, scp_luts, tones, aggr } = balance;
+        let engine::SceneBalance { shifts, frames, scp_luts, tones, aggr } = balance;
         let roll_colour = req.colour_lock.or_else(|| shifts.as_ref().and_then(|s| mean_colour(s)));
         let falloff = if slide.is_none() { engine.falloff(env) } else { None };
-        let nra = if slide.is_none() { engine.nra(env) } else { None };
+        let fugc = if slide.is_none() { engine.fugc(env) } else { None };
+        let nra = if slide.is_none() { engine.nra(env, req.dx_film.as_ref().map_or(0, |f| f.iso)) } else { None };
         Ok(Renderer {
             engine,
             grey: req.film.grey(),
@@ -1910,6 +1923,8 @@ impl Renderer {
             aggr,
             citras: env.citras,
             pfd: env.pfd,
+            frames,
+            fugc,
             falloff,
             nra,
             tables: TableCache::new(),
@@ -2160,9 +2175,22 @@ pub fn export_frames_with<T: Send>(
     export_frames_with_reusing(env, req, None, progress, save)
 }
 
+/// [`export_frames_with`], taking the registered engine's analysed roll from `reuse` when it fits.
 fn export_frames_with_reusing<T: Send>(
     env: &Env,
     req: &ExportRequest,
+    reuse: Option<&Previewer>,
+    progress: Option<Progress>,
+    save: impl Fn(&Exported) -> Result<T, String> + Sync,
+) -> Result<Vec<T>, String> {
+    export_frames_through(env, req, env.oem_path_for(req.color_engine), reuse, progress, save)
+}
+
+/// [`export_frames_with_reusing`] through `oem`.
+fn export_frames_through<T: Send>(
+    env: &Env,
+    req: &ExportRequest,
+    oem: Option<Oem>,
     reuse: Option<&Previewer>,
     progress: Option<Progress>,
     save: impl Fn(&Exported) -> Result<T, String> + Sync,
@@ -2187,7 +2215,7 @@ fn export_frames_with_reusing<T: Send>(
     // OEM scene balance of the confirmed frames against the whole roll.
     let roll = req.roll_rows(ribbon_rows).map(|r| row_views(rgb, &r));
     let reused_ext = reuse.and_then(|p| p.reusable_ext(env, req, ribbon_rows));
-    let renderer = Renderer::new(env, req, &crops, roll.as_deref(), reused_ext, progress)?;
+    let renderer = Renderer::new(env, req, &crops, roll.as_deref(), oem, reused_ext, progress)?;
 
     // frame `i` with its dust removed (when there is an IR plane), None without.
     let clean = |i: usize, part: ArrayView3<u16>| -> Option<Array3<u16>> {
@@ -2380,7 +2408,7 @@ pub fn previewer(env: &Env, req: &ExportRequest, progress: Option<Progress>) -> 
     let rows = req.frame_rows(rgb.len_of(Axis(0)));
     let crops = row_views(rgb, &rows);
     let roll = req.roll_rows(rgb.len_of(Axis(0))).map(|r| row_views(rgb, &r));
-    let renderer = Renderer::new(env, req, &crops, roll.as_deref(), None, progress)?;
+    let renderer = Renderer::new(env, req, &crops, roll.as_deref(), env.oem_path_for(req.color_engine), None, progress)?;
     let ext_key = renderer.ext.as_ref().and_then(|_| ExtKey::from_req(env, req));
     emit(progress, "Preparing the previews", 0.5);
     let small = crops
@@ -2894,6 +2922,8 @@ mod tests {
             aggr: None,
             citras: false,
             pfd: false,
+            frames: None,
+            fugc: None,
             falloff: None,
             nra: None,
             psi3_ebp: false,
@@ -3239,5 +3269,112 @@ mod tests {
         assert_eq!(opens.load(Ordering::SeqCst), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 16-bit samples of one of the DLL's files.
+    fn u16s(path: &Path) -> Vec<u16> {
+        let b = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        b.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+    }
+
+    /// A colour path on which a raw sample of `RAW_BLACK + 4 (v + 1)` is the 12-bit RPD value `v` and the render's
+    /// 16-bit samples are its RPD, so that [`export_frames`] can be given the DLL's own pictures and its result
+    /// read back exactly.
+    fn plain_oem() -> Oem {
+        let mut negmat: Matrix = [[0.0; 10]; 3];
+        (0..3).for_each(|c| negmat[c][c] = 1.0);
+        let corners = (0..8).flat_map(|i| [i >> 2 & 1, i >> 1 & 1, i & 1].map(|v| v as f32)).collect();
+        Oem { negmat, lut: (0..16384).map(|i| i as f32 - 1.0).collect(), table: Table { n: 2, data: corners } }
+    }
+
+    /// Whole exports against the real `PakonIMAu.dll`: the pictures it was given laid on a ribbon as a scan lies,
+    /// through the export the app runs, against the pictures it gave back. `pakon-image`'s `psi3_real` test has
+    /// each stage; this one has what this crate hands them (shift, film base, exposure level, film speed, order).
+    /// Set `PAKON_PSI3_REAL` to the captures' folder (see that test); without it the test does nothing.
+    #[test]
+    fn psi3_exports_match_the_real_dll() {
+        let Some(captures) = std::env::var_os("PAKON_PSI3_REAL") else { return };
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut rolls: Vec<PathBuf> = std::fs::read_dir(&captures).unwrap().map(|e| e.unwrap().path()).filter(|p| p.join("roll.txt").is_file()).collect();
+        rolls.sort();
+        assert!(!rolls.is_empty());
+        let mut wrong = Vec::new();
+        for dir in &rolls {
+            let name = dir.file_name().unwrap().to_string_lossy().into_owned();
+            let given = std::fs::read_to_string(dir.join("roll.txt")).unwrap();
+            let given: Vec<i64> = given.split_whitespace().map(|v| v.parse().unwrap()).collect();
+            let [w, h, frames, mode, r, g, b, product, generation] = given[..] else { panic!("{name}: roll.txt") };
+            // A capture's own SCP settings: the stage off, which the app can do too, or others, which it cannot
+            // (`psi3_real` has those).
+            let own = dir.join("SCPLut.dpi");
+            let scp = !own.is_file() || pakon_image::ansel::scp::ScpParams::read(&own).unwrap().use_scp;
+            if own.is_file() && scp {
+                eprintln!("{name}: left out, not the settings the app ships");
+                continue;
+            }
+            let (w, h, frames, code) = (w as usize, h as usize, frames as usize, (product as i32, generation as i32));
+            // the frames along the strip, each a quarter turn from how the DLL has it
+            let mut ribbon = Array3::<u16>::zeros((w * frames, h, 3));
+            for k in 0..frames {
+                let v = u16s(&dir.join(format!("frame_{:02}.u16", k + 1)));
+                for ((y, x, c), v) in (0..3 * w * h).map(|i| ((i / w % h, i % w, i / (w * h)), v[i])) {
+                    ribbon[(k * w + x, h - 1 - y, c)] = pakon_image::RAW_BLACK as u16 + 4 * (v + 1);
+                }
+            }
+            let work = std::env::temp_dir().join(format!("pakon-roll-test-{}-psi3-{name}", std::process::id()));
+            std::fs::create_dir_all(&work).unwrap();
+            write_npy(&work.join("ribbon.npy"), &ribbon).unwrap();
+
+            let mut env = Env::from_env_with_eeprom(&repo, None);
+            env.work_dir = work.clone();
+            env.scp = scp;
+            let centres: Vec<i64> = (0..frames).map(|k| (k * w + w / 2) as i64).collect();
+            let req = ExportRequest {
+                ribbon: work.join("ribbon.npy"),
+                base: [60000.0; 3],
+                centres: centres.clone(),
+                rotate: 90,
+                frame_w: w,
+                roll_centres: Some(centres.clone()),
+                sba_dpi: Some(sba::dpi_for(&sba::sba_dir(&repo), Some(code.0), Some(code.1), sba::SOURCE_NEGATIVE_35).unwrap()),
+                scene_dmin: (r != 0).then_some([r, g, b]),
+                dx_film: ProdTable::read(&ProdTable::path(&repo)).lookup(code.0, code.1),
+                color_engine: if mode == 2 { ColorEngine::Psi3Premium } else { ColorEngine::Psi3 },
+                ..Default::default()
+            };
+            // the whole roll, then some of its frames, which the balance weighs against the whole roll
+            let some: Vec<usize> = (0..frames).filter(|k| k % 5 == 1).collect();
+            for which in [(0..frames).collect(), some] {
+                let req = ExportRequest { centres: which.iter().map(|&k| centres[k]).collect(), ..req.clone() };
+                let off = export_frames_through(&env, &req, Some(plain_oem()), None, None, |e| {
+                    let real = u16s(&dir.join(format!("out_{:02}.u16", which[e.index - 1] + 1)));
+                    let Picture16::Rgb(ours) = e.positive else { panic!("grey") };
+                    assert_eq!(ours.dim(), (h, w, 3));
+                    Ok(ours.indexed_iter().filter(|&((y, x, c), &v)| (v as f32 / 65535.0 * 4095.0).round() as u16 != real[(c * h + y) * w + x]).count())
+                });
+                for (k, n) in which.iter().zip(off.unwrap()).filter(|(_, n)| *n > 0) {
+                    wrong.push(format!("{name}, {} of {frames} frames: frame {}: {n} values", which.len(), k + 1));
+                }
+            }
+            // The DLL's full-size pictures: analysed small, as above, and rendered large.
+            if let Ok(size) = std::fs::read_to_string(dir.join("full.txt")) {
+                let (w, h) = size.trim().split_once(' ').map(|(w, h)| (w.parse::<usize>().unwrap(), h.parse::<usize>().unwrap())).unwrap();
+                let crops = row_views(ribbon.view(), &req.frame_rows(ribbon.dim().0));
+                let renderer = Renderer::new(&env, &req, &crops, None, Some(plain_oem()), None, None).unwrap();
+                for k in (0..frames).filter(|k| dir.join(format!("full_{:02}.u16", k + 1)).is_file()) {
+                    let v = u16s(&dir.join(format!("full_{:02}.u16", k + 1)));
+                    let real = u16s(&dir.join(format!("full_out_{:02}.u16", k + 1)));
+                    assert_eq!((v.len(), real.len()), (3 * w * h, 3 * w * h));
+                    let part = Array3::from_shape_fn((h, w, 3), |(y, x, c)| pakon_image::RAW_BLACK as u16 + 4 * (v[(c * h + y) * w + x] + 1));
+                    let (Picture16Owned::Rgb(ours), _) = renderer.render(k, part.view(), None).unwrap() else { panic!("grey") };
+                    let n = ours.indexed_iter().filter(|&((y, x, c), &v)| (v as f32 / 65535.0 * 4095.0).round() as u16 != real[(c * h + y) * w + x]).count();
+                    if n > 0 {
+                        wrong.push(format!("{name}: full-size frame {}: {n} values", k + 1));
+                    }
+                }
+            }
+            std::fs::remove_dir_all(&work).unwrap();
+        }
+        assert!(wrong.is_empty(), "{} pictures differ from the real DLL's:\n{}", wrong.len(), wrong.join("\n"));
     }
 }

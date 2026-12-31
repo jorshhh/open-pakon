@@ -1,7 +1,8 @@
 //! Kodak's scene and roll balance (Ansel SBA with FOS, the roll's "first order statistics"): the RPD
 //! shift for each frame of a roll. It ports what `AnsSbaCapabilityImpl` runs in `PakonIMAu.dll`.
 //!
-//! 1. Each frame is averaged onto a 24 x 36 grid of samples, in R, G, B and in the opponent space N
+//! 1. Fogged columns of the analysis picture are cut off ([`Fogged`], in the wrapper, `FUN_10218110`), and
+//!    the rest is averaged onto a 24 x 36 grid of samples, in R, G, B and in the opponent space N
 //!    (neutral), GM (green-magenta), ILL (illuminant) ([`Samples`], createAlgData, `FUN_1028ceb0`).
 //! 2. Pass 1 marks its textured samples and takes its mean colour ([`Work`], `FUN_102aece0` mode 1).
 //! 3. FOS finds the roll's grey axis from those samples of its first `maxFramesToFos` frames
@@ -20,7 +21,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use ndarray::{Array3, ArrayView3};
+use ndarray::{s, Array3, ArrayView3};
 
 use super::dpi::{first, num, read_dpi, Dpi};
 use super::fos::{self, FarFrames, Fos};
@@ -127,6 +128,8 @@ pub(super) struct Film {
     pub(super) far: Option<FarFrames>,
     /// Three weights the density model reads as features (per cent).
     pub(super) model: [i16; 3],
+    /// What part of a frame to leave out as fogged (not in PSI 2.4).
+    pub(super) fogged: Option<Fogged>,
 }
 
 impl Film {
@@ -165,7 +168,43 @@ impl Film {
                 None
             },
             model: [short("pcwf")?, short("ix_pcwf")?, short("nonflashadj")?],
+            fogged: Some(Fogged {
+                red: short("fpo")? as i32 + short("fog")? as i32 + 100,
+                most: short("splicepct")? as f64 * 0.01,
+            }),
         })
+    }
+}
+
+/// Columns of the analysis picture that are fogged or light-struck, or a splice: red over a level in
+/// more than 9 of 10 rows. The balance leaves out as many columns as there are. On the app's 250 x 375
+/// portrait picture a fogged film end runs across rows, not columns, so this does not fire on film ends
+/// (matching TLX's portrait buffer).
+#[derive(Clone, Copy)]
+pub(super) struct Fogged {
+    /// The level (RPD).
+    red: i32,
+    /// With more than this share of the width fogged (`splicePct`), the frame is taken whole.
+    most: f64,
+}
+
+impl Fogged {
+    /// `img` without its fogged columns (`FUN_102136c0` counts them): they are taken to lie together at
+    /// the end nearer to the first, so that end loses their number, wherever they are.
+    fn cut<'a>(&self, img: ArrayView3<'a, i16>) -> ArrayView3<'a, i16> {
+        let (rows, cols, _) = img.dim();
+        let least = ftol(rows as f64 * 0.9 + 0.5);
+        let fogged = |x: &usize| img.slice(s![.., *x, 0]).iter().filter(|&&v| v as i32 > self.red).count() as i32 >= least;
+        let Some(first) = (0..cols).find(fogged) else { return img };
+        let count = (first..cols).filter(fogged).count();
+        if count as f64 / cols as f64 > self.most || cols - count < GRID_W {
+            return img;
+        }
+        if cols as f64 * 0.5 < first as f64 {
+            img.slice_move(s![.., ..cols - count, ..])
+        } else {
+            img.slice_move(s![.., count.., ..])
+        }
     }
 }
 
@@ -199,8 +238,10 @@ impl Samples {
     fn new(img: ArrayView3<i16>, cells: &Cells, min_dmin: [i16; 3]) -> Result<Samples, String> {
         let (rows, cols, bands) = img.dim();
         let ([y0, x0], [down, across]) = (cells.origin, cells.size);
-        let end = |k: usize, n: usize| cells.origin[k] + (n - 1) * cells.pitch[k] + cells.size[k];
-        if bands != 3 || down == 0 || across == 0 || end(0, GRID_H) > rows || end(1, GRID_W) > cols {
+        // The last pixel of the last cell. In a narrow picture PSI 3's cells are wider than their pitch;
+        // the DLL then reads on into the next row.
+        let last = |k: usize, n: usize| cells.origin[k] + (n - 1) * cells.pitch[k] + cells.size[k] - 1;
+        if bands != 3 || down == 0 || across == 0 || last(0, GRID_H) * cols + last(1, GRID_W) >= rows * cols {
             return Err(format!("balance picture {cols}x{rows} out of range"));
         }
         let mut s = Samples { planes: [[0; SAMPLES]; 6], min: [32000; 3] };
@@ -210,11 +251,15 @@ impl Samples {
             for yy in y..y + down {
                 for xx in x..x + across {
                     for (c, s) in sum.iter_mut().enumerate() {
-                        *s += img[(yy, xx, c)] as u16 as i32;
+                        *s += img[(yy + xx / cols, xx % cols, c)] as u16 as i32;
                     }
                 }
             }
-            let rgb = sum.map(|v| (v / (down * across) as i32).min(4095));
+            let rgb = sum.map(|v| v / (down * across) as i32);
+            if rgb.iter().any(|&v| v > 32000) {
+                return Err(format!("balance picture with a sample of {rgb:?}")); // as the DLL
+            }
+            let rgb = rgb.map(|v| v.min(4095));
             for c in 0..3 {
                 s.planes[c][i] = rgb[c] as i16;
                 if rgb[c] > min_dmin[c] as i32 {
@@ -416,7 +461,7 @@ const PASS1_STATS: [u16; 22] = [0x38, 0, 0, 0, 0, 0, 0, 0x3F, 0, 0, 0, 0, 0, 0, 
 
 impl Frame {
     fn new(samples: Samples, dmin: [i16; 3]) -> Frame {
-        Frame { samples, work: Work { dmin, textured: vec![false; SAMPLES], features: vec![0; FEATURES] }, dmin }
+        Frame { samples, work: Work { dmin, textured: vec![false; SAMPLES], features: vec![0; FEATURES] }, dmin, exposure: 0.0 }
     }
 }
 
@@ -426,6 +471,8 @@ pub struct Frame {
     pub(super) work: Work,
     /// The frame's film base, lowered to the roll's in pass 2.
     dmin: [i16; 3],
+    /// How far the frame's density is over the film's aim, once balanced: see [`FrameBalance::exposure`].
+    exposure: f32,
 }
 
 /// The pcode program with the features the port fills in.
@@ -482,6 +529,10 @@ impl Balance {
 
     /// A frame's samples, not yet analysed.
     fn frame(&self, img: ArrayView3<i16>, dmin: Option<[i64; 3]>) -> Result<Frame, String> {
+        if img.dim().2 != 3 {
+            return Err(format!("balance picture with {} channels", img.dim().2));
+        }
+        let img = self.film.fogged.map_or(img, |f| f.cut(img));
         let samples = Samples::new(img, &Cells::psi3(img.dim().0, img.dim().1), self.film.min_dmin)?;
         let dmin = self.frame_dmin(samples.min, dmin);
         Ok(Frame::new(samples, dmin))
@@ -516,10 +567,9 @@ impl Balance {
     }
 
     /// The shift of a frame on its own, without a roll.
-    pub fn alone(&self, img: ArrayView3<i16>, dmin: Option<[i64; 3]>) -> Result<[i16; 3], String> {
-        let mut f = self.frame(img, dmin)?;
-        self.find_texture(&mut f)?;
-        self.balance(&mut f, None)
+    fn alone(&self, f: &mut Frame) -> Result<[i16; 3], String> {
+        self.find_texture(f)?;
+        self.balance(f, None)
     }
 
     fn balance(&self, f: &mut Frame, fos: Option<&Fos>) -> Result<[i16; 3], String> {
@@ -536,6 +586,8 @@ impl Balance {
             [pcwf, format, -1, -1, -1, 0, ix_pcwf, non_flash, self.pcode.param(0x27)?, self.pcode.param(0x28)?, 1 + known as i32, 0, 0];
         x[SETTINGS..].copy_from_slice(&settings);
         let density = self.pcode.density(x)?;
+        // `FUN_102aece0`'s end (`0x102aebd0`): in half steps.
+        f.exposure = 0.5 * div_round(density * 1190, 170_000) as f32;
         let [gm, ill] = self.grey(f, fos, density)?;
         let grey = [density, gm, ill];
         Ok(self.preference(std::array::from_fn(|c| (self.aim[N + c] + grey[c]) as i16)))
@@ -785,6 +837,18 @@ impl Balance {
 
 // -- rolls --------------------------------------------------------------------------
 
+/// One frame's scene balance.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FrameBalance {
+    /// The RPD shift, R, G, B.
+    pub shift: [i16; 3],
+    /// The film base (RPD) of the last round of the balance: FUGC's ([`super::fugc`]).
+    pub dmin: [i16; 3],
+    /// Ansel's exposure level, in half steps: how much denser than the film's aim the frame is, before the
+    /// SCP LUTs. The lens falloff is left out of frames far from normal by it.
+    pub exposure: f32,
+}
+
 /// One roll's scene balance, frame by frame: the roll stage (FOS over
 /// the first `maxFramesToFos` roll frames) runs once, then each frame's
 /// shift costs one pass 1 + pass 2. With fewer than `mff` roll frames each
@@ -794,27 +858,35 @@ pub struct RollBalance {
     dmin: Option<[i64; 3]>,
     fos: Option<Fos>,
     scp: Option<ScpLuts>,
+    /// The film base and FOS of the round before the SCP LUTs, when there are any.
+    before: Option<(Option<[i64; 3]>, Fos)>,
+    /// Put the shift together from both rounds ([`scp::combine`]).
+    combine: bool,
 }
 
 impl RollBalance {
     /// `roll`: the roll's analysis images; `dmin` its film base (RPD). `scp`: run the SCP stage when the
-    /// roll has a FOS (as the OEM: without FOS results it has no input).
+    /// roll has a FOS (as the OEM: without FOS results it has no input). With `use_scp` off or without a FOS
+    /// the shifts are only put together as after that stage; `None`: the balance alone.
     pub fn new(balance: Balance, roll: &[Array3<i16>], dmin: Option<[i64; 3]>, scp: Option<&ScpParams>) -> Result<RollBalance, String> {
+        let combine = scp.is_some();
         if (roll.len() as i64) < (balance.film.min_frames as i64).max(1) {
-            return Ok(RollBalance { balance, dmin, fos: None, scp: None });
+            return Ok(RollBalance { balance, dmin, fos: None, scp: None, before: None, combine });
         }
         let roll = &roll[..roll.len().min(balance.film.max_frames.max(0) as usize)];
         let frames = roll.iter().map(|f| balance.pass1(f.view(), dmin)).collect::<Result<Vec<_>, _>>()?;
         let fos = balance.fos(&frames)?;
         let Some(p) = scp.filter(|p| p.use_scp) else {
-            return Ok(RollBalance { balance, dmin, fos: Some(fos), scp: None });
+            return Ok(RollBalance { balance, dmin, fos: Some(fos), scp: None, before: None, combine });
         };
         // "afterSCPLutSba", "afterSCPLutFos": again on the straightened roll.
         let luts = scp::build(fos.axis_words(), fos.dmin, p)?;
-        let dmin = if p.modify_dmin { dmin.map(|d| std::array::from_fn(|c| luts[c][d[c].clamp(0, 4095) as usize] as i64)) } else { dmin };
+        // The second round's film base is the one the first found, not the one given: every capture of the DLL.
+        let base = std::array::from_fn(|c| if p.modify_dmin { luts[c][fos.dmin[c].clamp(0, 4095) as usize] as i64 } else { fos.dmin[c] as i64 });
+        let (before, dmin) = (Some((dmin, fos)), Some(base));
         let frames = roll.iter().map(|f| balance.pass1(scp::apply(f.view(), &luts).view(), dmin)).collect::<Result<Vec<_>, _>>()?;
         let fos = balance.fos(&frames)?;
-        Ok(RollBalance { balance, dmin, fos: Some(fos), scp: Some(luts) })
+        Ok(RollBalance { balance, dmin, fos: Some(fos), scp: Some(luts), before, combine })
     }
 
     /// The roll's SCP LUTs, when the stage ran.
@@ -824,16 +896,38 @@ impl RollBalance {
 
     /// The frame's RPD shift (R, G, B) for its analysis image (before the SCP LUTs).
     pub fn shift(&self, frame: ArrayView3<i16>) -> Result<[i16; 3], String> {
+        Ok(self.frame(frame)?.shift)
+    }
+
+    /// The frame's whole balance for its analysis image (before the SCP LUTs).
+    pub fn frame(&self, frame: ArrayView3<i16>) -> Result<FrameBalance, String> {
         let mapped = self.scp.as_ref().map(|l| scp::apply(frame, l));
-        let frame = mapped.as_ref().map_or_else(|| frame.view(), |m| m.view());
-        match &self.fos {
-            None => self.balance.alone(frame, self.dmin),
-            Some(fos) => self.balance.pass2(&mut self.balance.pass1(frame, self.dmin)?, fos),
-        }
+        let second = self.round(mapped.as_ref().map_or_else(|| frame.view(), |m| m.view()), self.dmin, self.fos.as_ref())?;
+        Ok(match (&self.before, &self.scp) {
+            _ if !self.combine => second,
+            (Some((dmin, fos)), Some(luts)) => {
+                let first = self.round(frame, *dmin, Some(fos))?;
+                FrameBalance { shift: scp::combine(first.shift, second.shift, luts), dmin: second.dmin, exposure: first.exposure }
+            }
+            // No LUTs, so both rounds are equal; the DLL still puts the shift together, which rounds it.
+            _ => FrameBalance { shift: scp::combine(second.shift, second.shift, &scp::identity()), ..second },
+        })
+    }
+
+    fn round(&self, frame: ArrayView3<i16>, dmin: Option<[i64; 3]>, fos: Option<&Fos>) -> Result<FrameBalance, String> {
+        let mut f = self.balance.frame(frame, dmin)?;
+        let shift = match fos {
+            None => self.balance.alone(&mut f)?,
+            Some(fos) => {
+                f = self.balance.first(f)?;
+                self.balance.pass2(&mut f, fos)?
+            }
+        };
+        Ok(FrameBalance { shift, dmin: f.dmin, exposure: f.exposure })
     }
 }
 
-/// Per-frame RPD shifts for analysis images (12-bit RPD, landscape), balanced
+/// Per-frame balances for analysis images (12-bit RPD, landscape), balanced
 /// against `roll` (the whole roll's analysis images; default the frames), and
 /// the roll's SCP LUTs when that stage ran. The OEM balances against the
 /// roll, not the frames picked. `dir`: `oem/ansel/sba`; `dpi`: a file of its `SbaDPI`.
@@ -844,8 +938,8 @@ pub fn roll_balance(
     roll: Option<&[Array3<i16>]>,
     dmin: Option<[i64; 3]>,
     scp: Option<&ScpParams>,
-) -> Result<(Vec<[f32; 3]>, Option<ScpLuts>), String> {
+) -> Result<(Vec<FrameBalance>, Option<ScpLuts>), String> {
     let rb = RollBalance::new(Balance::new(dir, dpi)?, roll.unwrap_or(frames), dmin, scp)?;
-    let shifts = frames.iter().map(|f| rb.shift(f.view()).map(|s| s.map(f32::from))).collect::<Result<_, _>>()?;
-    Ok((shifts, rb.scp))
+    let out = frames.iter().map(|f| rb.frame(f.view())).collect::<Result<_, _>>()?;
+    Ok((out, rb.scp))
 }

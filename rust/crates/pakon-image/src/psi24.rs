@@ -203,7 +203,7 @@ fn pre_ebp_planes(rpd: &[Vec<f32>], off: Option<[f32; 3]>, q8_on: bool, f_on: bo
 }
 
 /// RPD field (rows of interleaved f32, 0..4095) -> 8-bit-equivalent 16-bit sRGB (H, W, 3), like
-/// `colour::render_oem_scp`'s output. Returns the Gamma exponent used.
+/// `colour::render_stages`'s output. Returns the Gamma exponent used.
 pub fn render(rpd: &[Vec<f32>], gamma: Gamma) -> (Array3<u16>, f64) {
     let h = rpd.len();
     let w = if h > 0 { rpd[0].len() / 3 } else { 0 };

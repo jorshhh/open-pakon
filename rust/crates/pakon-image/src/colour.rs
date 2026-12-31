@@ -7,9 +7,10 @@
 //! Every step repeats numpy's arithmetic: f32, f64 where numpy promotes, the
 //! same operation order. Rust never contracts to FMA, so no pragma is needed.
 
-use ndarray::{Array2, Array3, ArrayView3, Axis, Zip};
+use ndarray::{s, Array2, Array3, ArrayView3, Axis, Zip};
 use rayon::prelude::*;
 
+use crate::ansel::fugc::Curves;
 use crate::RAW_BLACK;
 
 /// RPD the contrast slope turns about (0x60E).
@@ -385,6 +386,9 @@ pub struct Falloff {
     pub max: f32,
     /// The light lost in the corner, in stops: sets the focal length `f`.
     pub stops: f32,
+    /// The exposure levels ([`crate::ansel::sba::FrameBalance::exposure`]) it is for, both ends in it
+    /// (`exposure_min`, `exposure_max`): other frames get none.
+    pub levels: [f32; 2],
 }
 
 /// A [`Falloff`] laid over one picture: the offset per whole-pixel radius.
@@ -397,6 +401,11 @@ pub struct FalloffField {
 }
 
 impl Falloff {
+    /// Whether a frame of this exposure level gets the correction.
+    pub fn runs_at(&self, exposure: f32) -> bool {
+        (self.levels[0]..=self.levels[1]).contains(&exposure)
+    }
+
     /// The offsets for a `w` x `h` picture, as `ImaLensFalloffOp` builds them (`FUN_102de380`):
     /// `f = diag / (2 tan(acos(0.5^(stops/4))))` truncated, and the offset at radius `i`
     /// `trunc(scale * log10(1 + i²/f²))`, for `i` up to the half-diagonal.
@@ -407,7 +416,8 @@ impl Falloff {
         let theta = 0.5f64.powf(self.stops as f64 * 0.25).acos();
         let f = (diag / (2.0 * theta.tan())).trunc().max(1.0);
         let n = (((cx * cx + cy * cy) as f64).sqrt() + 1.0) as usize;
-        let by_radius = (0..n)
+        // one more than the corner's, for `analysis_at`
+        let by_radius = (0..=n)
             .map(|i| {
                 let i2 = (i * i) as f64;
                 (self.scale as f64 * ((f * f + i2) / (f * f)).log10()).trunc() as f32
@@ -421,9 +431,20 @@ impl FalloffField {
     /// The offset at pixel (`x`, `y`).
     #[inline]
     pub fn at(&self, x: usize, y: usize) -> f32 {
+        self.by_radius[self.radius(x, y)]
+    }
+
+    /// The offset there in the picture the tone analysis gets: `applyFalloff` (`FUN_10203470`) takes it one
+    /// pixel further out than the render does.
+    #[inline]
+    pub fn analysis_at(&self, x: usize, y: usize) -> f32 {
+        self.by_radius[self.radius(x, y) + 1]
+    }
+
+    #[inline]
+    fn radius(&self, x: usize, y: usize) -> usize {
         let (dx, dy) = (x as i64 - self.cx, y as i64 - self.cy);
-        let r = ((dx * dx + dy * dy) as f64).sqrt() as usize;
-        self.by_radius[r.min(self.by_radius.len() - 1)]
+        (((dx * dx + dy * dy) as f64).sqrt() as usize).min(self.by_radius.len() - 2)
     }
 }
 
@@ -441,7 +462,7 @@ fn rpd_adjusted<S: ScpTable + ?Sized>(
     tone: Option<&[f32; 4096]>,
     off: Option<&[f32; 3]>,
 ) -> [f32; 3] {
-    rpd_after(rpd_base(px, m, lut), contrast, scp_luts, bal, (fall, 4095.0), tone, off)
+    rpd_after(rpd_base(px, m, lut), contrast, scp_luts, bal, None, (fall, 4095.0), tone, off)
 }
 
 /// The RPD picture of one negative pixel: density, then the NegMatrix, clamped to 12 bits.
@@ -451,14 +472,24 @@ fn rpd_base(px: &[u16], m: &Matrix, lut: &[f32]) -> [f32; 3] {
     std::array::from_fn(|c| poly(&m[c], d[0], d[1], d[2]).clamp(0.0, 4095.0))
 }
 
-/// What follows the RPD picture in [`rpd_adjusted`]: SCP LUT, balance, falloff, tone, contrast, offsets.
+/// `v` through channel `c` of a LUT set, between its entries in a straight line.
+#[inline]
+fn through<S: ScpTable + ?Sized>(luts: &S, c: usize, v: f32) -> f32 {
+    let i0 = (v as usize).min(4094);
+    let frac = v - i0 as f32;
+    (luts.at(c, i0) + frac * (luts.at(c, i0 + 1) - luts.at(c, i0))).clamp(0.0, 4095.0)
+}
+
+/// What follows the RPD picture in [`rpd_adjusted`]: SCP LUT, balance, FUGC, falloff, tone, contrast, offsets.
 /// `fall` is the falloff offset at the pixel and the falloff file's ceiling (`max`).
 #[inline]
+#[allow(clippy::too_many_arguments)]
 fn rpd_after<S: ScpTable + ?Sized>(
     rpd: [f32; 3],
     contrast: f32,
     scp_luts: Option<&S>,
     bal: Option<&Balance>,
+    fugc: Option<&Curves>,
     (fall, fall_max): (f32, f32),
     tone: Option<&[f32; 4096]>,
     off: Option<&[f32; 3]>,
@@ -466,12 +497,13 @@ fn rpd_after<S: ScpTable + ?Sized>(
     let mut o: [f32; 3] = std::array::from_fn(|c| {
         let mut o = rpd[c];
         if let Some(scp) = scp_luts {
-            let i0 = (o as usize).min(4094);
-            let frac = o - i0 as f32;
-            o = (scp.at(c, i0) + frac * (scp.at(c, i0 + 1) - scp.at(c, i0))).clamp(0.0, 4095.0);
+            o = through(scp, c, o);
         }
         if let Some(b) = bal {
             o = (o * b.gain[c] + b.offset[c]).clamp(0.0, 4095.0);
+        }
+        if let Some(curves) = fugc {
+            o = through(curves, c, o);
         }
         (o + fall).min(fall_max)
     });
@@ -591,25 +623,78 @@ pub fn render_oem(
     adj: Option<&Adjust>,
     grey: bool,
 ) -> Array3<u16> {
-    render_oem_scp(rgb, m, lut, table, None, bal, None, None, None, adj, grey)
+    render_stages(rgb, m, lut, table, &Stages { bal, ..Default::default() }, adj, grey)
 }
 
-/// Like [`render_oem`], applying optional KCDFS per-channel 12-bit SCP LUTs
-/// in RPD space before the scene-balance offset.
-#[allow(clippy::too_many_arguments)]
-pub fn render_oem_scp(
+/// What Ansel does to the RPD picture before the profile's table, in the order it does it. None: left out.
+#[derive(Clone, Copy, Default)]
+pub struct Stages<'a> {
+    /// Noise reduction, on the picture in whole numbers.
+    pub nra: Option<&'a crate::nra::Nra>,
+    /// The roll's per-channel 12-bit SCP LUTs.
+    pub scp_luts: Option<&'a [[u16; 4096]; 3]>,
+    pub bal: Option<&'a Balance>,
+    /// The frame's FUGC curves ([`crate::ansel::fugc`]).
+    pub fugc: Option<&'a Curves>,
+    pub falloff: Option<&'a Falloff>,
+    pub tone: Option<ToneScale<'a>>,
+}
+
+impl Stages<'_> {
+    /// An RPD picture in whole numbers (interleaved, `w` x `h`) through the stages: rows of `[R G B ...]`.
+    pub fn apply(&self, mut rpd: Vec<u16>, w: usize, h: usize) -> Vec<Vec<f32>> {
+        assert_eq!(rpd.len(), 3 * w * h);
+        if let Some(n) = self.nra {
+            n.apply(&mut rpd, w, h);
+        }
+        self.rows(w, h, |x, y| std::array::from_fn(|c| rpd[(y * w + x) * 3 + c] as f32), 0.0, None)
+    }
+
+    /// The stages after the noise reduction, then the user's contrast and offsets, on the RPD picture `base`.
+    fn rows(&self, w: usize, h: usize, base: impl Fn(usize, usize) -> [f32; 3] + Sync, contrast: f32, off: Option<&[f32; 3]>) -> Vec<Vec<f32>> {
+        let Stages { scp_luts, bal, fugc, tone, .. } = *self;
+        let fall = self.falloff.map(|f| f.field(w, h));
+        let fall = fall.as_ref();
+        let row = |y: usize| -> Vec<f32> {
+            let mut v = Vec::with_capacity(3 * w);
+            for x in 0..w {
+                let base = base(x, y);
+                let fall = fall.map_or((0.0, 4095.0), |f| (f.at(x, y), f.max));
+                v.extend(match tone {
+                    Some(ToneScale::Citras(_) | ToneScale::Ast(_) | ToneScale::Pfd(_)) => rpd_after(base, 0.0, scp_luts, bal, fugc, fall, None, None),
+                    Some(ToneScale::Point(t)) => rpd_after(base, contrast, scp_luts, bal, fugc, fall, Some(t), off),
+                    None => rpd_after(base, contrast, scp_luts, bal, fugc, fall, None, off),
+                });
+            }
+            v
+        };
+        let mut rpd: Vec<Vec<f32>> = (0..h).into_par_iter().map(row).collect();
+        match tone {
+            Some(ToneScale::Citras(t)) => citras_tone(&mut rpd, w, t),
+            Some(ToneScale::Ast(t)) => ast_tone(&mut rpd, t),
+            Some(ToneScale::Pfd(t)) => pfd_tone(&mut rpd, w, t),
+            None | Some(ToneScale::Point(_)) => return rpd,
+        }
+        rpd.par_iter_mut().for_each(|row| {
+            for px in row.chunks_exact_mut(3) {
+                px.copy_from_slice(&rpd_user([px[0], px[1], px[2]], contrast, off));
+            }
+        });
+        rpd
+    }
+}
+
+/// Like [`render_oem`], with Ansel's other stages in RPD.
+pub fn render_stages(
     rgb: ArrayView3<u16>,
     m: &Matrix,
     lut: &[f32],
     table: &Table,
-    scp_luts: Option<&[[u16; 4096]; 3]>,
-    bal: Option<&Balance>,
-    falloff: Option<&Falloff>,
-    tone: Option<ToneScale<'_>>,
-    nra: Option<&crate::nra::Nra>,
+    stages: &Stages<'_>,
     adj: Option<&Adjust>,
     grey: bool,
 ) -> Array3<u16> {
+    let Stages { nra, scp_luts, bal, fugc, falloff, tone } = *stages;
     let (h, w, _) = rgb.dim();
     let fall = falloff.map(|f| f.field(w, h));
     let fall = fall.as_ref();
@@ -642,7 +727,7 @@ pub fn render_oem_scp(
                     for (x, (rpx, spx)) in row_rpd.chunks_exact_mut(3).zip(srow.chunks_exact(3)).enumerate() {
                         let base = rpd_base(spx, m, lut);
                         let fv = fall.map_or((0.0, 4095.0), |f| (f.at(x, y), f.max));
-                        let mut p = rpd_after(base, contrast, scp_luts, bal, fv, point_tone, off.as_ref());
+                        let mut p = rpd_after(base, contrast, scp_luts, bal, fugc, fv, point_tone, off.as_ref());
                         if grey {
                             let mean = (p[0] + p[1] + p[2]) / 3.0f32;
                             p = [mean; 3];
@@ -679,37 +764,11 @@ pub fn render_oem_scp(
     });
 
     // RPD of every pixel (the unsharp mask needs the neighbours).
-    let rpd_of = |y: usize| -> Vec<f32> {
-        let row = rgb.index_axis(Axis(0), y);
-        let mut v = Vec::with_capacity(3 * w);
-        for x in 0..w {
-            let base = match &filtered {
-                Some(f) => std::array::from_fn(|c| f[(y * w + x) * 3 + c] as f32),
-                None => rpd_base(row.index_axis(Axis(0), x).as_slice().unwrap(), m, lut),
-            };
-            let fall = fall.map_or((0.0, 4095.0), |f| (f.at(x, y), f.max));
-            v.extend(match tone {
-                Some(ToneScale::Citras(_) | ToneScale::Ast(_) | ToneScale::Pfd(_)) => rpd_after(base, 0.0, scp_luts, bal, fall, None, None),
-                Some(ToneScale::Point(t)) => rpd_after(base, contrast, scp_luts, bal, fall, Some(t), off.as_ref()),
-                None => rpd_after(base, contrast, scp_luts, bal, fall, None, off.as_ref()),
-            });
-        }
-        v
+    let base = |x: usize, y: usize| match &filtered {
+        Some(f) => std::array::from_fn(|c| f[(y * w + x) * 3 + c] as f32),
+        None => rpd_base(rgb.slice(s![y, x, ..]).as_slice().unwrap(), m, lut),
     };
-    let mut rpd: Vec<Vec<f32>> = (0..h).into_par_iter().map(rpd_of).collect();
-    if let Some(ToneScale::Citras(_) | ToneScale::Ast(_) | ToneScale::Pfd(_)) = tone {
-        match tone {
-            Some(ToneScale::Citras(t)) => citras_tone(&mut rpd, w, t),
-            Some(ToneScale::Ast(t)) => ast_tone(&mut rpd, t),
-            Some(ToneScale::Pfd(t)) => pfd_tone(&mut rpd, w, t),
-            _ => {}
-        }
-        rpd.par_iter_mut().for_each(|row| {
-            for px in row.chunks_exact_mut(3) {
-                px.copy_from_slice(&rpd_user([px[0], px[1], px[2]], contrast, off.as_ref()));
-            }
-        });
-    }
+    let rpd = stages.rows(w, h, base, contrast, off.as_ref());
 
     out.axis_iter_mut(Axis(0)).into_par_iter().enumerate().for_each(|(y, mut orow)| {
         let v = &rpd[y];
@@ -760,7 +819,7 @@ fn unsharp_row(rpd: &[Vec<f32>], y: usize, sharp: f32) -> Vec<f32> {
 
 /// The 12-bit RPD field of a negative (H, W, 3) -> interleaved f32 rows
 /// `[R G B R G B ...]`: SCP LUT, contrast, scene-balance shifts, offsets and
-/// the unsharp mask, everything [`render_oem_scp`] does before the colour
+/// the unsharp mask, everything [`render_stages`] does before the colour
 /// table.
 pub fn rpd_field<S: ScpTable + ?Sized>(
     rgb: ArrayView3<u16>,
@@ -827,13 +886,24 @@ mod tests {
     #[test]
     fn lens_falloff_offsets() {
         // falloff-srcType-SUC-NEGATIVE_35-NO.dpi on a 3000 x 2000 picture: f = 3440, 1803 radii.
-        let f = Falloff { scale: 1250.0, max: 4095.0, stops: 0.70 }.field(3000, 2000);
-        assert_eq!(f.by_radius.len(), 1803);
+        let f = Falloff { scale: 1250.0, max: 4095.0, stops: 0.70, levels: [-0.5, 7.0] }.field(3000, 2000);
+        assert_eq!(f.by_radius.len(), 1803 + 1);
         assert_eq!(f.at(1500, 1000), 0.0);
         assert_eq!(f.at(0, 0), 131.0);
         assert_eq!(f.at(0, 1000), 94.0);
         assert_eq!(f.at(1500, 0), 44.0);
         assert_eq!(f.at(2999, 1999), f.at(1, 1));
+        // the tone analysis takes the next pixel's out
+        assert_eq!(f.analysis_at(1500, 0), f.at(1500 + 1001, 1000));
+        assert_eq!(f.analysis_at(0, 0), 131.0);
+    }
+
+    #[test]
+    fn falloff_is_for_ordinary_exposures() {
+        let f = Falloff { scale: 1250.0, max: 4095.0, stops: 0.70, levels: [-0.5, 7.0] };
+        for (level, runs) in [(-1.0, false), (-0.5, true), (0.0, true), (7.0, true), (7.5, false)] {
+            assert_eq!(f.runs_at(level), runs, "{level}");
+        }
     }
 
     /// A matrix whose output is the constant `base + 100 * c` per channel, whatever the pixel.

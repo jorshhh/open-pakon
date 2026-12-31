@@ -326,6 +326,7 @@ counts as unset.
 | `PAKON_OEM_NRA=0` | PSI 3: no NRA noise reduction on the RPD picture |
 | `PAKON_OEM_SCP=0` | PSI 3: no SCP LUTs before the scene balance |
 | `PAKON_OEM_FLESH=0` | PSI 3: no flesh (skin) exposure shift |
+| `PAKON_OEM_FUGC=0` | PSI 3: no FUGC curve near the film base |
 | `PAKON_OEM_FALLOFF=0` | PSI 3: no lens falloff correction |
 | `PAKON_OEM_CNA=1` | PSI 3: Premium Color Path's AutoTone (CNA, DRA, ContrastAdjust), rendered through PFD or AST; the PSI 3 Premium engine always runs it |
 | `PAKON_OEM_CITRAS=0` | with CNA on: apply its LUT to each pixel instead of through PFD / AST |

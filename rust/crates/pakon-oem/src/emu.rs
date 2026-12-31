@@ -528,6 +528,23 @@ impl<D: AnselHost> Machine<D> {
         call(&mut self.uc, func, args, STACK_TOP, RET_MAGIC)
     }
 
+    /// Run the instructions of `code`, part of a function, with these registers (EBX 0 and a stack of its
+    /// own unless they say otherwise).
+    pub(crate) fn run(&mut self, code: std::ops::Range<u32>, regs: &[(RegisterX86, u32)]) -> Result<(), String> {
+        for &(r, v) in [(RegisterX86::ESP, STACK_TOP - 0x1000), (RegisterX86::EBX, 0)].iter().chain(regs) {
+            self.uc.reg_write(r, v as u64).map_err(uc_err)?;
+        }
+        let r = self.uc.emu_start(code.start as u64, code.end as u64, 0, 0);
+        if let Some(e) = self.uc.get_data_mut().fault().take() {
+            return Err(e);
+        }
+        let eip = self.uc.reg_read(RegisterX86::EIP).unwrap_or(0);
+        match r {
+            Ok(()) if eip == code.end as u64 => Ok(()),
+            _ => Err(format!("emulation of {code:#x?} ended at {eip:#x}: {r:?}")),
+        }
+    }
+
     /// A thread block for C++ code's SEH frames (FS:[0], the exception list: -1 = end); its address.
     pub(crate) fn thread_block(&mut self) -> Result<u32, String> {
         let tib = self.alloc(0x1000, None)?;

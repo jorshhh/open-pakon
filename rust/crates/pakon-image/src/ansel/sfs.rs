@@ -17,7 +17,8 @@ fn sine(x: usize) -> i32 {
 /// The weights, ROWS x COLS, from an `Sfs/` file's text: lines of `start radius end floor` (hues on the
 /// 120-step circle), up to six, ended by zeros.
 pub fn weights(text: &str) -> Result<Vec<i8>, String> {
-    let mut ranges = Vec::new();
+    let mut ranges: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut ended = false;
     for line in text.lines() {
         let v: Vec<i32> = line
             .split_whitespace()
@@ -26,7 +27,8 @@ pub fn weights(text: &str) -> Result<Vec<i8>, String> {
             .collect::<Result<_, _>>()?;
         match v[..] {
             [] => continue,
-            [0, ..] => break,
+            _ if v.iter().all(|&x| x == 0) => ended = true,
+            _ if ended => return Err(format!("SFS table: {line:?} after its end")),
             [start, radius, end, floor] if (1..=120).contains(&start) && (1..=120).contains(&end) && (1..=2000).contains(&radius) && (0..=100).contains(&floor) => {
                 ranges.push((start, radius, end, floor))
             }
@@ -35,6 +37,19 @@ pub fn weights(text: &str) -> Result<Vec<i8>, String> {
     }
     if ranges.is_empty() || ranges.len() > 6 {
         return Err(format!("SFS table: {} hue ranges", ranges.len()));
+    }
+    // As the DLL checks them (`FUN_102b7280`): in rising order, none reaching into the next.
+    for (k, &(start, _, end, _)) in ranges.iter().enumerate() {
+        let next = ranges[(k + 1) % ranges.len()].0;
+        let apart = if start <= end { next < start || next > end } else { next < start && next > end };
+        if k + 1 < ranges.len() && next <= start || ranges.len() > 1 && !apart {
+            return Err(format!("SFS table: the range from {start} to {end} meets the next, from {next}"));
+        }
+    }
+    if let [(start, _, end, _)] = ranges[..] {
+        if (end - start).rem_euclid(120) < 60 {
+            return Err(format!("SFS table: a single range from {start} to {end}"));
+        }
     }
 
     // Radius and floor for each hue (`FUN_102ac590`).

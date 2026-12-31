@@ -8,8 +8,6 @@ mod tests {
 
     /// The pedestal filter: thiscall (input, pedestal, texture), each an image handle.
     const F_PEDESTAL: u32 = 0x1016_1ED0;
-    /// `PfdParams` validation (cdecl: params, the picture's smaller side).
-    const F_VALIDATE: u32 = 0x1012_7DD0;
     /// Image handle constructor: thiscall (type, rows, cols, pixels, 0).
     const F_IMAGE: u32 = 0x104D_2FC0;
     /// The int16 image type.
@@ -21,7 +19,8 @@ mod tests {
         std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../oem/PakonIMAu.dll")
     }
 
-    /// The DLL's pedestal of `n` with the default settings.
+    /// The DLL's pedestal of `n` with the default settings, as they are: the op (`FUN_100aa3c0`) has
+    /// `FUN_10127dd0` fit them to the picture's size on a copy, which it then drops.
     fn oem_pedestal(n: &Plane) -> Plane {
         let p = Pfd::default();
         let mut e = crate::flesh::machine(&dll()).unwrap();
@@ -38,8 +37,6 @@ mod tests {
         w(&mut e, algo + 0x38, &p.control_signal_threshold.to_le_bytes());
         w(&mut e, algo + 0x40, &p.control_signal_gain.to_le_bytes());
         w(&mut e, algo + 0x48, &p.n_base_filter_passes.to_le_bytes());
-        e.call(F_VALIDATE, &[algo + 0x10, n.w.min(n.h) as u32]).unwrap();
-        assert_eq!(e.u32(algo + 0x10) as usize, p.levels(n.w.min(n.h)), "level count");
 
         let px = e.alloc(2 * (n.w * n.h) as u32, Some(&crate::emu::le_i16s(&n.d))).unwrap();
         let input = e.alloc(8, None).unwrap();
@@ -60,6 +57,8 @@ mod tests {
             }
         })
         .unwrap();
+        // The 53-bit precision a Windows program runs at: `int(5 * 1.4)` is 7 there and 6 at 64 bits.
+        e.uc.reg_write(RegisterX86::FPCW, 0x27F).unwrap();
         if let Err(err) = e.call(F_PEDESTAL, &[input, ped, tex]) {
             let t: Vec<String> = trail.lock().unwrap().iter().map(|a| format!("{a:x}")).collect();
             panic!("{err}: {}", t.join(" "));
@@ -117,6 +116,24 @@ mod tests {
         Plane { w: cols, h: rows, d }
     }
 
+    /// Many tiny pictures of coarse noise: they meet the sums that fall next to a half, which a
+    /// blur in floating point rounds the other way.
+    #[test]
+    fn rust_blur_rounds_like_the_dll() {
+        let mut s = 7u32;
+        for k in 0..60 {
+            let (w, h) = [(5, 4), (4, 3), (6, 6), (9, 5)][k % 4];
+            let d = (0..w * h)
+                .map(|_| {
+                    s = s.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                    (1000 + (s >> 16) % 400) as i16
+                })
+                .collect();
+            let n = Plane { w, h, d };
+            assert_eq!(oem_blur(&n, 0.9), pakon_image::pfd::blur(&n, 0.9), "{n:?}");
+        }
+    }
+
     #[test]
     fn rust_blur_matches_the_dll() {
         let n = picture(23, 17);
@@ -134,8 +151,13 @@ mod tests {
 
     #[test]
     fn rust_pedestal_matches_the_dll() {
-        for (w, h) in [(97, 64), (160, 121), (300, 200), (701, 660)] {
-            let n = picture(w, h);
+        // A ramp and a noisy step, small enough that the coarse levels reach across them.
+        let of = |f: fn(i32, i32) -> i32| Plane { w: 160, h: 120, d: (0..160 * 120).map(|i| f(i % 160, i / 160) as i16).collect() };
+        let ramp = of(|x, y| 1000 + 5 * x + 3 * y);
+        let step = of(|x, y| if x < 80 { 1000 } else { 2500 } + if (x + y) % 2 == 0 { 20 } else { -20 });
+        let sizes = [(9, 7), (33, 20), (24, 33), (97, 64), (160, 121), (192, 128), (300, 200), (701, 660)];
+        for n in sizes.map(|(w, h)| picture(w, h)).into_iter().chain([ramp, step]) {
+            let (w, h) = (n.w, n.h);
             let oem = oem_pedestal(&n);
             let ours = Pfd::default().pedestal(&n);
             let diff: Vec<i32> = oem.d.iter().zip(&ours.d).map(|(a, b)| (*a as i32 - *b as i32).abs()).collect();

@@ -110,7 +110,8 @@ fn engine_of(name: &str) -> ColorEngine {
 }
 
 /// The library's environment for a folder roll: resources under `repo` (`oem/`, `profiles/`), no scanner
-/// archive (the generic negative matrix), no Pakon lens falloff, no flesh correction (it takes warm surfaces
+/// archive (the generic negative matrix), no Pakon lens falloff, no FUGC (its curve lies on the film base in the
+/// Pakon's own densities, which these have not), no flesh correction (it takes warm surfaces
 /// for skin on these), no noise reduction: PSI 3's NRA (its window and noise table are the Pakon's, ~6 MP: on 24 MP
 /// camera scans it clumped the grain into blotches and made skin waxy) or PSI 2.4's EBP Noise Filter (it
 /// measures the grain as noise at full strength and smeared hair and water).
@@ -121,6 +122,7 @@ fn folder_env(repo: &Path, work: &Path) -> Env {
     env.generic_matrix = true;
     env.flesh = false;
     env.falloff = false;
+    env.fugc = false;
     env.nra = false;
     env.ebp_noise = false;
     env

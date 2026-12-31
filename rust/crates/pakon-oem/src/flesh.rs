@@ -704,8 +704,8 @@ impl Flesh {
     }
 
     /// Flesh for one picture: `img` (rows, cols, 3) the analysis image the scene balance saw
-    /// (12-bit RPD), `sba` the scene balance's (R, G, B) shifts for it.
-    pub fn analyze(&mut self, img: ndarray::ArrayView3<i16>, sba: [i16; 3]) -> Result<FleshResult, String> {
+    /// (12-bit RPD), `sba` the scene balance's (R, G, B) shifts for it, `exposure` its exposure level.
+    pub fn analyze(&mut self, img: ndarray::ArrayView3<i16>, sba: [i16; 3], exposure: f32) -> Result<FleshResult, String> {
         let (h, w, c) = img.dim();
         if c != 3 || h * w > self.max_px || h < 8 || w < 8 {
             return Err(format!("flesh picture {w}x{h}x{c} out of range"));
@@ -732,9 +732,9 @@ impl Flesh {
         e.write(self.imp + RESULTS, &[0u8; 0x38])?;
         let out = e.alloc(4, None)?;
         e.uc.reg_write(RegisterX86::ECX, self.imp as u64).map_err(emu::uc_err)?;
-        // (out, scene, image, image, SBA shifts, exposure level 0.0, 1, last argument: never read by
+        // (out, scene, image, image, SBA shifts, exposure level, 1, last argument: never read by
         // FUN_101c92c0)
-        e.call(F_ANALYZE, &[out, self.scene, self.image, self.image, self.shifts, 0, 1, 0])?;
+        e.call(F_ANALYZE, &[out, self.scene, self.image, self.image, self.shifts, exposure.to_bits(), 1, 0])?;
         let err = e.u32(out);
         if err != 0 {
             return Err(format!("flesh analysis returned error object {err:#x}"));

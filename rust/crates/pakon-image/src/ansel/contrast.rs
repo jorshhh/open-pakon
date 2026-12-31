@@ -209,6 +209,116 @@ impl Settings {
     }
 }
 
+/// The aggressiveness of a frame's tone (`resolveContrastAggressiveNess`, `FUN_101049d0`): 1 low, 2 high. `lum`,
+/// `edge`: CNA's histograms of the neutral and of its edge pixels; `lut`: the tone scale after DRA; `elmo`: CNA's
+/// ELMO test, which holds it low. Pakon never sets a user contrast, so ToneHelper's tree decides (`FUN_101db890`,
+/// `toneHelper-default.dpi`, `AllOnTree1`; its classes 3 and 4 are high, 2 is low).
+///
+/// A luma standard deviation of 1.0 or more is class 4, high: every real picture. Under it (a blank frame) the tree
+/// asks how far the tone scale moves the pixels ([`work`]). A frame without a single edge pixel has no such measure:
+/// the DLL's 0/0 fails every "less than", which ends in class 3, high. The tree has no test on the exposure level,
+/// though Ansel hands it that.
+pub fn aggressiveness(lum: &[u32], edge: &[u32], lut: &[u16; N], elmo: bool) -> u8 {
+    if elmo {
+        return 1;
+    }
+    let m = Measures::new(lum, edge, lut);
+    // As the tree's nodes compare: NaN is not less.
+    let less = |v: f32, limit: f32| v < limit;
+    let high = if !less(m.sigma, 1.0) {
+        true
+    } else {
+        !less(m.edge_total, 57.672)
+            && less(m.lum_total, 176.883)
+            && (!less(m.edge_low, 39.512) || (!less(m.skew, 1.128) && !less(m.lum_high, 41.908)))
+    };
+    if high { 2 } else { 1 }
+}
+
+/// What ToneHelper's tree asks for (`FUN_101db020`), to the bit: the DLL's x87 works at 53 bits, so its steps are
+/// `f64` here, rounded to `f32` where it stores one.
+#[derive(Clone, Copy, Debug)]
+pub struct Measures {
+    /// The luma's standard deviation and skew.
+    pub sigma: f32,
+    pub skew: f32,
+    /// The tone scale's work ([`work`]) on the luma in the high tones, and in all.
+    pub lum_high: f32,
+    pub lum_total: f32,
+    /// Its work on the edge pixels in the low tones, and in all.
+    pub edge_low: f32,
+    pub edge_total: f32,
+}
+
+impl Measures {
+    pub fn new(lum: &[u32], edge: &[u32], lut: &[u16; N]) -> Measures {
+        let (sigma, skew) = spread(lum);
+        let ([_, lum_high, lum_total], [edge_low, _, edge_total]) = (work(lum, lut), work(edge, lut));
+        Measures { sigma, skew, lum_high, lum_total, edge_low, edge_total }
+    }
+}
+
+/// The standard deviation and the skew of a histogram (`FUN_10278730`), 0 where it has none. The bins up to the mean go
+/// four at a time, with more roundings than the rest.
+fn spread(hist: &[u32]) -> (f32, f32) {
+    let n: u32 = hist.iter().sum();
+    if n < 2 {
+        return (0.0, 0.0);
+    }
+    let sum = hist.iter().enumerate().map(|(i, &c)| c as f64 * i as f64).sum::<f64>() as f32;
+    let mean = 1.0 / n as f64 * sum as f64;
+    let mean32 = mean as f32;
+    let mut pivot = mean as i64;
+    if pivot as f64 > mean32 as f64 {
+        pivot -= 1;
+    }
+    let off = |i: usize| i as f64 - mean32 as f64;
+
+    let (mut square, mut cube) = (0f32, 0f64);
+    let mut i = 0;
+    while i as i64 + 3 <= pivot {
+        let term = |k: usize| {
+            // the first and the last of the four take their distance rounded
+            let d = if k == 0 || k == 3 { off(i + k) as f32 as f64 } else { off(i + k) };
+            let s = hist[i + k] as f64 * d * d;
+            (s, s * d)
+        };
+        let t: [(f64, f64); 4] = std::array::from_fn(term);
+        t.iter().for_each(|t| square = (square as f64 + t.0) as f32);
+        let two = (t[1].1 + (cube + t[0].1)) as f32;
+        let three = (two as f64 + t[2].1) as f32;
+        cube = t[3].1 + three as f64;
+        i += 4;
+    }
+    let mut square = square as f64;
+    for (i, &c) in hist.iter().enumerate().skip(i) {
+        let d = off(i);
+        let s = c as f64 * d * d;
+        square += s;
+        cube += s * d;
+    }
+    let var = square / (n - 1) as f64;
+    if var == 0.0 {
+        return (0.0, 0.0);
+    }
+    let sigma = var.sqrt() as f32;
+    (sigma, (cube / (n as f32 as f64 * sigma as f64 * var)) as f32)
+}
+
+/// ToneHelper's "work" of a tone scale on a histogram (`FUN_10278df0`): the levels it moves a pixel by, on average
+/// over the pixels inside the four tone ranges, as the low and the high range's share and the sum of all four.
+/// NaN when no pixel is inside.
+fn work(hist: &[u32], lut: &[u16; N]) -> [f32; 3] {
+    const RANGES: [std::ops::RangeInclusive<usize>; 4] = [600..=1149, 1150..=1549, 1550..=1849, 1850..=2449];
+    let n: u32 = RANGES.iter().map(|r| hist[r.clone()].iter().sum::<u32>()).sum();
+    let share = 1.0 / n as f64;
+    let [low, mid_low, mid_high, high] =
+        RANGES.map(|r| share * r.map(|i| hist[i] as f64 * (lut[i] as f64 - i as f64).abs()).sum::<f64>() as f32 as f64);
+    // The two upper shares are added rounded, the two lower ones not.
+    let total = (high as f32 as f64 + mid_high as f32 as f64) + (low + mid_low);
+    [low as f32, high as f32, total as f32]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -221,6 +331,23 @@ mod tests {
     /// A straight line of `slope` through (1550, 1550), clamped.
     fn line(slope: f64) -> [u16; N] {
         std::array::from_fn(|i| (1550.0 + (i as f64 - 1550.0) * slope).round().clamp(0.0, 4095.0) as u16)
+    }
+
+    /// The DLL's own ratings of blank frames (`tests/psi3_real.rs` has them all).
+    #[test]
+    fn blank_frames() {
+        let hist = |v: &[(usize, u32)]| {
+            let mut h = vec![0u32; N];
+            v.iter().for_each(|&(i, c)| h[i] = c);
+            h
+        };
+        let up: [u16; N] = std::array::from_fn(|i| i as u16 + 25);
+        let flat = hist(&[(1676, 23940)]);
+        assert_eq!(aggressiveness(&flat, &hist(&[]), &up, false), 2, "no edge at all: high");
+        assert_eq!(aggressiveness(&flat, &hist(&[]), &up, true), 1, "ELMO holds it low");
+        let noise = hist(&[(1675, 1180), (1676, 21560), (1677, 1200)]);
+        assert_eq!(aggressiveness(&noise, &hist(&[(1676, 1300)]), &up, false), 1);
+        assert_eq!(aggressiveness(&hist(&[(1600, 50), (1700, 50)]), &hist(&[(1600, 50)]), &up, false), 2, "a picture");
     }
 
     #[test]

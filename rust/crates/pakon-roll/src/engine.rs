@@ -14,6 +14,7 @@
 //! Everything else (decode, framing, crops, dust removal, turns, output files) is the same for every engine.
 
 use ndarray::{Array3, ArrayView3};
+use pakon_image::ansel::{fugc::Fugc, sba::FrameBalance};
 use pakon_image::colour::{self, Adjust, Balance, Matrix, Tone};
 use pakon_image::ebp::HqParams;
 use pakon_image::output;
@@ -33,6 +34,8 @@ pub(crate) type Rendered = (Picture16Owned, Array3<u8>);
 #[derive(Default)]
 pub(crate) struct SceneBalance {
     pub shifts: Option<Vec<[f32; 3]>>,
+    /// PSI 3: each frame's film base and exposure level, for FUGC and the lens falloff.
+    pub frames: Option<Vec<FrameBalance>>,
     pub scp_luts: Option<Box<[[u16; 4096]; 3]>>,
     /// Per-frame tone scales on the neutral after the shift (the OEM CNA stage).
     pub tones: Option<Vec<Box<[f32; 4096]>>>,
@@ -63,8 +66,14 @@ pub(crate) trait Engine: Sync {
         None
     }
 
-    /// The OEM noise reduction the render runs on the RPD picture first, if the engine has one.
-    fn nra(&self, _env: &Env) -> Option<pakon_image::nra::Nra> {
+    /// The OEM curve the render puts between the scene balance and the lens falloff, if the engine has one.
+    fn fugc(&self, _env: &Env) -> Option<Fugc> {
+        None
+    }
+
+    /// The OEM noise reduction the render runs on the RPD picture first, if the engine has one; `iso`: the
+    /// film's speed (0: not known).
+    fn nra(&self, _env: &Env, _iso: u32) -> Option<pakon_image::nra::Nra> {
         None
     }
 
@@ -96,14 +105,29 @@ pub(crate) trait Engine: Sync {
     }
 }
 
-/// The table render: density, NegMatrix, the roll's SCP LUTs when the engine made them, the scene balance,
-/// then the RPD profile's table (re-linked for saturation and tone).
+/// The table render: density, NegMatrix, the engine's stages in RPD ([`colour::Stages`]: noise reduction, the
+/// roll's SCP LUTs, the scene balance, FUGC, lens falloff, tone), then the RPD profile's table (re-linked for saturation and tone).
 pub(crate) fn render_table(r: &Renderer, o: &Oem, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>) -> Result<Rendered, String> {
     let t = match adj {
         Some(a) if a.saturation != 0 || a.tone != Tone::None => Some(r.table_for(&o.table, &r.profiles.join(r.engine.rpd_profile()), a)?),
         _ => None,
     };
-    let out = colour::render_oem_scp(part, &o.negmat, &o.lut, t.as_deref().unwrap_or(&o.table), r.scp_luts.as_deref(), r.balance_of(i).as_ref(), r.falloff.as_ref(), r.tone_of(i), r.nra.as_ref(), adj, r.grey);
+    let bal = r.balance_of(i);
+    let frame = r.frames.as_ref().and_then(|f| f.get(i));
+    // FUGC lies on the film base as the render's own shift moves it.
+    let curves = match (&r.fugc, frame, &bal) {
+        (Some(k), Some(f), Some(b)) => Some(k.curves(f.dmin, crate::whole(&b.offset))),
+        _ => None,
+    };
+    let stages = colour::Stages {
+        nra: r.nra.as_ref(),
+        scp_luts: r.scp_luts.as_deref(),
+        bal: bal.as_ref(),
+        fugc: curves.as_deref(),
+        falloff: r.falloff.as_ref().filter(|l| frame.is_none_or(|f| l.runs_at(f.exposure))),
+        tone: r.tone_of(i),
+    };
+    let out = colour::render_stages(part, &o.negmat, &o.lut, t.as_deref().unwrap_or(&o.table), &stages, adj, r.grey);
     let keep_colour = adj.is_some_and(|a| a.tone != Tone::None);
     let pos = if r.grey && !keep_colour { Picture16Owned::Grey(colour::to_grey(out.view())) } else { Picture16Owned::Rgb(out) };
     let u8s = output::to_u8(&pos.picture());

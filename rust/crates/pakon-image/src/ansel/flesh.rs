@@ -57,6 +57,8 @@ pub struct Flesh {
     share: f64,
     preference: f64,
     darken_only: bool,
+    /// Frames of an exposure level under this get no shift.
+    exposure_limit: f32,
 }
 
 /// What one flesh analysis found.
@@ -110,9 +112,6 @@ impl Flesh {
         if !flag(&d, "oneDTable")? || flag(&d, "useAdvanced")? || flag(&d, "useSmallAnalysisImage")? {
             return Err("only V1 flesh detection (oneDTable = 1, useAdvanced = 0, useSmallAnalysisImage = 0) is supported".into());
         }
-        if num(&d, "exposureLimit")? > 0.0 {
-            return Err("flesh exposureLimit over 0 needs an exposure a film scan does not have".into());
-        }
         let read = |name: &str| -> Result<Table, String> {
             Ok(Table {
                 offset: num(&d, &format!("{name}off"))?.trunc(),
@@ -135,6 +134,7 @@ impl Flesh {
             share: num(&d, "percentFleshAdj")?,
             preference: num(&d, "fleshPrefAdj")?,
             darken_only: flag(&d, "darkenOnly")?,
+            exposure_limit: num(&d, "exposureLimit")? as f32,
         };
         if !(f.axial > 0.0 && f.axial < 1.0 && (0.0..1.0).contains(&f.clip)) {
             return Err(format!("flesh axialProb {} / clipAmount {} out of range", f.axial, f.clip));
@@ -143,8 +143,9 @@ impl Flesh {
     }
 
     /// Flesh for one picture: `img` (rows, cols, 3) the analysis image the scene balance saw
-    /// (12-bit RPD), `sba` the scene balance's (R, G, B) shifts for it.
-    pub fn analyze(&self, img: ArrayView3<i16>, sba: [i16; 3]) -> Result<FleshResult, String> {
+    /// (12-bit RPD), `sba` the scene balance's (R, G, B) shifts for it and `exposure` its exposure level
+    /// ([`super::sba::FrameBalance::exposure`]).
+    pub fn analyze(&self, img: ArrayView3<i16>, sba: [i16; 3], exposure: f32) -> Result<FleshResult, String> {
         let (h, w, c) = img.dim();
         if c != 3 || h < 8 || w < 8 {
             return Err(format!("flesh picture {w}x{h}x{c} out of range"));
@@ -180,7 +181,7 @@ impl Flesh {
         let correction = -(off * if off < 0.0 { self.beta_under } else { self.beta_over });
         // The DLL takes each margin from the other side here.
         let fraction = count as f64 / ((w as i32 - 2 * my as i32) * (h as i32 - 2 * mx as i32)) as f64;
-        let shift = if fraction < self.least || self.darken_only && correction > 0.0 {
+        let shift = if fraction < self.least || exposure < self.exposure_limit || self.darken_only && correction > 0.0 {
             0
         } else {
             ftol(ftol(correction * self.share * NEUTRAL) as f64 - self.preference) as i16

@@ -15,6 +15,7 @@ pub mod dpi;
 pub mod dra;
 pub mod flesh;
 pub mod fos;
+pub mod fugc;
 pub mod kcdfs;
 pub mod pcode;
 pub mod picture;
