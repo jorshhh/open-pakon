@@ -226,15 +226,24 @@ pub(super) struct Cells {
 }
 
 impl Cells {
-    /// PSI 3's: it takes each cell's height from the picture's width and its width from the height.
+    /// PSI 3's: it takes each cell's height from the picture's width and its width from the height. In a
+    /// picture too short for that (a cut-off frame, a wide camera photo) the last cells would lie past its
+    /// end, where the DLL has nothing to read; ours are made lower until they fit.
     fn psi3(rows: usize, cols: usize) -> Cells {
         let pitch = [rows / GRID_H, cols / GRID_W];
-        Cells { origin: [(rows - pitch[0] * GRID_H) / 2, (cols - pitch[1] * GRID_W) / 2], pitch, size: [pitch[1], pitch[0]] }
+        let origin = [(rows - pitch[0] * GRID_H) / 2, (cols - pitch[1] * GRID_W) / 2];
+        let mut size = [pitch[1], pitch[0]];
+        if rows >= GRID_H && cols >= GRID_W {
+            // the rows the last cell runs on into, where it is wider than what is left of its own
+            let on = (origin[1] + (GRID_W - 1) * pitch[1] + size[1] - 1) / cols;
+            size[0] = size[0].min((rows - origin[0] - (GRID_H - 1) * pitch[0]).saturating_sub(on));
+        }
+        Cells { origin, pitch, size }
     }
 }
 
 impl Samples {
-    /// `img`: (rows, cols, 3) 12-bit RPD, landscape.
+    /// `img`: (rows, cols, 3) 12-bit RPD.
     fn new(img: ArrayView3<i16>, cells: &Cells, min_dmin: [i16; 3]) -> Result<Samples, String> {
         let (rows, cols, bands) = img.dim();
         let ([y0, x0], [down, across]) = (cells.origin, cells.size);
@@ -538,7 +547,7 @@ impl Balance {
         Ok(Frame::new(samples, dmin))
     }
 
-    /// Pass 1 for one frame. `img`: (rows, cols, 3) 12-bit RPD, landscape; `dmin` the film base (RPD).
+    /// Pass 1 for one frame. `img`: (rows, cols, 3) 12-bit RPD; `dmin` the film base (RPD).
     pub fn pass1(&self, img: ArrayView3<i16>, dmin: Option<[i64; 3]>) -> Result<Frame, String> {
         self.first(self.frame(img, dmin)?)
     }
@@ -927,7 +936,8 @@ impl RollBalance {
     }
 }
 
-/// Per-frame balances for analysis images (12-bit RPD, landscape), balanced
+/// Per-frame balances for analysis images (12-bit RPD, turned as the OEM has them:
+/// [`super::picture::lores_image`]), balanced
 /// against `roll` (the whole roll's analysis images; default the frames), and
 /// the roll's SCP LUTs when that stage ran. The OEM balances against the
 /// roll, not the frames picked. `dir`: `oem/ansel/sba`; `dpi`: a file of its `SbaDPI`.

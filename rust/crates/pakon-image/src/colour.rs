@@ -16,13 +16,14 @@ use crate::RAW_BLACK;
 /// RPD the contrast slope turns about (0x60E).
 pub const CONTRAST_PIVOT: f32 = 1550.0;
 
-/// OEM ColNeg shared log-density LUT: `3500 * log10(16383 / i)`, 16383 at 0
-/// (`_c41_lut`, computed in f64, stored f32).
+/// OEM ColNeg shared log-density LUT: `3500 * log10(16383 / i)`, 16383 at 0, in whole numbers, cut and
+/// not rounded, as `TLB.dll` keeps it (u16). With the fractions left in, 14 % of TLX's own RPD samples
+/// come out 1 too high.
 pub fn c41_lut() -> Vec<f32> {
     (0..16384)
         .map(|i| {
             let v = if i < 1 { 16383.0 } else { 3500.0 * (16383.0 / (i as f64).max(1.0)).log10() };
-            v.clamp(0.0, 16383.0) as f32
+            v.clamp(0.0, 16383.0).floor() as f32
         })
         .collect()
 }
@@ -913,6 +914,17 @@ mod tests {
             m[c][9] = base + 100.0 * c as f32;
         }
         m
+    }
+
+    /// `TLB.dll` keeps the curve in u16: whole numbers, cut, not rounded.
+    #[test]
+    fn density_lut_is_cut_to_whole_numbers() {
+        let lut = c41_lut();
+        assert_eq!((lut.len(), lut[0], lut[16383]), (16384, 16383.0, 0.0));
+        // Kodak's _ClientColNegLut.txt: 14750.3770, 13696.7720, 13080.4526, 12643.1670, 11589.5621
+        assert_eq!([lut[1], lut[2], lut[3], lut[4], lut[8]], [14750.0, 13696.0, 13080.0, 12643.0, 11589.0]);
+        assert!(lut.iter().all(|v| v.fract() == 0.0));
+        assert!(lut[1..].windows(2).all(|w| w[0] >= w[1]));
     }
 
     /// A grey the scene balance has put at the pivot stays there under any contrast, whatever each

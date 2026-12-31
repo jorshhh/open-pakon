@@ -1061,7 +1061,7 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
         }
     };
     let run = || -> Result<OemBalance, String> {
-        let (imgs, roll) = analysis_images_dedup(crops, roll, |c| picture::analysis_image(c, &oem.negmat, &oem.lut));
+        let (imgs, roll) = analysis_images_dedup(crops, roll, |c| picture::lores_image(c, &oem.negmat, &oem.lut));
         let dpi = match dpi {
             Some(d) => d.to_string(),
             None => sba::dpi_for(&dir, None, None, sba::SOURCE_NEGATIVE_35)?,
@@ -3313,12 +3313,12 @@ mod tests {
                 continue;
             }
             let (w, h, frames, code) = (w as usize, h as usize, frames as usize, (product as i32, generation as i32));
-            // the frames along the strip, each a quarter turn from how the DLL has it
-            let mut ribbon = Array3::<u16>::zeros((w * frames, h, 3));
+            // the frames along the strip, each half round from how the DLL has it, as `lores_image` turns them
+            let mut ribbon = Array3::<u16>::zeros((h * frames, w, 3));
             for k in 0..frames {
                 let v = u16s(&dir.join(format!("frame_{:02}.u16", k + 1)));
                 for ((y, x, c), v) in (0..3 * w * h).map(|i| ((i / w % h, i % w, i / (w * h)), v[i])) {
-                    ribbon[(k * w + x, h - 1 - y, c)] = pakon_image::RAW_BLACK as u16 + 4 * (v + 1);
+                    ribbon[(k * h + h - 1 - y, w - 1 - x, c)] = pakon_image::RAW_BLACK as u16 + 4 * (v + 1);
                 }
             }
             let work = std::env::temp_dir().join(format!("pakon-roll-test-{}-psi3-{name}", std::process::id()));
@@ -3328,13 +3328,13 @@ mod tests {
             let mut env = Env::from_env_with_eeprom(&repo, None);
             env.work_dir = work.clone();
             env.scp = scp;
-            let centres: Vec<i64> = (0..frames).map(|k| (k * w + w / 2) as i64).collect();
+            let centres: Vec<i64> = (0..frames).map(|k| (k * h + h / 2) as i64).collect();
             let req = ExportRequest {
                 ribbon: work.join("ribbon.npy"),
                 base: [60000.0; 3],
                 centres: centres.clone(),
-                rotate: 90,
-                frame_w: w,
+                rotate: 180,
+                frame_w: h,
                 roll_centres: Some(centres.clone()),
                 sba_dpi: Some(sba::dpi_for(&sba::sba_dir(&repo), Some(code.0), Some(code.1), sba::SOURCE_NEGATIVE_35).unwrap()),
                 scene_dmin: (r != 0).then_some([r, g, b]),
