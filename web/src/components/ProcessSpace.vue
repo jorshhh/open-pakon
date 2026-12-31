@@ -20,6 +20,18 @@ const eeprom = computed(() => {
   const e = app.status?.roll_eeprom;
   return roll.path && e?.missing && e.path === roll.path ? e : null;
 });
+const eepromMsg = computed(() => {
+  const e = eeprom.value;
+  if (!e) return '';
+  if (e.serial != null) {
+    return e.archive
+      ? `No calibration saved for scanner #${e.serial} — using another scanner's colours for now. Plug it in once to save it.`
+      : `No calibration saved for scanner #${e.serial} — using generic colours for now. Plug it in once to save it.`;
+  }
+  return e.archive
+    ? "This scan doesn't say which scanner made it — using the most recent scanner's colours. Plug in the original scanner to match it."
+    : 'No scanner calibration saved on this computer — using generic colours for now. Plug your scanner in once to read it.';
+});
 
 const pencil = '<path d="M4 20h4L19 9l-4-4L4 16z"/><path d="M13 7l4 4"/>';
 // another roll of the same kind: a scan's .raw, or a folder of planar RAWs
@@ -38,9 +50,7 @@ const changeTip = computed(() => (roll.planar ? 'Open another folder of planar R
         <div :class="['truncate text-body', roll.path ? 'font-semibold' : 'text-muted']">{{ name }}</div>
         <div v-if="dir" class="mt-0.5 truncate text-small text-muted">{{ dir }}</div>
         <div v-if="dx" class="mt-0.5 truncate text-small text-muted">{{ dx }}</div>
-        <div v-if="eeprom" class="mt-0.5 text-small text-danger" :title="eeprom.why">
-          {{ eeprom.archive ? "No EEPROM archive for the scanner of this roll: another unit's colour matrix stands in." : "No EEPROM archive for the scanner of this roll: colours without a unit matrix." }} Connect that scanner once to read it.
-        </div>
+        <div v-if="eeprom" class="mt-0.5 text-small text-danger" :title="eeprom.why">{{ eepromMsg }}</div>
       </div>
       <Btn variant="ghost" icon :title="changeTip" :aria-label="changeTip" :disabled="roll.processing" @click="change">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="square" aria-hidden="true" v-html="pencil"></svg>

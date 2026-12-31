@@ -403,7 +403,7 @@ impl App {
             if own.is_some() {
                 eprintln!("[eeprom] {name}: colour matrices from the scan");
             } else if choice.is_missing() {
-                eprintln!("[eeprom] WARNING {name}: {}; rendered with another unit's colour matrix, or none", choice.describe());
+                eprintln!("[eeprom] WARNING {name}: {}", choice.describe());
             } else {
                 eprintln!("[eeprom] {name}: {}", choice.describe());
             }
@@ -413,6 +413,7 @@ impl App {
         env.low_memory = env.low_memory || self.settings.low_memory();
         env.stand_in = choice.stands_in();
         env.unit_matrices = own;
+        env.scan_model = raw.and_then(pakon_roll::raw_model);
         env
     }
 
@@ -438,7 +439,8 @@ impl App {
         let v = serde_json::json!({
             "path": raw.to_string_lossy(),
             "archive": c.dir.as_ref().and_then(|d| d.file_name()).map(|n| n.to_string_lossy().into_owned()),
-            "why": if own { "colour matrices from the scan".to_string() } else { c.describe() },
+            "serial": c.missing_serial(),
+            "why": if own { "Using colour calibration saved in this scan.".to_string() } else { c.describe() },
             "from_scan": own,
             "missing": !own && c.is_missing(),
         });

@@ -1,10 +1,10 @@
 //! PSI 3.x: the Kodak Ansel NRA noise reduction and scene balance (with its SCP and flesh stages; `PAKON_OEM_CNA=1` adds each frame's CNA tone scale, a Premium Color Path stage) and PSI 3's `rpd.pf`
 //! (followed by PSI 2.4's EBP stages when `PAKON_PSI3_EBP=1`: an experiment, PSI 3 itself runs no EBP on
 //! colour negative). Sliders act on the RPD image before the
-//! table; the render is the table render. Needs the unit's EEPROM archive.
+//! table; the render is the table render. Falls back to the per-model default NegMatrix when no archive is present.
 
 use ndarray::ArrayView3;
-use pakon_image::colour::Adjust;
+use pakon_image::colour::{Adjust, Matrix};
 use pakon_image::ebp::{self, Gamma, HqParams};
 use pakon_image::psi24;
 
@@ -36,6 +36,10 @@ impl Engine for Psi3 {
 
     fn rpd_table(&self) -> &'static [u8] {
         pakon_image::RPD_TABLE_U8
+    }
+
+    fn generic_neg_matrix(&self, env: &Env) -> Option<Matrix> {
+        Some(env.default_neg_matrix())
     }
 
     fn falloff(&self, env: &Env) -> Option<pakon_image::colour::Falloff> {

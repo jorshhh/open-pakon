@@ -47,8 +47,8 @@ const summary = computed(() => [
 // Only the exception is worth a word: no calibration data, so the scan is
 // a replay.
 const replayTitle = computed(() => st.value?.eeprom_unit?.error
-  ? `EEPROM: ${st.value.eeprom_unit.error}`
-  : 'The EEPROM is read once the scanner is warm; until then scans are replayed');
+  ? `Scanner calibration couldn't be read: ${st.value.eeprom_unit.error}`
+  : "Scanner calibration hasn't been read yet — using the default scan profile until it is.");
 
 const scanning = ref(false);
 const ejecting = ref(false);
@@ -270,7 +270,7 @@ const grid3 = cells + ' min-[761px]:grid-cols-3';
       </Btn>
       <MsgLine :msg="app.scanMsg" />
       <span class="flex-1"></span>
-      <MsgLine v-if="!st?.eeprom" :msg="{ text: 'Replayed scan', title: replayTitle }" />
+      <MsgLine v-if="!st?.eeprom" :msg="{ text: 'Fallback scan mode', title: replayTitle }" />
     </div>
     <!-- a warm scanner Pakon did not start -->
     <div v-if="st?.foreign_firmware === true"

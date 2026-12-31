@@ -302,11 +302,14 @@ another unit's lends only its colour matrices, not its CCD flat field; when
 the roll's unit is not known, the archive taken may be its own, and a raw
 without a flat field of its own takes that archive's, as before.
 
-With no archive at all, PSI 2.4 takes its generic matrix,
-`_ClientColNegMat.txt` (the F-235 engine's), slides the factory PosMatrix,
-and PSI 3, which has no generic matrix, is not offered. The log names
+With no archive at all (and no matrices recorded in `<raw>.json`), both
+PSI 3 and PSI 2.4 fall back to a colour-only default Pakon `NegMatrix`
+(picking the F-135 vs F-135+ default when the scan's model or duties
+identify it, else F-135+), slides take the factory `PosMatrix`, and the
+page warns that generic colours are in use. These colour-only defaults are
+never used for hardware scanning or eject. The log names
 the source for each roll and why, e.g.
-`EEPROM F135PLUS-1234-… (serial 1234 from the scan)`. Scanning and eject
+`Using calibration for scanner #1234 (F135PLUS-1234-…).`. Scanning and eject
 always use the connected scanner's archive. `PAKON_EEPROM_DIR=DIR` is a
 manual override: it wins over all of these, for every roll.
 

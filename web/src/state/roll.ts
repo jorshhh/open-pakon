@@ -179,7 +179,7 @@ export async function openRaw(path: string): Promise<string | null> {
   roll.pending = true;
   roll.meta = null;
   roll.crops = [];
-  roll.wait = { title: 'Not processed yet', msg: 'Choose the film in Process, then Process.', pct: null };
+  roll.wait = { title: 'Not processed yet', msg: 'Pick the film type in Process, then click Process.', pct: null };
   roll.procMsg = msg('Choose the film, then press Process.');
   return null;
 }
