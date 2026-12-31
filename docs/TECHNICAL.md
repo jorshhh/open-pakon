@@ -283,6 +283,7 @@ missing required field answers 422.
 | `/api/process` | POST, stream | Prescan: builds and caches the ribbon, renders the preview strip |
 | `/api/autoframe` | POST, stream | Places a crop on every picture with the OEM framing (`full`, `half`, `pano`) |
 | `/api/preview` | GET | The preview strip (JPEG) |
+| `/api/loupe` | GET | `row`, `column`, `rows`, `columns`: that part of the open roll at full resolution as a JPEG with its shadows lifted, for the corner loupes in Frames |
 | `/api/engines` | GET | The colour engines for `film` (default `c41`; none for `slide`), the default first: `id` (what `color_engine` takes), `name`, `about`, `adjustable` (the edits render with it here). The prescan's `done` event carries the same list as `engines` |
 | `/api/adjust/open` | POST, stream | Adjust: renders the boxes small and works out the roll's scene balance, for the previews; `color_engine` (an engine's `id`: `psi3` (default), `psi3premium`, `psi24`), or `engine`: a registered engine's `id`, which renders instead |
 | `/api/adjust/{n}` | GET | Frame `n`'s preview (JPEG), its long side at `px` or under, with the edits in the query: `red`, `green`, `blue`, `brightness`, `contrast`, `saturation` (TLX units), `rotate` (degrees clockwise), `flip_h`, `flip_v`, `extra` (a registered engine's control values, comma-separated), and the roll's `sharpen` (`off`, `low`, `medium`, `high`; made on the preview, so a rough guide to the export's) |

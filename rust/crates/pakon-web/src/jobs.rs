@@ -426,6 +426,28 @@ pub async fn api_preview(State(app): State<Arc<App>>, Query(q): Query<std::colle
     jpeg_response(path, immutable).await.unwrap_or_else(|| error(StatusCode::NOT_FOUND, "no preview"))
 }
 
+/// A small part of the open roll at full resolution, for the corner loupe:
+/// `row`, `column`, `rows`, `columns` in scan pixels.
+pub async fn api_loupe(State(app): State<Arc<App>>, Query(q): Query<std::collections::HashMap<String, String>>) -> Response {
+    let number = |name: &str| q.get(name).and_then(|v| v.parse::<usize>().ok()).filter(|v| *v < 1 << 32);
+    let (Some(row), Some(column), Some(rows), Some(columns)) = (number("row"), number("column"), number("rows"), number("columns")) else {
+        return missing("row, column, rows, columns");
+    };
+    let (meta, raw) = {
+        let roll = app.roll();
+        match roll.processed() {
+            Ok(meta) => (meta, roll.scan_path.clone()),
+            Err(why) => return error(StatusCode::CONFLICT, why),
+        }
+    };
+    let env = app.env_for(raw.as_deref());
+    match tokio::task::spawn_blocking(move || pakon_roll::loupe(&env, &meta, row..row + rows, column..column + columns)).await {
+        Ok(Ok(bytes)) => ([(CONTENT_TYPE, "image/jpeg"), (axum::http::header::CACHE_CONTROL, "private, max-age=3600")], bytes).into_response(),
+        Ok(Err(why)) => error(StatusCode::BAD_REQUEST, why),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal error, see the app's log"),
+    }
+}
+
 /// The colour engines, the default first, for `?film=` (default c41):
 /// each one's id (what `color_engine` takes), name, one line about it, and
 /// whether the adjustments render with it here (the scanner's archive or a

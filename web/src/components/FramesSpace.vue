@@ -3,13 +3,14 @@
 // takes them from there.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { post } from '../api';
-import { app, showSpace } from '../state/app';
+import { app, rememberedRef, showSpace } from '../state/app';
 import { roll } from '../state/roll';
 import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
 import InfoTip from '../ui/InfoTip.vue';
 import KeyHints from '../ui/KeyHints.vue';
 import ProgressBar from '../ui/ProgressBar.vue';
+import CornerLoupe from './CornerLoupe.vue';
 
 const meta = computed(() => roll.meta);
 const KEYS = [
@@ -20,6 +21,7 @@ const KEYS = [
   { keys: ['↑', '↓'], what: 'previous / next' },
   { keys: ['Enter'], what: 'add' },
   { keys: ['Delete'], what: 'remove' },
+  { keys: [/Mac/.test(navigator.platform) ? '⌥' : 'Alt'], what: 'hold: magnify the corners' },
 ];
 const shown = computed(() => app.space === 'frames' && !!meta.value);
 
@@ -30,6 +32,8 @@ const inner = ref<HTMLElement | null>(null);
 const zoom = ref(1);              // strip px per preview px
 
 watch(meta, m => { if (m) format.value = m.format || 'full'; });
+
+const LOUPE_SWITCH_PX = 48;       // the loupes' switch under the strip
 
 // The strip is drawn `zoom` times the preview JPEG, sized in a single pass
 // from the strip container's top edge to the bottom bar so Frames fits
@@ -44,7 +48,7 @@ async function fitStrip(resetScroll = true) {
   const top = el.getBoundingClientRect().top + window.scrollY;
   const below = parseFloat(getComputedStyle(document.body).paddingBottom) || 0;
   // Reserve padding/borders/scrollbar inside `.strip` (~52 px) + card bottom (~28 px).
-  const avail = Math.floor(window.innerHeight - top - below - 80);
+  const avail = Math.floor(window.innerHeight - top - below - 80 - LOUPE_SWITCH_PX);
   zoom.value = Math.max(MIN, Math.min(MAX, avail)) / m.preview_h;
   await nextTick();
   if (resetScroll) {
@@ -63,6 +67,23 @@ const onResize = () => {
     fitStrip(false);
   });
 };
+
+// Loupes over the selected box's corners: while Option (Alt) is held, or for
+// as long as the switch under the strip is ticked.
+const loupeSel = rememberedRef('pakon-frames-loupes', 'off', ['off', 'on'] as const);
+const loupeHeld = ref(false);
+const loupe = computed(() => loupeHeld.value || loupeSel.value === 'on');
+function toggleLoupe() {
+  loupeSel.value = loupeSel.value === 'on' ? 'off' : 'on';
+  wrap.value?.focus({ preventScroll: true });   // the arrow keys go on working
+}
+function onLoupeKey(event: KeyboardEvent) {
+  if (event.key !== 'Alt') return;
+  loupeHeld.value = event.type === 'keydown' && shown.value;
+  if (shown.value) event.preventDefault();   // Windows: not the menu bar
+}
+const releaseLoupe = () => { loupeHeld.value = false; };   // the key went up in another window
+const stripScroll = ref(0);
 
 const pxPerRow = () => (meta.value ? meta.value.scale * zoom.value : 1);   // full row -> strip px
 const stripW = computed(() => (meta.value ? Math.round(meta.value.preview_w * zoom.value) : 0));
@@ -116,6 +137,25 @@ const boxes = computed(() => roll.crops.map((cp, i) => {
   return { i, left: cp.c * pxPerRow() - w / 2, width: w };
 }));
 const active = computed(() => boxes.value[roll.cur] ?? null);
+
+// The selected box's corners, for the loupes: where they are on the scan and
+// on the page (from the strip's frame). One scrolled out of view has none.
+const LOUPE_MAX_DIAMETER = 200, LOUPE_MIN_DIAMETER = 60, LOUPE_APART = 16;
+const corners = computed(() => {
+  const m = meta.value, box = roll.crops[roll.cur], el = wrap.value, film = inner.value;
+  if (!loupe.value || !m || !box || !el || !film) return [];
+  const top = el.clientTop + film.offsetTop;
+  const diameter = Math.round(Math.max(LOUPE_MIN_DIAMETER, Math.min(LOUPE_MAX_DIAMETER, box.w * pxPerRow() - LOUPE_APART, stripH.value - LOUPE_APART)));
+  return (['top', 'bottom'] as const).flatMap(side => (['left', 'right'] as const).map(end => {
+    const row = end === 'left' ? box.c - box.w / 2 : box.c + box.w / 2;
+    return {
+      side, end, row, diameter,
+      column: side === 'top' ? m.cols : 0,
+      x: el.clientLeft + row * pxPerRow() - hiddenPx.value - stripScroll.value,
+      y: side === 'top' ? top : top + stripH.value,
+    };
+  })).filter(corner => corner.x >= 0 && corner.x <= el.offsetWidth);
+});
 
 // Strip mode: where each cut strip starts on the film strip.
 const strips = computed(() => meta.value?.strips ?? []);
@@ -276,9 +316,18 @@ function onKey(e: KeyboardEvent) {
   else return;
   e.preventDefault();
 }
-onMounted(() => { window.addEventListener('keydown', onKey); window.addEventListener('resize', onResize); });
+onMounted(() => {
+  window.addEventListener('keydown', onKey);
+  window.addEventListener('keydown', onLoupeKey);
+  window.addEventListener('keyup', onLoupeKey);
+  window.addEventListener('blur', releaseLoupe);
+  window.addEventListener('resize', onResize);
+});
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey);
+  window.removeEventListener('keydown', onLoupeKey);
+  window.removeEventListener('keyup', onLoupeKey);
+  window.removeEventListener('blur', releaseLoupe);
   window.removeEventListener('resize', onResize);
   if (resizeRaf) cancelAnimationFrame(resizeRaf);
   if (dragRaf) cancelAnimationFrame(dragRaf);
@@ -305,7 +354,8 @@ onBeforeUnmount(() => {
 
     <div class="mt-3.5 flex items-start gap-4">
     <div class="min-w-0 flex-1">
-    <div ref="wrap" tabindex="-1" class="strip relative overflow-x-auto overflow-y-hidden border-2 border-ink bg-ink py-2.5 outline-none">
+    <div class="relative">
+    <div ref="wrap" tabindex="-1" @scroll="stripScroll = ($event.target as HTMLElement).scrollLeft" class="strip relative overflow-x-auto overflow-y-hidden border-2 border-ink bg-ink py-2.5 outline-none">
       <div ref="inner" class="relative my-2 leading-0" :style="{ width: stripW + 'px', marginLeft: -hiddenPx + 'px' }" @click.self="stripClick">
         <img :src="'/api/preview?t=' + roll.previewStamp" alt="film strip" class="block max-w-none"
              :style="{ width: stripW + 'px', height: stripH + 'px' }" @click="stripClick">
@@ -340,6 +390,20 @@ onBeforeUnmount(() => {
           </div>
         </template>
       </div>
+    </div>
+    <!-- over the strip, not in it: they reach past its edges -->
+    <TransitionGroup enter-active-class="transition-[opacity,scale] duration-150 ease-out motion-reduce:transition-none"
+                     leave-active-class="transition-[opacity,scale] duration-100 ease-in motion-reduce:transition-none"
+                     enter-from-class="scale-85 opacity-0" leave-to-class="scale-85 opacity-0">
+      <CornerLoupe v-for="{ x, y, ...corner } in corners" :key="corner.side + corner.end" v-bind="corner" class="z-40" :style="{ left: x + 'px', top: y + 'px' }" />
+    </TransitionGroup>
+    </div>
+    <div class="mt-3 flex items-center gap-2">
+      <label class="inline-flex cursor-pointer items-center gap-2 font-mono text-body font-semibold uppercase">
+        <input type="checkbox" :checked="loupeSel === 'on'" @change="toggleLoupe">
+        Show corner loupes (use alt key to see momentarily)
+      </label>
+      <InfoTip label="About the corner loupes" tip="Shadows are brightened in the loupes, so a dark picture's edge shows against unexposed film. Don't judge exposure or colour by them: the strip and the exports are unchanged." />
     </div>
     </div>
 
