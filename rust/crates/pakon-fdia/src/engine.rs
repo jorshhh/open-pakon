@@ -230,8 +230,9 @@ impl EngineFactory for Fdia {
     fn about(&self) -> &'static str {
         "The look of Fuji's Frontier minilab software, for colour negatives."
     }
-    // the bundle loaded and checked, not only its manifest present: a broken bundle is not offered
-    fn available(&self) -> bool { assets::shared().is_ok() }
+    // the bundle loaded and checked, not only its manifest present: a broken bundle is not offered;
+    // fdia8 also needs the optional 8-bit integer cubes (c3d_i, out_i).
+    fn available(&self) -> bool { assets::shared().is_ok_and(|a| !self.ref8 || a.has_int_cubes()) }
     /// fdia8 is the reference: by id only (PAKON_ENGINE, scripts), not on the page.
     fn listed(&self) -> bool { !self.ref8 }
     fn controls(&self) -> Vec<Control> { fdia_controls(class_stage_on() && assets::shared().is_ok_and(|a| a.uo.is_some())) }
@@ -349,6 +350,10 @@ impl RollEngine for Roll {
         let f = self.roll.render_float_preview_u16(i, h, w, hash_part(part), || contiguous_u16(part), &c, PREVIEW_WORKERS)?;
         let r: Vec<u8> = f.iter().map(|&v| v.clamp(0.0, 255.0).round() as u8).collect();
         Array3::from_shape_vec(shape, r).map_err(err)
+    }
+
+    fn release_kept(&self) {
+        self.roll.release_kept();
     }
 }
 
@@ -754,7 +759,14 @@ mod tests {
             ("faces_off", with_x(Adjust::default(), &[(X_FACES, 1)])),
         ];
 
+        let has_int = assets::shared().unwrap().has_int_cubes();
+        assert_eq!(Fdia { ref8: false }.available(), true);
+        assert_eq!(Fdia { ref8: true }.available(), has_int);
+
         for ref8 in [false, true] {
+            if ref8 && !has_int {
+                continue;
+            }
             let fdia = Fdia { ref8 };
             let r = fdia.open(&ctx, &views).unwrap();
             for (name, adj) in &sliders {
@@ -807,10 +819,12 @@ mod tests {
             let diff16 = u16_1.iter().zip(&u16_4).filter(|(a, b)| a != b).count();
             assert_eq!(diff16, 0, "fdia {label}: workers=4 differed from workers=1 in {diff16} u16 values");
 
-            let b1 = roll.render_ref8_preview(0, h, w, h1, || scan_of(frame.view()), &c, 1).unwrap();
-            let b4 = roll.render_ref8_preview(0, h, w, h1 ^ 1, || scan_of(frame.view()), &c, 4).unwrap();
-            let diff8 = b1.iter().zip(&b4).filter(|(a, b)| a != b).count();
-            assert_eq!(diff8, 0, "fdia8 {label}: workers=4 differed from workers=1 in {diff8} bytes");
+            if roll.assets.has_int_cubes() {
+                let b1 = roll.render_ref8_preview(0, h, w, h1, || scan_of(frame.view()), &c, 1).unwrap();
+                let b4 = roll.render_ref8_preview(0, h, w, h1 ^ 1, || scan_of(frame.view()), &c, 4).unwrap();
+                let diff8 = b1.iter().zip(&b4).filter(|(a, b)| a != b).count();
+                assert_eq!(diff8, 0, "fdia8 {label}: workers=4 differed from workers=1 in {diff8} bytes");
+            }
         }
     }
 
@@ -847,9 +861,11 @@ mod tests {
                 let f1 = fdia_core::render16::to_uint16(&r_scan.render_float(i, &s, &c).unwrap());
                 let f2 = fdia_core::render16::to_uint16(&r_fused.render_float(i, &s, &c).unwrap());
                 assert_eq!(f1, f2, "{recipe:?} frame {i} render16 mismatch");
-                let b1 = r_scan.render_ref8(i, &s, &c).unwrap();
-                let b2 = r_fused.render_ref8(i, &s, &c).unwrap();
-                assert_eq!(b1, b2, "{recipe:?} frame {i} render8 mismatch");
+                if r_scan.assets.has_int_cubes() {
+                    let b1 = r_scan.render_ref8(i, &s, &c).unwrap();
+                    let b2 = r_fused.render_ref8(i, &s, &c).unwrap();
+                    assert_eq!(b1, b2, "{recipe:?} frame {i} render8 mismatch");
+                }
             }
         }
     }
@@ -882,9 +898,35 @@ mod tests {
             let f_u16 = fdia_core::render16::to_uint16(&roll.render_float_u16(i, &raw_c, vh, vw, &c).unwrap());
             assert_eq!(f_u16, f_ref, "frame {i} render_float_u16 mismatch");
 
-            let b_ref = roll.render_ref8(i, &s, &c).unwrap();
-            let b_u16 = roll.render_ref8_u16(i, &raw_c, vh, vw, &c).unwrap();
-            assert_eq!(b_u16, b_ref, "frame {i} render_ref8_u16 mismatch");
+            if roll.assets.has_int_cubes() {
+                let b_ref = roll.render_ref8(i, &s, &c).unwrap();
+                let b_u16 = roll.render_ref8_u16(i, &raw_c, vh, vw, &c).unwrap();
+                assert_eq!(b_u16, b_ref, "frame {i} render_ref8_u16 mismatch");
+            } else {
+                assert!(roll.render_ref8(i, &s, &c).is_err(), "render_ref8 must error cleanly when optional *_i cubes are absent");
+            }
         }
+    }
+
+    #[test]
+    fn release_kept_drops_preview_caches_and_renders_identically() {
+        if !assets::available() {
+            return;
+        }
+        let (h, w) = (64usize, 96usize);
+        let mut raw = vec![0u16; h * w * 3];
+        let mut x = 424242u64;
+        for v in &mut raw {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = 5000 + ((x >> 48) as u16 % 20000);
+        }
+        let frame = Array3::from_shape_vec((h, w, 3), raw).unwrap();
+        let views = [frame.view()];
+        let ctx = EngineCtx { eeprom_dir: None, leader: None, duty_ratio: None, progress: None };
+        let r = Fdia { ref8: false }.open(&ctx, &views).unwrap();
+        let before = r.render_preview_u8(0, frame.view(), None, 2).unwrap();
+        r.release_kept();
+        let after = r.render_preview_u8(0, frame.view(), None, 2).unwrap();
+        assert_eq!(before, after);
     }
 }

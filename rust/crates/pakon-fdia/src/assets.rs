@@ -34,7 +34,17 @@ struct FileEntry { size: usize, sha256: String }
 struct CubeScal { n1: i64, outmax: f64 }
 
 #[derive(Deserialize)]
-struct Scalars { c3d_f: CubeScal, out_f: CubeScal, c3d_i: CubeScal, out_i: CubeScal, prescan_long: usize, base_pct: f64, codes_per_d: f64 }
+struct Scalars {
+    c3d_f: CubeScal,
+    out_f: CubeScal,
+    #[serde(default)]
+    c3d_i: Option<CubeScal>,
+    #[serde(default)]
+    out_i: Option<CubeScal>,
+    prescan_long: usize,
+    base_pct: f64,
+    codes_per_d: f64,
+}
 
 #[derive(Deserialize)]
 struct Manifest { format: u32, #[serde(default)] fdia_port: String, files: BTreeMap<String, FileEntry>, scalars: Scalars }
@@ -163,8 +173,9 @@ pub struct FdiaAssets {
     pub unit_ref_jacobian: [f64; 9],
     pub c3d_f: cube_float::Cube,
     pub out_f: cube_float::Cube,
-    pub c3d_i: cube::Cube,
-    pub out_i: cube::Cube,
+    /// Optional 8-bit integer cubes (`c3d_i`, `out_i`), only needed for `fdia8` / parity checks.
+    pub c3d_i: Option<cube::Cube>,
+    pub out_i: Option<cube::Cube>,
     /// The static head of Hyper-Sharpness's parameter block (`sharp_static.bin`), for `fdia_core::sharp::Tables`.
     pub sharp_static: Vec<u8>,
     /// Profile `pakon-pc-oni`'s fit (`fit_pconi_base.json`).
@@ -260,6 +271,11 @@ impl UoAssets {
 }
 
 impl FdiaAssets {
+    /// Whether the optional 8-bit integer cubes (`c3d_i`, `out_i`, used only by `fdia8` / parity) are present.
+    pub fn has_int_cubes(&self) -> bool {
+        self.c3d_i.is_some() && self.out_i.is_some()
+    }
+
     /// Whether the bundle carries `p`'s matrix, NegaInput and fit.
     pub fn has_profile(&self, p: Profile) -> bool {
         match p {
@@ -335,7 +351,16 @@ impl FdiaAssets {
         } else {
             None
         };
+        let has_icube = |n: &str| ["k", "idx", "w"].iter().all(|ext| m.files.contains_key(&format!("{n}.{ext}")));
         let s = &m.scalars;
+        let c3d_i = match (&s.c3d_i, has_icube("c3d_i")) {
+            (Some(sc), true) => Some(icube("c3d_i", sc)?),
+            _ => None,
+        };
+        let out_i = match (&s.out_i, has_icube("out_i")) {
+            (Some(sc), true) => Some(icube("out_i", sc)?),
+            _ => None,
+        };
         Ok(FdiaAssets {
             fuji: analysis::Fuji::new(&read("nega_ref.bin")?, &nega_ae)?,
             ht_tbl: read("ht_tbl.bin")?,
@@ -350,8 +375,8 @@ impl FdiaAssets {
             unit_ref_jacobian: arr(f64s("unit_ref_jacobian.f64")?, "unit_ref_jacobian.f64")?,
             c3d_f: fcube("c3d_f", &s.c3d_f)?,
             out_f: fcube("out_f", &s.out_f)?,
-            c3d_i: icube("c3d_i", &s.c3d_i)?,
-            out_i: icube("out_i", &s.out_i)?,
+            c3d_i,
+            out_i,
             sharp_static: read("sharp_static.bin")?,
             pconi_base,
             prescan_long: s.prescan_long,
@@ -413,6 +438,7 @@ mod tests {
     fn loads_uo_assets_and_selects_tbl() {
         if !available() || !default_dir().join("manifest_uo.json").is_file() { return; }
         let a = FdiaAssets::load(default_dir()).unwrap();
+        assert!(!a.has_int_cubes(), "shipped bundle omits optional *_i cubes");
         let uo = a.uo.as_ref().expect("manifest_uo.json present -> uo Some");
         assert_eq!(uo.det_long, 375);
         assert_eq!(uo.base_long, 1500);

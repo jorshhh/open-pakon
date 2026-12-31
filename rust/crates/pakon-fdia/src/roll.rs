@@ -897,6 +897,22 @@ impl FdiaRoll {
     pub fn len(&self) -> usize { self.ff.len() }
     pub fn is_empty(&self) -> bool { self.ff.is_empty() }
 
+    /// Drop transient preview/statistics caches (post buffers and 800 px chained HT stat images)
+    /// before an export or when kept in the background; roll-wide analysis stays so exports reuse it.
+    pub fn release_kept(&self) {
+        let mut g = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        g.post16_cache.clear();
+        g.post8_cache.clear();
+        g.ht_stat_img.clear();
+    }
+
+    fn int_cubes(&self) -> Result<(&fdia_core::cube::Cube, &fdia_core::cube::Cube), String> {
+        match (&self.assets.c3d_i, &self.assets.out_i) {
+            (Some(c3d), Some(out)) => Ok((c3d, out)),
+            _ => Err("FDIA: fdia8 needs the optional 8-bit integer cubes (c3d_i, out_i), which are not in this bundle".into()),
+        }
+    }
+
     /// Do the roll-wide work every first render waits on, now, naming each part through `step`: the face detector
     /// (`face_roll`, which also fills `cls_off`), then the exposure (`ff_and_ht(true)`: class-stage DENSITY, the X0
     /// HYPER_TONE information; and the under/over compensation at the default levels `u`, `o`, or in base mode the
@@ -1488,6 +1504,7 @@ impl FdiaRoll {
         F: FnOnce() -> Scan,
     {
         let a = &*self.assets;
+        let (c3d_i, out_i) = self.int_cubes()?;
         let (ft, ff_ht) = self.frame_tables(i, c)?;
         let p_ht = ht_block::p_of(units::dcmy_offsets(c.d, c.c, c.m, c.y));
         let key: PostCacheKey = (i, h, w, part_hash);
@@ -1537,7 +1554,7 @@ impl FdiaRoll {
             tab: ft.tab, off: ft.off, coff: ft.coff, g: ft.g, res, x23, fe, post_m, fit: Some(self.fit.x.clone()), blsl: None,
             dcmy: [c.d, c.c, c.m, c.y], ck: c.ck, ht, sharp: c.sharp, tone: None, sat: c.sat,
             ps: 0.0, pm: 0.0, ph: 0.0, bs: [0.0; 3], bh: [0.0; 3], ci: 0.0,
-            stdtone: std::borrow::Cow::Borrowed(&a.stdtone), c3d: std::borrow::Cow::Borrowed(&a.c3d_i), out: std::borrow::Cow::Borrowed(&a.out_i), aza: Vec::new(), sharp_tabs: fdia_core::sharp::Tables { stat: &a.sharp_static, fuji: None }, uo: ft.uo_tab, gb: ft.gb, preview,
+            stdtone: std::borrow::Cow::Borrowed(&a.stdtone), c3d: std::borrow::Cow::Borrowed(c3d_i), out: std::borrow::Cow::Borrowed(out_i), aza: Vec::new(), sharp_tabs: fdia_core::sharp::Tables { stat: &a.sharp_static, fuji: None }, uo: ft.uo_tab, gb: ft.gb, preview,
             workers,
         };
         Ok(render8::render8(&post, h, w, &p)?.0)
@@ -1558,6 +1575,7 @@ impl FdiaRoll {
         F: FnOnce() -> std::borrow::Cow<'a, [u16]>,
     {
         let a = &*self.assets;
+        let (c3d_i, out_i) = self.int_cubes()?;
         let (ft, ff_ht) = self.frame_tables(i, c)?;
         let p_ht = ht_block::p_of(units::dcmy_offsets(c.d, c.c, c.m, c.y));
         let key: PostCacheKey = (i, h, w, part_hash);
@@ -1607,7 +1625,7 @@ impl FdiaRoll {
             tab: ft.tab, off: ft.off, coff: ft.coff, g: ft.g, res, x23, fe, post_m, fit: Some(self.fit.x.clone()), blsl: None,
             dcmy: [c.d, c.c, c.m, c.y], ck: c.ck, ht, sharp: c.sharp, tone: None, sat: c.sat,
             ps: 0.0, pm: 0.0, ph: 0.0, bs: [0.0; 3], bh: [0.0; 3], ci: 0.0,
-            stdtone: std::borrow::Cow::Borrowed(&a.stdtone), c3d: std::borrow::Cow::Borrowed(&a.c3d_i), out: std::borrow::Cow::Borrowed(&a.out_i), aza: Vec::new(), sharp_tabs: fdia_core::sharp::Tables { stat: &a.sharp_static, fuji: None }, uo: ft.uo_tab, gb: ft.gb, preview,
+            stdtone: std::borrow::Cow::Borrowed(&a.stdtone), c3d: std::borrow::Cow::Borrowed(c3d_i), out: std::borrow::Cow::Borrowed(out_i), aza: Vec::new(), sharp_tabs: fdia_core::sharp::Tables { stat: &a.sharp_static, fuji: None }, uo: ft.uo_tab, gb: ft.gb, preview,
             workers,
         };
         Ok(render8::render8(&post, h, w, &p)?.0)
@@ -1617,6 +1635,7 @@ impl FdiaRoll {
     /// Bit-identical to `render_ref8(i, &scan_of(part), c)`.
     pub fn render_ref8_u16(&self, i: usize, raw: &[u16], h: usize, w: usize, c: &Controls) -> Result<Vec<u8>, String> {
         let a = &*self.assets;
+        let (c3d_i, out_i) = self.int_cubes()?;
         let (ft, ff_ht) = self.frame_tables(i, c)?;
         let p_ht = ht_block::p_of(units::dcmy_offsets(c.d, c.c, c.m, c.y));
         let post = post_input::post_input(
@@ -1639,7 +1658,7 @@ impl FdiaRoll {
             tab: ft.tab, off: ft.off, coff: ft.coff, g: ft.g, res, x23, fe, post_m, fit: Some(self.fit.x.clone()), blsl: None,
             dcmy: [c.d, c.c, c.m, c.y], ck: c.ck, ht, sharp: c.sharp, tone: None, sat: c.sat,
             ps: 0.0, pm: 0.0, ph: 0.0, bs: [0.0; 3], bh: [0.0; 3], ci: 0.0,
-            stdtone: std::borrow::Cow::Borrowed(&a.stdtone), c3d: std::borrow::Cow::Borrowed(&a.c3d_i), out: std::borrow::Cow::Borrowed(&a.out_i), aza: Vec::new(), sharp_tabs: fdia_core::sharp::Tables { stat: &a.sharp_static, fuji: None }, uo: ft.uo_tab, gb: ft.gb, preview,
+            stdtone: std::borrow::Cow::Borrowed(&a.stdtone), c3d: std::borrow::Cow::Borrowed(c3d_i), out: std::borrow::Cow::Borrowed(out_i), aza: Vec::new(), sharp_tabs: fdia_core::sharp::Tables { stat: &a.sharp_static, fuji: None }, uo: ft.uo_tab, gb: ft.gb, preview,
             workers: self.workers,
         };
         Ok(render8::render8(&post, h, w, &p)?.0)
@@ -1648,6 +1667,7 @@ impl FdiaRoll {
     /// The 8-bit reference render (Session.render, full size): scan -> h*w*3 bytes.
     pub fn render_ref8(&self, i: usize, scan: &Scan, c: &Controls) -> Result<Vec<u8>, String> {
         let a = &*self.assets;
+        let (c3d_i, out_i) = self.int_cubes()?;
         let (ft, ff_ht) = self.frame_tables(i, c)?;
         let p_ht = ht_block::p_of(units::dcmy_offsets(c.d, c.c, c.m, c.y));
         let post = post_input::post_input(&input_codes::density_codes(&scan.lin, scan.w, self.light.white, a.codes_per_d, Some(self.matrix), Some(self.light.base_d))?, &self.nega_k, a.nega_gain)?;
@@ -1666,7 +1686,7 @@ impl FdiaRoll {
             tab: ft.tab, off: ft.off, coff: ft.coff, g: ft.g, res, x23, fe, post_m, fit: Some(self.fit.x.clone()), blsl: None,
             dcmy: [c.d, c.c, c.m, c.y], ck: c.ck, ht, sharp: c.sharp, tone: None, sat: c.sat,
             ps: 0.0, pm: 0.0, ph: 0.0, bs: [0.0; 3], bh: [0.0; 3], ci: 0.0,
-            stdtone: std::borrow::Cow::Borrowed(&a.stdtone), c3d: std::borrow::Cow::Borrowed(&a.c3d_i), out: std::borrow::Cow::Borrowed(&a.out_i), aza: Vec::new(), sharp_tabs: fdia_core::sharp::Tables { stat: &a.sharp_static, fuji: None }, uo: ft.uo_tab, gb: ft.gb, preview,
+            stdtone: std::borrow::Cow::Borrowed(&a.stdtone), c3d: std::borrow::Cow::Borrowed(c3d_i), out: std::borrow::Cow::Borrowed(out_i), aza: Vec::new(), sharp_tabs: fdia_core::sharp::Tables { stat: &a.sharp_static, fuji: None }, uo: ft.uo_tab, gb: ft.gb, preview,
             workers: self.workers,
         };
         Ok(render8::render8(&post, scan.h, scan.w, &p)?.0)

@@ -163,7 +163,8 @@ Two engines are registered:
 - **`fdia8` (hidden, `PAKON_ENGINE=fdia8`):** Uses `fdia_core::render8`, the
   bit-exact integer port of FDIA's 8-bit path (`c3d_i`, `out_i`, integer
   12-bit/10-bit tables, integer IIR and YMIX). It is kept as a regression and
-  parity reference.
+  parity reference and becomes available when a bundle carrying the optional
+  `c3d_i.*` / `out_i.*` integer cubes is supplied (not shipped in `oem/fdia/`).
 
 In both paths, **Hyper Tone** runs a zero-phase 1-pole IIR blur (pole `0.75`)
 on 10-bit luminance to build a local-contrast offset from the auto table

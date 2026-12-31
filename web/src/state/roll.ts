@@ -1,7 +1,7 @@
 // The roll: its raw, processing it (which opens Frames), the boxes on it,
 // and the ways in (a scan, a raw opened, the work folder).
 import { reactive } from 'vue';
-import { post, postJSON, postSSE } from '../api';
+import { post, postJSON, postSSE, store } from '../api';
 import { app, browse, msg, remembered, setBusy, showSpace, splitPath, useWorkDir } from './app';
 import { colourOf, editFrom, withColour, type Edit, type EditJSON } from './edits';
 import { resetExport } from './exported';
@@ -158,7 +158,7 @@ function openRoll(m: RollMeta) {
   roll.colorEngine = saved
     ? (saved.color_engine && ids.includes(saved.color_engine) ? saved.color_engine : fallback)
     : remembered('pakon-color-engine', fallback, ids);
-  roll.engine = saved?.engine ?? '';
+  roll.engine = saved ? (saved.engine ?? '') : (m.film === 'c41' ? (store.get('pakon-ext-engine') ?? '') : '');
   roll.engineRoll = Object.fromEntries(Object.entries(saved?.engine_roll ?? {}).flatMap(([k, v]) =>
     Array.isArray(v) ? [[k, v.map(x => Math.round(Number(x) || 0))]] : []));
   roll.cur = 0;

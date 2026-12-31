@@ -211,6 +211,10 @@ pub trait RollEngine: Send + Sync {
     fn render_preview_u8(&self, i: usize, part: ArrayView3<u16>, adj: Option<&Adjust>, shrink: usize) -> Result<Array3<u8>, String> {
         Ok(self.render(i, part, adj, shrink)?.1)
     }
+
+    /// Drop transient preview caches (e.g. before a full-resolution export or when demoted in the previewer
+    /// cache); roll-wide analysis may stay so exports still reuse it.
+    fn release_kept(&self) {}
 }
 
 /// A colour engine a program can offer.

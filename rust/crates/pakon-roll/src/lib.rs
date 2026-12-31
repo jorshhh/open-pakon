@@ -2375,6 +2375,9 @@ impl Previewer {
     pub fn release_kept(&self) {
         lock(&self.fields).clear();
         lock(&self.big).clear();
+        if let Some((e, _)) = &self.renderer.ext {
+            e.release_kept();
+        }
     }
 
     /// Return the already-opened registered colour engine if it was built for the same
@@ -2975,12 +2978,18 @@ mod tests {
 
         struct CountingEngine {
             opens: Arc<AtomicUsize>,
+            releases: Arc<AtomicUsize>,
         }
-        struct DummyRoll;
+        struct DummyRoll {
+            releases: Arc<AtomicUsize>,
+        }
         impl engine::RollEngine for DummyRoll {
             fn render(&self, _i: usize, part: ArrayView3<u16>, _adj: Option<&Adjust>, _shrink: usize) -> Result<(Array3<u16>, Array3<u8>), String> {
                 let (h, w, c) = part.dim();
                 Ok((Array3::zeros((h, w, c)), Array3::zeros((h, w, c))))
+            }
+            fn release_kept(&self) {
+                self.releases.fetch_add(1, Ordering::SeqCst);
             }
         }
         impl engine::EngineFactory for CountingEngine {
@@ -2989,12 +2998,13 @@ mod tests {
             fn available(&self) -> bool { true }
             fn open(&self, _ctx: &engine::EngineCtx, _frames: &[ArrayView3<u16>]) -> Result<Box<dyn engine::RollEngine>, String> {
                 self.opens.fetch_add(1, Ordering::SeqCst);
-                Ok(Box::new(DummyRoll))
+                Ok(Box::new(DummyRoll { releases: self.releases.clone() }))
             }
         }
 
         let opens = Arc::new(AtomicUsize::new(0));
-        engine::register(Arc::new(CountingEngine { opens: opens.clone() }));
+        let releases = Arc::new(AtomicUsize::new(0));
+        engine::register(Arc::new(CountingEngine { opens: opens.clone(), releases: releases.clone() }));
 
         let dir = std::env::temp_dir().join(format!("pakon_roll_reuse_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -3032,6 +3042,8 @@ mod tests {
 
         let prev = previewer(&env, &req, None).unwrap();
         assert_eq!(opens.load(Ordering::SeqCst), 1);
+        prev.release_kept();
+        assert_eq!(releases.load(Ordering::SeqCst), 1);
 
         // Matching export reuses Previewer's RollEngine (0 extra opens)
         let out = export_frames_with_reusing(&env, &req, Some(&prev), None, |f| Ok(f.index)).unwrap();

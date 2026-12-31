@@ -72,7 +72,7 @@ colour `c|m|y = -r|g|b/25 · 0.0256/0.0364`, contrast `ck = contrast/20`, satura
 
 ### For checks
 These are for comparing against the reference and testing, not for everyday use:
-- `fdia8`: the 8-bit integer engine, by id only (`PAKON_ENGINE=fdia8`, scripts and `examples/export.rs`).
+- `fdia8`: the 8-bit integer engine, by id only (`PAKON_ENGINE=fdia8`, scripts and `examples/export.rs`); requires a bundle with the optional `c3d_i.*` / `out_i.*` integer cubes (`PAKON_FDIA_DIR`), which are omitted from the shipped `oem/fdia/`.
 - `PAKON_FDIA_BASE_MODE=0|1`: FDIA's "SetBaseDensity" mode, on by default: the base-gated paths (FILM_END prior, base
   words, CONTRAST on q1, the AWB trim) run even with under/over off.
 - `PAKON_FDIA_LEADER=0`: don't take the film base from the clear leader the prescan measured. Light-struck, open-gate

@@ -81,8 +81,15 @@ function setChoice(k: number, v: number) {
 const engineChoice = computed<string>({
   get: () => (extEngine.value ? EXT + extEngine.value : roll.colorEngine === PREMIUM ? 'psi3' : roll.colorEngine),
   set: (v) => {
-    if (v.startsWith(EXT)) roll.engine = v.slice(EXT.length);
-    else { roll.engine = ''; roll.colorEngine = v as ColorEngine; engineChanged(); }
+    if (v.startsWith(EXT)) {
+      roll.engine = v.slice(EXT.length);
+      store.set('pakon-ext-engine', roll.engine);
+    } else {
+      roll.engine = '';
+      roll.colorEngine = v as ColorEngine;
+      store.set('pakon-ext-engine', '');
+      engineChanged();
+    }
   },
 });
 const premium = computed<boolean>({
