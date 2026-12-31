@@ -10,7 +10,7 @@ use std::time::Duration;
 use pakon_proto::calcache::{self, Action, Record};
 use pakon_proto::frame::{Address, PacketType};
 use pakon_proto::lightcal::{self as lc, Film, NCH};
-use pakon_proto::setup::{self, LedValues, Seq, SetupState, PANEL_CALIBRATING, PANEL_IDLE};
+use pakon_proto::setup::{self, LedValues, Model, Seq, SetupState, PANEL_CALIBRATING, PANEL_IDLE};
 
 use crate::cmd;
 use crate::link::Link;
@@ -545,11 +545,11 @@ fn iso_now() -> String {
 /// black-pixel means, smear, where the scan window sits, the mode and the
 /// row layout.
 /// `scan_duty` are the duties the scan ran at (None for a plain light cal).
-pub fn flat_json(serial: u32, offset: u16, base: u32, film: Film, res: &Cal, scan_duty: Option<[u16; 4]>) -> String {
+pub fn flat_json(model: Model, serial: u32, offset: u16, base: u32, film: Film, res: &Cal, scan_duty: Option<[u16; 4]>) -> String {
     let (lp, px0) = (res.line_px, res.px0);
     let mut f = String::new();
     f += "{\n  \"version\": 1,\n  \"source\": \"pakon_replay light-cal\",\n";
-    f += &format!("  \"date\": \"{}\",\n  \"serial\": {serial},\n  \"mode\": \"base{base}{}\",\n", iso_now(), if res.ir { "-ir" } else { "" });
+    f += &format!("  \"date\": \"{}\",\n  \"model\": \"{}\",\n  \"serial\": {serial},\n  \"mode\": \"base{base}{}\",\n", iso_now(), model.name(), if res.ir { "-ir" } else { "" });
     f += &format!("  \"film\": \"{}\",\n", film.name());
     f += &format!("  \"base\": {base},\n  \"row_samples\": {},\n  \"ir_lane\": {},\n", lc::blocks(res.ir) * (lp - px0), res.ir);
     f += &format!("  \"eeprom_offset\": {offset},\n  \"line_px\": {lp},\n  \"px0\": {px0},\n  \"black_px\": {},\n", res.black_px);
@@ -586,8 +586,8 @@ pub fn flat_json(serial: u32, offset: u16, base: u32, film: Film, res: &Cal, sca
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn write_flat(path: &Path, serial: u32, offset: u16, base: u32, film: Film, res: &Cal, scan_duty: Option<[u16; 4]>, out: Out) -> Result<(), ScanError> {
-    std::fs::write(path, flat_json(serial, offset, base, film, res, scan_duty)).map_err(|e| {
+pub fn write_flat(path: &Path, model: Model, serial: u32, offset: u16, base: u32, film: Film, res: &Cal, scan_duty: Option<[u16; 4]>, out: Out) -> Result<(), ScanError> {
+    std::fs::write(path, flat_json(model, serial, offset, base, film, res, scan_duty)).map_err(|e| {
         out(&format!("write error on '{}'", path.display()));
         ScanError::Usb(e.to_string())
     })?;
@@ -615,7 +615,8 @@ mod tests {
             dark: (0..NCH * 30).map(|i| i as f64 * 0.25).collect(),
             bright: (0..NCH * 30).map(|i| 1000.0 + i as f64).collect(),
         };
-        let j = flat_json(3054, 154, 16, Film::C41, &res, Some([1, 2, 3, 4]));
+        let j = flat_json(Model::F135, 3054, 154, 16, Film::C41, &res, Some([1, 2, 3, 4]));
+        assert!(j.contains("\"model\": \"F-135\","));
         assert!(j.contains("\"row_samples\": 104,"));
         assert!(j.contains("\"scan_duties\": [1, 2, 3, 4],"));
         // C's %.1f: ties of the exact binary value round to even

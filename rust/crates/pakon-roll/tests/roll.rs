@@ -53,6 +53,7 @@ fn roll_matches_python(gold: &Path) {
     env.flesh = false;
     env.nra = false;
     env.cna = false;
+    env.ir_crosstalk = false; // nor the base F-135's red-to-infrared correction
     let py = gold.join("roll-py");
 
     let t = std::time::Instant::now();

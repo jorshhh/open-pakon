@@ -40,7 +40,8 @@ From `re/out/tlb_all.c` (TLB.dll, the F-135 / F-135+ engine):
   channels, subtracted per line. We already cover that leak: our dark table
   is captured with the IR LED on.
 
-We do not port the red-to-IR correction yet.
+The red-to-IR correction is ported for colour negatives on the base F-135
+(2026-12-24, [IMAGING.md](IMAGING.md), "The IR plane"), not for slides.
 
 ## Measurements (2026-11-17)
 
@@ -100,9 +101,7 @@ describe the effect.
 2. Measure each roll with `examples/ice_exp.rs` (see its header): the
    rebuilt share per frame, and the IR plane's median against picture
    brightness.
-3. Decide whether to port the base-F-135 `IR −= R / IrCrossTalkFactor`
-   correction. It applies to every film type on that model, so it changes
-   colour negatives too, which work well today: ship it only with
-   before/after numbers on negative rolls.
+3. Decide whether slides take the base-F-135 `IR −= R / IrCrossTalkFactor`
+   correction too, as in the OEM. Colour negatives have it.
 4. Slides are enabled (2026-11-21) with the negative flag off. If a fix
    for 000012 lands, re-measure all five rolls with `examples/ice_exp.rs`.

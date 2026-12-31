@@ -560,9 +560,32 @@ pub fn ir_to_u16(ir: &Array2<f32>) -> Array2<u16> {
     ir.mapv(|v| (v + 0.5) as u16)
 }
 
+/// The base F-135's red-to-infrared correction (TLB.dll `FUN_100246d0`): `IR -= R / factor`, with the same
+/// pixel's flat-fielded red (black at 300). `ir` row for row with `rgb`; both as stored with the ribbon.
+/// The OEM multiplies by `0x10000 / factor` and shifts, so its default 10 is 6553 / 65536.
+pub fn take_out_red(ir: &mut Array2<u16>, rgb: ArrayView3<u16>, factor: u32) {
+    assert_eq!(ir.dim(), (rgb.dim().0, rgb.dim().1));
+    let share = 0x10000 / factor;
+    ir.axis_iter_mut(Axis(0)).into_par_iter().zip(rgb.axis_iter(Axis(0)).into_par_iter()).for_each(|(mut ir, rgb)| {
+        for (v, px) in ir.iter_mut().zip(rgb.axis_iter(Axis(0))) {
+            let red = px[0].saturating_sub(RAW_BLACK as u16) as u32;
+            *v = v.saturating_sub(((red * share) >> 16) as u16);
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn red_leaves_the_infrared() {
+        let rgb = ndarray::arr3(&[[[300u16, 9, 9], [40300, 9, 9], [200, 9, 9], [65535, 9, 9]]]);
+        let mut ir = ndarray::arr2(&[[50000u16, 50000, 50000, 5000]]);
+        take_out_red(&mut ir, rgb.view(), 10);
+        // 40000 * 6553 >> 16 = 3999; never below zero
+        assert_eq!(ir, ndarray::arr2(&[[50000, 46001, 50000, 0]]));
+    }
 
     #[test]
     fn dpi() {

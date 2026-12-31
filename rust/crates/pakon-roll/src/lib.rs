@@ -5,7 +5,7 @@
 //!
 //! The environment switches are the Python app's: PAKON_LINEWIDTH /
 //! PAKON_IR_LANE, PAKON_FLAT, PAKON_EEPROM_DIR / PAKON_DATA, PAKON_OEM_SBA, PAKON_OEM_FLESH, PAKON_OEM_NRA, PAKON_OEM_CITRAS, PAKON_OEM_DRA, PAKON_OEM_CONTRAST,
-//! PAKON_SBA_DMIN, PAKON_OEM_DICE / PAKON_DICE_DLL, PAKON_EXPORT_THREADS
+//! PAKON_SBA_DMIN, PAKON_OEM_DICE / PAKON_DICE_DLL, PAKON_OEM_IR_CROSSTALK, PAKON_EXPORT_THREADS
 //! ([`Env::from_env`]).
 
 use std::collections::HashMap;
@@ -17,10 +17,12 @@ use ndarray_npy::{ViewNpyExt, WriteNpyExt};
 use pakon_image::colour::{self, Adjust, Balance, Matrix, Table, Tone};
 use pakon_image::decode::Layout;
 use pakon_image::film::{Film, ProdTable};
+use pakon_image::flat::FlatJson;
 use pakon_image::framing::{self, Format};
 use pakon_image::output::{self, Picture16};
 use pakon_image::{adjust, balance, fallback, film, ice, ribbon, slide};
 use pakon_oem::{dice, kcdfs, sba};
+use pakon_proto::setup::{self, Model};
 use serde::{Deserialize, Serialize};
 
 mod engine;
@@ -236,6 +238,9 @@ pub struct Env {
     pub nra: bool,
     pub dice: bool,
     pub dice_dll: PathBuf,
+    /// The OEM's red-to-infrared correction before Digital ICE, for colour negatives scanned on the base F-135
+    /// ([`red_in_ir`]; on, `PAKON_OEM_IR_CROSSTALK=0` turns it off).
+    pub ir_crosstalk: bool,
     pub export_threads: Option<usize>,
     /// Low-memory mode: keeps RAM usage low on lower-spec machines (1 ICE worker / 2 non-ICE,
     /// serial analysis VMs, and 1 cached Adjust RPD field instead of scaling with total RAM).
@@ -381,6 +386,7 @@ impl Env {
             nra: var("PAKON_OEM_NRA").as_deref() != Some("0"),
             dice: var("PAKON_OEM_DICE").as_deref() != Some("0"),
             dice_dll: dice::default_dll(repo),
+            ir_crosstalk: var("PAKON_OEM_IR_CROSSTALK").as_deref() != Some("0"),
             export_threads: var("PAKON_EXPORT_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
             low_memory: var("PAKON_LOW_MEMORY").as_deref() == Some("1"),
             generic_matrix: false,
@@ -1069,6 +1075,30 @@ fn write_npy<A: WriteNpyExt>(path: &Path, a: &A) -> Result<(), String> {
     a.write_npy(std::io::BufWriter::with_capacity(1 << 20, f)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// The OEM's default `IrCrossTalkFactor`: a tenth of red comes out of the infrared.
+const IR_CROSSTALK_FACTOR: u32 = 10;
+
+/// The model a scan was made on, from its calibration record: as recorded, else (scans made with
+/// releases up to 1.4.1) a base F-135 when an LED was on for longer than the F-135+'s line period, about a
+/// third of the base's with IR on, allows. Records without a base are from before 2026-10-13, when every
+/// scan was a Base 16 + IR one. None: not known.
+pub fn scanned_on(flat: &FlatJson) -> Option<Model> {
+    if let Some(name) = &flat.model {
+        return [Model::F135, Model::F135Plus].into_iter().find(|m| m.name() == name);
+    }
+    let mode = setup::scan_mode(Model::F135Plus, flat.base.unwrap_or(16), flat.ir_lane.unwrap_or(true), 0).ok()?;
+    let longest = setup::led_period(Model::F135Plus, mode.integration) as f64 - 2.0;
+    let duties = flat.duties.iter().chain(&flat.scan_duties).flatten();
+    duties.into_iter().any(|&d| d > longest).then_some(Model::F135)
+}
+
+/// Whether the infrared of this scan carries a share of red the OEM takes out before Digital ICE: on the base
+/// F-135 only. The OEM does it for every film; here colour negatives only, as slides are open
+/// (docs/SLIDE_ICE.md) and chromogenic B&W is not measured.
+fn red_in_ir(env: &Env, film: FilmKind, flat: &FlatJson) -> bool {
+    env.dice_on() && env.ir_crosstalk && film == FilmKind::C41 && scanned_on(flat) == Some(Model::F135)
+}
+
 /// Stage 1: build the ribbon, measure the film base, find the frames, cache
 /// the ribbon (and IR plane), render the preview strip.
 pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Option<Progress>) -> Result<Meta, String> {
@@ -1078,7 +1108,13 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
 
     let opt = ribbon::Options { layout: env.layout, eeprom_dir: env.eeprom_dir.clone(), no_flat: env.no_flat };
     let mut prog = |s: &str, p: f64| emit(progress, s, p);
-    let r = ribbon::build(raw, &opt, &mut prog)?;
+    let mut r = ribbon::build(raw, &opt, &mut prog)?;
+    if let (Some(ir), Some(flat)) = (&mut r.ir, &r.flat) {
+        if red_in_ir(env, film, flat) {
+            ice::take_out_red(ir, r.rgb.view(), IR_CROSSTALK_FACTOR);
+            eprintln!("infrared: a tenth of red taken out (base F-135)");
+        }
+    }
     let plan = strips::plan_for_raw(raw, r.rgb.len_of(Axis(0)), r.info.layout.row_samples);
     // Strips fed out of film order or with leader dropped: the cached
     // ribbon is written from the plan's row ranges, streamed into the .npy,
@@ -2220,6 +2256,49 @@ mod colour_lock_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The scanner's model from a calibration record, and which scans get the red-to-infrared correction.
+    #[test]
+    fn red_comes_out_of_the_base_f135s_infrared_only() {
+        let flat = |v: serde_json::Value| -> FlatJson {
+            let mut o = serde_json::json!({"line_px": 0, "px0": 0, "black_px": 0, "dark": [], "bright": [], "base": 16, "ir_lane": true});
+            o.as_object_mut().unwrap().extend(v.as_object().unwrap().clone());
+            serde_json::from_value(o).unwrap()
+        };
+        // before the model was recorded: the duties of serial 2233 (F-135) and 17157 (F-135+)
+        let base = flat(serde_json::json!({"duties": [1183, 654, 303, 1476], "scan_duties": [1648, 1643, 1572, 1476]}));
+        let plus = flat(serde_json::json!({"duties": [378, 235, 81, 545], "scan_duties": [527, 590, 420, 545]}));
+        assert_eq!((scanned_on(&base), scanned_on(&plus)), (Some(Model::F135), None));
+        // the F-135+'s longest: its line period 599 less 2
+        let at = |d: u32| scanned_on(&flat(serde_json::json!({"scan_duties": [d, 1, 1, 1]})));
+        assert_eq!((at(597), at(598)), (None, Some(Model::F135)));
+        // the recorded model wins
+        let named = |m: &str| scanned_on(&flat(serde_json::json!({"model": m, "scan_duties": [1648, 1643, 1572, 1476]})));
+        assert_eq!((named("F-135"), named("F-135+"), named("?")), (Some(Model::F135), Some(Model::F135Plus), None));
+        // the first records name neither base nor layout
+        let mut first = base.clone();
+        (first.base, first.ir_lane, first.scan_duties) = (None, None, None);
+        assert_eq!(scanned_on(&first), Some(Model::F135));
+        // nothing to go by
+        assert_eq!(scanned_on(&flat(serde_json::json!({}))), None);
+
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        let mut env = Env::from_env_with_eeprom(&repo, None);
+        env.dice_dll = repo.join("oem/DMLDICELib.dll"); // whatever PAKON_DICE_DLL says
+        (env.dice, env.ir_crosstalk) = (true, true);
+        assert!(env.dice_on());
+        let all = [FilmKind::C41, FilmKind::Bw, FilmKind::Bwc41, FilmKind::Slide];
+        assert_eq!(all.map(|f| red_in_ir(&env, f, &base)), [true, false, false, false]);
+        assert_eq!(all.map(|f| red_in_ir(&env, f, &plus)), [false; 4]);
+        env.dice = false; // our own dust removal
+        assert!(!red_in_ir(&env, FilmKind::C41, &base));
+        (env.dice, env.ir_crosstalk) = (true, false);
+        assert!(!red_in_ir(&env, FilmKind::C41, &base));
+        env.ir_crosstalk = true;
+        assert!(red_in_ir(&env, FilmKind::C41, &base));
+        env.dice_dll = repo.join("oem/none.dll"); // our own again
+        assert!(!red_in_ir(&env, FilmKind::C41, &base));
+    }
 
     #[test]
     fn lru_drops_only_the_least_recently_used() {

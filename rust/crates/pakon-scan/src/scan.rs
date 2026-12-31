@@ -554,7 +554,7 @@ fn scan_body(link: &mut dyn Link, s: &crate::session::Session, eeprom_dir: &Path
     let res = calib::scan_calibrate(link, s, t, eeprom_dir, opt.film, opt.recalibrate, out).inspect_err(|_| out("scan-code: calibration failed"))?;
     let density = opt.film.density();
     let scan_duty: [u16; 4] = std::array::from_fn(|c| lc::scan_duty(res.duty[c], density[c], period));
-    let flat = calib::flat_json(s.eeprom.serial, offset, opt.base, opt.film, &res, Some(scan_duty));
+    let flat = calib::flat_json(s.model(), s.eeprom.serial, offset, opt.base, opt.film, &res, Some(scan_duty));
     record(image, Section::Flat, &flat, out).map_err(ScanError::Usb)?;
     out(&format!("flat field -> {}", sidecar::path(image).display()));
     // The EEPROM keeps a transport speed per base for IR on and off.
