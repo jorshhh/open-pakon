@@ -112,7 +112,7 @@ export async function processRaw() {
   resetExport();
 
   try {
-    await postSSE('/api/process', { film: roll.film }, ev => {
+    await postSSE('/api/process', { film: roll.film, pixel_ratio: window.devicePixelRatio }, ev => {
       if (ev.type === 'progress') {
         roll.pct = ev.pct;
         roll.step = ev.step;

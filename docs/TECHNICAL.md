@@ -280,7 +280,7 @@ missing required field answers 422.
 | `/api/browse` | GET | Lists a folder on the host (the page's file browser) |
 | `/api/mkdir` | POST | Makes a folder on the host |
 | `/api/open` | POST | Makes a `.raw` on the host the current roll (in place, no copy) |
-| `/api/process` | POST, stream | Prescan: builds and caches the ribbon, renders the preview strip |
+| `/api/process` | POST, stream | Prescan: builds and caches the ribbon, renders the preview strip (`pixel_ratio`, the screen's: twice as large from 1.5) |
 | `/api/autoframe` | POST, stream | Places a crop on every picture with the OEM framing (`full`, `half`, `pano`) |
 | `/api/preview` | GET | The preview strip (JPEG) |
 | `/api/engines` | GET | The colour engines for `film` (default `c41`; none for `slide`), the default first: `id` (what `color_engine` takes), `name`, `about`, `adjustable` (the edits render with it here). The prescan's `done` event carries the same list as `engines` |
