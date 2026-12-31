@@ -2301,7 +2301,9 @@ pub fn export_frames_with<T: Send>(
     export_frames_with_reusing(env, req, None, progress, save)
 }
 
-fn export_frames_with_reusing<T: Send>(
+/// As [`export_frames_with`], reusing `reuse`'s already-opened registered colour
+/// engine when it matches `req` (exact or subset export).
+pub fn export_frames_with_reusing<T: Send>(
     env: &Env,
     req: &ExportRequest,
     reuse: Option<&Previewer>,

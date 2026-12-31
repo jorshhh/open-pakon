@@ -47,10 +47,68 @@ class Scan {
   double get aspect => w / h;
 }
 
-class Engine {
-  Engine(this.id, this.name, this.about, this.adjustable);
+/// One of a registered external engine's own controls (`Adjust::extra[slot]`).
+sealed class EngineControl {
+  const EngineControl(this.slot, this.id, this.name, this.about);
+  final int slot;
   final String id, name, about;
-  final bool adjustable;
+
+  static EngineControl fromJson(int slot, Map<String, dynamic> m) {
+    final id = m['id'] as String;
+    final name = m['name'] as String;
+    final about = m['about'] as String? ?? '';
+    if (m['slider'] case final Map s) {
+      return SliderControl(
+        slot,
+        id,
+        name,
+        about,
+        max: (s['max'] as num).toInt(),
+        unit: (s['unit'] as num).toInt(),
+        less: s['less'] as String? ?? '',
+        more: s['more'] as String? ?? '',
+      );
+    }
+    if (m['check'] case final Map c) {
+      return CheckControl(slot, id, name, about, on: (c['on'] as num).toInt(), off: (c['off'] as num).toInt());
+    }
+    if (m['choice'] case final Map c) {
+      final opts = [for (final o in c['options'] as List) (((o as List)[0] as num).toInt(), o[1] as String)];
+      return ChoiceControl(slot, id, name, about, options: opts);
+    }
+    return HiddenControl(slot, id, name, about);
+  }
+}
+
+class SliderControl extends EngineControl {
+  const SliderControl(super.slot, super.id, super.name, super.about, {required this.max, required this.unit, required this.less, required this.more});
+  final int max, unit;
+  final String less, more;
+}
+
+class CheckControl extends EngineControl {
+  const CheckControl(super.slot, super.id, super.name, super.about, {required this.on, required this.off});
+  final int on, off;
+}
+
+class ChoiceControl extends EngineControl {
+  const ChoiceControl(super.slot, super.id, super.name, super.about, {required this.options});
+  final List<(int, String)> options;
+}
+
+class HiddenControl extends EngineControl {
+  const HiddenControl(super.slot, super.id, super.name, super.about);
+}
+
+class Engine {
+  Engine(this.id, this.name, this.about, this.adjustable, {this.external = false, this.controls = const []});
+  final String id, name, about;
+  final bool adjustable, external;
+  final List<EngineControl> controls;
+
+  List<SliderControl> get sliderControls => [for (final c in controls) if (c is SliderControl) c];
+  List<CheckControl> get checkControls => [for (final c in controls) if (c is CheckControl) c];
+  List<ChoiceControl> get choiceControls => [for (final c in controls) if (c is ChoiceControl) c];
 }
 
 /// A long job's progress.
@@ -100,6 +158,8 @@ class Roll extends ChangeNotifier {
   List<Engine> engines = [];
   String engine = 'psi3';
   bool adjustable = true;
+  /// Per-roll settings of registered external engines (engine id -> slot values for `Adjust::extra`).
+  Map<String, List<int>> engineRoll = {};
   String sharpen = 'off';
   Busy? busy;
   String? error, note;
@@ -134,6 +194,29 @@ class Roll extends ChangeNotifier {
   /// One colour balance for the whole roll (each frame keeps its own brightness).
   bool colourLock = false;
 
+  Engine? get currentEngine => engines.where((e) => e.id == engine).firstOrNull;
+  bool get isExternalEngine => currentEngine?.external == true;
+
+  /// Current roll-level value of an external engine's control slot [slot] (0: default).
+  int engineOption(int slot) {
+    final l = engineRoll[engine];
+    return l != null && slot < l.length ? l[slot] : 0;
+  }
+
+  /// Set roll-level control slot [slot] of the active external engine and refresh previews.
+  void setEngineOption(int slot, int value) {
+    final prev = engineRoll[engine] ?? const <int>[];
+    final next = List<int>.from(prev);
+    while (next.length <= slot) {
+      next.add(0);
+    }
+    if (next[slot] == value) return;
+    next[slot] = value;
+    engineRoll = {...engineRoll, engine: next};
+    _newRenders();
+    notifyListeners();
+  }
+
   Edit get edit => edits[selected];
 
   void _busy(String title, String step, double pct) {
@@ -156,6 +239,7 @@ class Roll extends ChangeNotifier {
         for (final s in r['scans'] as List) Scan(s['name'] as String, s['w'] as int, s['h'] as int, _box(s['box'] as List)),
       ];
       colourLock = false;
+      engineRoll = {};
       boxes = [for (final s in scans) s.found];
       _cutWith = null;
       measureInset = 0;
@@ -238,7 +322,20 @@ class Roll extends ChangeNotifier {
   }
 
   void _engines(Map<String, dynamic> r) {
-    engines = [for (final e in r['engines'] as List) Engine(e['id'] as String, e['name'] as String, e['about'] as String, e['adjustable'] as bool)];
+    engines = [
+      for (final e in r['engines'] as List)
+        Engine(
+          e['id'] as String,
+          e['name'] as String,
+          e['about'] as String,
+          e['adjustable'] as bool,
+          external: e['external'] == true,
+          controls: [
+            if (e['controls'] case final List cs)
+              for (var k = 0; k < cs.length; k++) EngineControl.fromJson(k, cs[k] as Map<String, dynamic>),
+          ],
+        ),
+    ];
     engine = r['engine'] as String;
     adjustable = r['adjustable'] as bool;
   }
@@ -525,12 +622,32 @@ class Roll extends ChangeNotifier {
   /// Scan [i] whole, quickly inverted (cached).
   Future<Uint8List> scanImage(int i, int px) => _scanCache.putIfAbsent('$i|$px', () => _limited(px > 600, () => native.scanPreview(i, px)));
 
+  /// External engine `Adjust::extra` slots for [e]: per-frame sliders from [e], roll-level checks/choices from [engineRoll].
+  List<int>? _extraFor(Edit e) {
+    final eng = currentEngine;
+    if (eng == null || !eng.external || eng.controls.isEmpty) return null;
+    final vals = [
+      for (final c in eng.controls)
+        switch (c) {
+          SliderControl() => e[c.id] * c.unit,
+          CheckControl() || ChoiceControl() => engineOption(c.slot),
+          HiddenControl() => 0,
+        },
+    ];
+    return vals.any((v) => v != 0) ? vals : null;
+  }
+
   /// The JSON a preview or the export renders [e] with.
-  Map<String, dynamic> _json(Edit e, {bool sharpened = false}) => {...e.toJson(colour: adjustable), if (sharpened && adjustable) 'sharpen': sharpen};
+  Map<String, dynamic> _json(Edit e, {bool sharpened = false}) => {
+        ...e.toJson(colour: adjustable, extra: adjustable ? _extraFor(e) : null),
+        if (sharpened && adjustable) 'sharpen': sharpen,
+      };
 
   /// Frame [i] with [e], its long side at [px] or under (cached). [urgent]: ahead of the queued ones.
   Future<Uint8List> render(int i, Edit e, int px, {bool sharpened = false, bool urgent = false}) {
-    final key = '$generation|$i|${e.key}|${sharpened ? sharpen : ''}|$px';
+    final extra = adjustable ? _extraFor(e) : null;
+    final extraKey = extra == null ? '' : '|x=${extra.join(',')}';
+    final key = '$generation|$i|${e.key}$extraKey|${sharpened ? sharpen : ''}|$px';
     final hit = _cache.remove(key);
     if (hit != null) {
       _cache[key] = hit; // most recent last
@@ -635,6 +752,7 @@ class Roll extends ChangeNotifier {
   Map<String, dynamic> _session() => {
         'version': 1,
         'engine': engine,
+        if (engineRoll.values.any((l) => l.any((v) => v != 0))) 'engine_roll': engineRoll,
         'colour_lock': colourLock,
         'sharpen': sharpen,
         if (measureInset > 0) 'measure_inset': measureInset,
@@ -655,6 +773,7 @@ class Roll extends ChangeNotifier {
   /// Nothing changed from what opening the folder gives: no reason to leave a file beside the raws.
   bool get _untouched =>
       !colourLock &&
+      engineRoll.values.every((l) => l.every((v) => v == 0)) &&
       sharpen == 'off' &&
       measureInset == 0 &&
       exportDir == null &&
@@ -717,6 +836,9 @@ class Roll extends ChangeNotifier {
         edits = eds;
       }
       engine = m['engine'] as String? ?? engine;
+      if (m['engine_roll'] case final Map er) {
+        engineRoll = {for (final e in er.entries) e.key as String: [for (final v in e.value as List) (v as num).toInt()]};
+      }
       sharpen = m['sharpen'] as String? ?? sharpen;
       measureInset = ((m['measure_inset'] as num?)?.toDouble() ?? 0).clamp(0.0, 0.25);
       formats = {...((m['formats'] as List?) ?? ['tiff']).cast<String>()};

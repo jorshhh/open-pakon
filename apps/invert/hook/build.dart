@@ -5,7 +5,7 @@ import 'dart:io';
 import 'package:code_assets/code_assets.dart';
 import 'package:hooks/hooks.dart';
 
-const _crates = ['pakon-folder', 'pakon-roll', 'pakon-image', 'pakon-oem', 'pakon-proto'];
+const _crates = ['pakon-fdia', 'fdia-core', 'pakon-folder', 'pakon-roll', 'pakon-image', 'pakon-oem', 'pakon-proto'];
 
 void main(List<String> args) async {
   await build(args, (input, output) async {

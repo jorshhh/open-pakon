@@ -51,6 +51,8 @@ struct Framed {
     /// Each frame's rows on the ribbon ([`pakon_folder::Built::widths`]).
     widths: Vec<usize>,
     engine: ColorEngine,
+    /// A registered external colour engine id (e.g. `"fdia"`), when one is active.
+    ext_engine: Option<String>,
     previews: Arc<Previewer>,
     /// [`pakon_folder::Layout::measure_inset`]: what each frame's measurements leave off its sides.
     measure_inset: f32,
@@ -62,14 +64,14 @@ fn framed_inset() -> f32 {
 }
 
 /// Cloned snapshot of the framed roll's state for work outside the lock.
-type FramedSnapshot = (Env, Vec<Scan>, Meta, Vec<usize>, ColorEngine, Arc<Previewer>);
+type FramedSnapshot = (Env, Vec<Scan>, Meta, Vec<usize>, ColorEngine, Option<String>, Arc<Previewer>);
 
 /// The framed roll's parts (cloned out of the lock), or why there are none.
 fn framed() -> Result<FramedSnapshot, String> {
     let r = roll();
     let r = r.as_ref().ok_or("no roll open")?;
     let f = r.framed.as_ref().ok_or("the frames are not placed yet")?;
-    Ok((r.env.clone(), r.scans.clone(), f.meta.clone(), f.widths.clone(), f.engine, f.previews.clone()))
+    Ok((r.env.clone(), r.scans.clone(), f.meta.clone(), f.widths.clone(), f.engine, f.ext_engine.clone(), f.previews.clone()))
 }
 
 static ROLL: Mutex<Option<Roll>> = Mutex::new(None);
@@ -105,8 +107,20 @@ fn guarded(f: impl FnOnce() -> Result<Value, String>) -> *mut c_char {
     }
 }
 
-fn engine_of(name: &str) -> ColorEngine {
-    serde_json::from_value(json!(name)).unwrap_or_default()
+/// Resolve an engine id from the UI: a registered external engine (e.g. `"fdia"`) when available,
+/// else a built-in [`ColorEngine`].
+fn engine_choice(name: &str) -> (ColorEngine, Option<String>) {
+    if pakon_roll::engine::get(name).is_some_and(|e| e.available()) {
+        return (ColorEngine::default(), Some(name.to_owned()));
+    }
+    (serde_json::from_value(json!(name)).unwrap_or_default(), None)
+}
+
+fn engine_id_json(engine: ColorEngine, ext: Option<&str>) -> Value {
+    match ext {
+        Some(id) => json!(id),
+        None => json!(engine),
+    }
 }
 
 /// The library's environment for a folder roll: resources under `repo` (`oem/`, `profiles/`), no scanner
@@ -127,10 +141,16 @@ fn folder_env(repo: &Path, work: &Path) -> Env {
 }
 
 /// The export (or preview) request of `frames` (indices into the roll).
-fn request(meta: &Meta, widths: &[usize], engine: ColorEngine, frames: &[usize], measure_inset: f32) -> ExportRequest {
+fn request(meta: &Meta, widths: &[usize], engine: ColorEngine, ext_engine: Option<String>, frames: &[usize], measure_inset: f32) -> ExportRequest {
     let centres = frames.iter().map(|&i| meta.centres[i]).collect();
     let widths = Some(frames.iter().map(|&i| widths[i]).collect());
-    ExportRequest { rotate: 0, black_point: true, measure_inset, ..ExportRequest::from_meta(meta, centres, widths, engine) }
+    ExportRequest {
+        rotate: 0,
+        black_point: true,
+        measure_inset,
+        engine: ext_engine,
+        ..ExportRequest::from_meta(meta, centres, widths, engine)
+    }
 }
 
 /// A frame's edits from the app's JSON: the colour adjustments (`red`, `green`, `blue`, `brightness`,
@@ -151,7 +171,21 @@ fn progress_fn(cb: Option<ProgressCb>) -> impl Fn(&str, f64) + Sync {
 }
 
 fn engines_json(env: &Env) -> Value {
-    json!(pakon_roll::engines(env, FilmKind::C41))
+    let mut list: Vec<Value> = pakon_roll::engines(env, FilmKind::C41)
+        .into_iter()
+        .map(|e| json!(e))
+        .collect();
+    for e in pakon_roll::engine::offered() {
+        list.push(json!({
+            "id": e.id,
+            "name": e.name,
+            "about": e.about,
+            "adjustable": true,
+            "external": true,
+            "controls": e.controls,
+        }));
+    }
+    Value::Array(list)
 }
 
 /// Open the folder of raws `folder`: decode every scan and find its picture (keeping a small copy and a preview
@@ -164,6 +198,8 @@ fn engines_json(env: &Env) -> Value {
 pub extern "C" fn pf_open(repo: *const c_char, work: *const c_char, folder: *const c_char, cb: Option<ProgressCb>) -> *mut c_char {
     guarded(|| {
         let (repo, work, folder) = (PathBuf::from(cstr(repo)?), PathBuf::from(cstr(work)?), PathBuf::from(cstr(folder)?));
+        // Register Frontier off the bundled oem/fdia resources; its bundle loads in the background while raws stage.
+        pakon_fdia::engine::register(&repo);
         let files = pakon_folder::raw_files(&folder);
         if files.is_empty() {
             return Err(format!("no raw files (DNG, NEF, ARW, CR2, ..., TIFF, Pakon RAW) in {}", folder.display()));
@@ -230,7 +266,7 @@ pub extern "C" fn pf_frame(boxes_json: *const c_char, engine: *const c_char, cb:
         let v: Value = serde_json::from_str(&cstr(boxes_json)?).map_err(|e| e.to_string())?;
         let measure_inset = v.get("measure_inset").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 0.45) as f32;
         let boxes: Vec<Vec<f64>> = serde_json::from_value(v.get("boxes").cloned().unwrap_or(v)).map_err(|e| e.to_string())?;
-        let engine = engine_of(&cstr(engine)?);
+        let (engine, ext_engine) = engine_choice(&cstr(engine)?);
         let (env, scans, lock) = {
             let mut r = roll();
             let r = r.as_mut().ok_or("no roll open")?;
@@ -257,16 +293,17 @@ pub extern "C" fn pf_frame(boxes_json: *const c_char, engine: *const c_char, cb:
         let widths = built.widths();
         let balancing = |s: &str, p: f64| progress(s, 0.8 + p * 0.2);
         let all: Vec<usize> = (0..scans.len()).collect();
-        let previews = Arc::new(pakon_roll::previewer(&env, &request(&meta, &widths, engine, &all, measure_inset), Some(&balancing))?);
+        let previews = Arc::new(pakon_roll::previewer(&env, &request(&meta, &widths, engine, ext_engine.clone(), &all, measure_inset), Some(&balancing))?);
         previews.set_colour_lock(lock);
+        let adjustable = ext_engine.is_some() || env.adjustable(engine);
         let v = json!({
             "frames": built.turns.iter().map(|&t| json!({"rotate": t})).collect::<Vec<_>>(),
             "engines": engines_json(&env),
-            "adjustable": env.adjustable(engine),
-            "engine": engine,
+            "adjustable": adjustable,
+            "engine": engine_id_json(engine, ext_engine.as_deref()),
         });
         let mut r = roll();
-        r.as_mut().ok_or("no roll open")?.framed = Some(Framed { meta, widths, engine, previews, measure_inset });
+        r.as_mut().ok_or("no roll open")?.framed = Some(Framed { meta, widths, engine, ext_engine, previews, measure_inset });
         Ok(v)
     })
 }
@@ -275,18 +312,21 @@ pub extern "C" fn pf_frame(boxes_json: *const c_char, engine: *const c_char, cb:
 #[no_mangle]
 pub extern "C" fn pf_set_engine(engine: *const c_char, cb: Option<ProgressCb>) -> *mut c_char {
     guarded(|| {
-        let engine = engine_of(&cstr(engine)?);
-        let (env, scans, meta, widths, _, _) = framed()?;
+        let (engine, ext_engine) = engine_choice(&cstr(engine)?);
+        let (env, scans, meta, widths, _, _, _) = framed()?;
         let progress = progress_fn(cb);
         let all: Vec<usize> = (0..scans.len()).collect();
-        let previews = Arc::new(pakon_roll::previewer(&env, &request(&meta, &widths, engine, &all, framed_inset()), Some(&progress))?);
+        let previews = Arc::new(pakon_roll::previewer(&env, &request(&meta, &widths, engine, ext_engine.clone(), &all, framed_inset()), Some(&progress))?);
         let mut r = roll();
         let lock = r.as_ref().is_some_and(|r| r.colour_lock);
         previews.set_colour_lock(lock);
+        let adjustable = ext_engine.is_some() || env.adjustable(engine);
+        let id = engine_id_json(engine, ext_engine.as_deref());
         let f = r.as_mut().and_then(|r| r.framed.as_mut()).ok_or("the frames are not placed yet")?;
         f.engine = engine;
+        f.ext_engine = ext_engine;
         f.previews = previews;
-        Ok(json!({"engine": engine, "adjustable": env.adjustable(engine)}))
+        Ok(json!({"engine": id, "adjustable": adjustable}))
     })
 }
 
@@ -439,7 +479,7 @@ pub extern "C" fn pf_export(request_json: *const c_char, cb: Option<ProgressCb>)
     guarded(|| {
         let q: Value = serde_json::from_str(&cstr(request_json)?).map_err(|e| e.to_string())?;
         let out_dir = PathBuf::from(q.get("out").and_then(Value::as_str).ok_or("no output folder")?);
-        let (env, scans, meta, widths, engine, previews) = framed()?;
+        let (env, scans, meta, widths, engine, ext_engine, previews) = framed()?;
         let files: Vec<PathBuf> = scans.iter().map(|s| s.source.clone()).collect();
         let n = files.len();
         let frames: Vec<usize> = match q.get("frames").and_then(Value::as_array) {
@@ -458,7 +498,7 @@ pub extern "C" fn pf_export(request_json: *const c_char, cb: Option<ProgressCb>)
             .filter(|v: &Vec<String>| !v.is_empty())
             .unwrap_or_else(|| vec!["tiff".into()]);
 
-        let mut req = request(&meta, &widths, engine, &frames, framed_inset());
+        let mut req = request(&meta, &widths, engine, ext_engine, &frames, framed_inset());
         // the roll's colour from all its frames, not only those exported
         if roll().as_ref().is_some_and(|r| r.colour_lock) {
             req.colour_lock = previews.roll_colour();
@@ -500,7 +540,7 @@ pub extern "C" fn pf_export(request_json: *const c_char, cb: Option<ProgressCb>)
             }
             Ok(written)
         };
-        let done = pakon_roll::export_frames_with(&env, &req, Some(&progress), save);
+        let done = pakon_roll::export_frames_with_reusing(&env, &req, Some(&previews), Some(&progress), save);
         let written: Vec<String> = done?.into_iter().flatten().collect();
         let count = written.len() / formats.len();
         progress("Done", 1.0);
@@ -576,5 +616,27 @@ pub unsafe extern "C" fn pf_free_bytes(p: *mut u8, len: usize) {
     if !p.is_null() {
         // SAFETY: `p` and `len` came from a boxed slice leaked by `bytes_out`.
         drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(p, len)) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontier_is_offered_and_selectable() {
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
+        pakon_fdia::engine::register(&repo);
+        let env = folder_env(&repo, &std::env::temp_dir().join("pakon-invert-test"));
+        let list = engines_json(&env);
+        let arr = list.as_array().expect("engines array");
+        let fdia = arr.iter().find(|e| e["id"] == "fdia").expect("Frontier should be offered");
+        assert_eq!(fdia["name"], "Frontier");
+        assert_eq!(fdia["external"], true);
+        assert_eq!(fdia["adjustable"], true);
+        assert!(fdia["controls"].as_array().is_some_and(|c| !c.is_empty()));
+        assert_eq!(engine_choice("fdia"), (ColorEngine::default(), Some("fdia".into())));
+        assert_eq!(engine_choice("psi24"), (ColorEngine::Psi24, None));
+        assert_eq!(engine_choice("unknown"), (ColorEngine::default(), None));
     }
 }

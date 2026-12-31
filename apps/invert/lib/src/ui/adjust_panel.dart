@@ -15,6 +15,8 @@ class AdjustPanel extends StatelessWidget {
   Widget build(BuildContext context) {
     final n = roll.picked.length;
     final one = n == 1;
+    final eng = roll.currentEngine;
+    final ext = roll.isExternalEngine;
     return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       PanelGroup(
         title: 'Roll',
@@ -34,11 +36,39 @@ class AdjustPanel extends StatelessWidget {
               ),
             ),
           ),
+          for (final c in eng?.checkControls ?? const <CheckControl>[])
+            PanelRow(
+              label: c.name,
+              info: c.about.isEmpty ? null : c.about,
+              child: ShadSwitch(
+                value: roll.engineOption(c.slot) == c.on,
+                onChanged: (v) => roll.setEngineOption(c.slot, v ? c.on : c.off),
+              ),
+            ),
+          for (final c in eng?.choiceControls ?? const <ChoiceControl>[])
+            PanelRow(
+              label: c.name,
+              info: c.about.isEmpty ? null : c.about,
+              child: SizedBox(
+                width: 150,
+                child: ShadSelect<int>(
+                  key: ValueKey('ext-${roll.engine}-${c.id}-${roll.engineOption(c.slot)}'),
+                  initialValue: roll.engineOption(c.slot),
+                  minWidth: 150,
+                  options: [for (final (v, label) in c.options) ShadOption(value: v, child: Text(label))],
+                  selectedOptionBuilder: (context, v) => Text(c.options.where((o) => o.$1 == v).map((o) => o.$2).firstOrNull ?? '$v'),
+                  onChanged: (v) => v == null ? null : roll.setEngineOption(c.slot, v),
+                ),
+              ),
+            ),
           PanelRow(
             label: 'One colour',
-            info: 'Every frame takes the roll\'s average colour balance and keeps its own brightness. '
-                'Off: each frame is balanced on its own, which can drift from frame to frame.',
-            child: ShadSwitch(value: roll.colourLock, onChanged: roll.setColourLock),
+            info: ext
+                ? 'Applies to PSI 3 and PSI 2.4. ${eng?.name ?? 'This engine'} balances the roll on its own.'
+                : 'Every frame takes the roll\'s average colour balance and keeps its own brightness. '
+                    'Off: each frame is balanced on its own, which can drift from frame to frame.',
+            enabled: !ext,
+            child: ShadSwitch(value: !ext && roll.colourLock, enabled: !ext, onChanged: roll.setColourLock),
           ),
           PanelRow(
             label: 'Sharpen',
@@ -79,6 +109,15 @@ class AdjustPanel extends StatelessWidget {
               enabled: roll.adjustable,
               onSet: (v) => roll.editPicked((x) => x.withClicks(s.key, v)),
               onStep: (d) => roll.editPicked((x) => x.withClicks(s.key, (x[s.key] + d).clamp(-s.max, s.max))),
+            ),
+          for (final c in eng?.sliderControls ?? const <SliderControl>[])
+            _SliderRow(
+              slider: e.Slider(c.id, c.name, c.id, c.unit, c.max, less: c.less, more: c.more),
+              value: roll.pickedValue(c.id),
+              current: roll.edit[c.id],
+              enabled: roll.adjustable,
+              onSet: (v) => roll.editPicked((x) => x.withClicks(c.id, v)),
+              onStep: (d) => roll.editPicked((x) => x.withClicks(c.id, (x[c.id] + d).clamp(-c.max, c.max))),
             ),
         ],
       ),
@@ -179,7 +218,7 @@ class _SliderRowState extends State<_SliderRow> {
         height: 30,
         child: Row(children: [
           SizedBox(width: 66, child: Text(s.name, style: text)),
-          step(LucideIcons.minus, '${s.less} (⇧${sliderKeys[s.key]})', -1, pair ? Color(s.lo!) : null),
+          step(LucideIcons.minus, sliderKeys[s.key] != null ? '${s.less} (⇧${sliderKeys[s.key]})' : s.less, -1, pair ? Color(s.lo!) : null),
           Expanded(
             child: pair
                 ? Stack(alignment: Alignment.center, children: [
@@ -197,7 +236,7 @@ class _SliderRowState extends State<_SliderRow> {
                   ])
                 : slider,
           ),
-          step(LucideIcons.plus, '${s.more} (${sliderKeys[s.key]})', 1, pair ? Color(s.hi!) : null),
+          step(LucideIcons.plus, sliderKeys[s.key] != null ? '${s.more} (${sliderKeys[s.key]})' : s.more, 1, pair ? Color(s.hi!) : null),
           GestureDetector(
             onDoubleTap: widget.enabled ? () => widget.onSet(0) : null,
             child: Tip(
