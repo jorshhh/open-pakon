@@ -816,16 +816,37 @@ pub struct Meta {
     pub engines: Vec<EngineInfo>,
 }
 
-/// The SBA parameter file for the raw's DX code, and the strip's film base
-/// in RPD (`_sba_inputs`) from the leader the prescan measured.
-fn sba_inputs(env: &Env, raw: &Path, leader: Option<[f64; 3]>, oem: Option<&Oem>) -> (Option<String>, Option<[i64; 3]>) {
+/// Whether `flat` leaves the open gate at 64300, as [`picture::strip_film_base`] expects: false when no
+/// flat field ran (replayed OEM scans, ~48900) or for a slide scan processed as negative (gain scaled down,
+/// ~49700), whose open gate would sit below `BARE_LIGHT` and be taken for film.
+fn gate_at_full_scale(flat: Option<&FlatJson>) -> bool {
+    flat.is_some_and(|f| f.film.as_deref() != Some("slide"))
+}
+
+/// The SBA parameter file for the raw's DX code, and the film base in RPD: that of the first strip long
+/// enough to measure (the OEM measures and balances each strip on its own), or None when `measure_dmin` is
+/// false (open gate not at 64300).
+fn sba_inputs(
+    env: &Env,
+    raw: &Path,
+    rgb: ArrayView3<u16>,
+    strips: &[StripInfo],
+    fmt: Format,
+    oem: Option<&Oem>,
+    measure_dmin: bool,
+) -> (Option<String>, Option<[i64; 3]>) {
     let dir = sba::sba_dir(&env.repo);
     let code = film::code_for_raw(raw);
     let dpi = sba::dpi_for(&dir, code.map(|c| c.0), code.map(|c| c.1), sba::SOURCE_NEGATIVE_35).ok();
-    let dmin = match (oem, leader, env.sba_dmin) {
-        (Some(oem), Some(base), true) => Some(picture::film_base_rpd(base, &oem.negmat, &oem.lut)),
-        _ => None,
-    };
+    let dmin = oem.filter(|_| env.sba_dmin && measure_dmin).and_then(|oem| {
+        let (_, _, pitch) = framing::geometry(rgb.len_of(Axis(1)), fmt);
+        let base = if strips.is_empty() {
+            picture::strip_film_base(rgb, pitch)
+        } else {
+            strips.iter().find_map(|s| picture::strip_film_base(rgb.slice(s![s.start..s.end, .., ..]), pitch))
+        };
+        base.map(|b| picture::film_base_rpd(b, &oem.negmat, &oem.lut))
+    });
     (dpi, dmin)
 }
 
@@ -1254,6 +1275,7 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     // B&W afterwards) came out wrecked. Slides get it as colour negative
     // does; one known roll over-cleans its blown highlights
     // (docs/SLIDE_ICE.md).
+    let full_gate = gate_at_full_scale(r.flat.as_ref());
     let ice_plane = if film == FilmKind::Bw { None } else { r.ir.zip(r.flat) };
 
     emit(progress, "Measuring film base", 0.62);
@@ -1263,8 +1285,8 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     let box_w: HashMap<String, usize> = Format::ALL.iter().map(|f| (f.name().to_string(), framing::geometry(cols, *f).1)).collect();
     let (starts, mut frame_w, mut pitch) = strips::frame_strips(rgb.view(), &strip_list, film == FilmKind::Slide, fmt);
     let first_frame = starts.iter().min().copied();
-    // the clear leader's film base, measured once: the OEM scene balance takes it as Dmin (sba_inputs), external
-    // engines as it is (Meta::leader)
+    // the clear leader's film base, for external engines (Meta::leader); the OEM scene balance measures its own
+    // (sba_inputs)
     let leader = match (film, starts.first()) {
         (FilmKind::Slide, _) | (_, None) => None,
         (_, Some(&ff)) => picture::film_base(rgb.view(), ff, framing::geometry(cols, Format::Full).1 as f64 / 36.0, 1.0, 2.0),
@@ -1301,7 +1323,7 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     let small = rgb.slice(s![..;ds, ..;ds, ..]).to_owned();
     let oem = env.oem_path();
     let (sba_dpi, scene_dmin) =
-        if film != FilmKind::Slide { sba_inputs(env, raw, leader, oem.as_ref()) } else { (None, None) };
+        if film != FilmKind::Slide { sba_inputs(env, raw, rgb.view(), &strip_list, fmt, oem.as_ref(), full_gate) } else { (None, None) };
     let mut rpd_balance = None;
     let mut flare = None;
     let pos: Picture16Owned = if film == FilmKind::Slide {
@@ -2659,6 +2681,29 @@ mod tests {
         assert!(!red_in_ir(&env, FilmKind::C41, &base));
         (env.dice, env.ir_crosstalk) = (true, false);
         assert!(!red_in_ir(&env, FilmKind::C41, &base));
+    }
+
+    /// Scene film base is skipped when no flat field ran or the scan was a slide (open gate below 64300).
+    #[test]
+    fn scene_film_base_needs_a_full_scale_open_gate() {
+        let with_film = |film: Option<&str>| -> FlatJson {
+            let mut o = serde_json::json!({"line_px": 0, "px0": 0, "black_px": 0, "dark": [], "bright": []});
+            if let Some(f) = film {
+                o.as_object_mut().unwrap().insert("film".into(), f.into());
+            }
+            serde_json::from_value(o).unwrap()
+        };
+        assert!(!gate_at_full_scale(None), "no flat field (e.g. replayed OEM scan)");
+        assert!(!gate_at_full_scale(Some(&with_film(Some("slide")))), "slide processed as negative");
+        for film in [None, Some("c41"), Some("bw"), Some("bwc41")] {
+            assert!(gate_at_full_scale(Some(&with_film(film))), "film={film:?}");
+        }
+        // with measure_dmin false, sba_inputs returns no dmin even on a strip full of 48900 open gate
+        let env = Env::from_env_with_eeprom(Path::new("."), None);
+        let oem = plain_oem();
+        let strip = Array3::from_elem((4000, 1000, 3), 48900u16);
+        assert!(sba_inputs(&env, Path::new("x.raw"), strip.view(), &[], Format::Full, Some(&oem), true).1.is_some());
+        assert_eq!(sba_inputs(&env, Path::new("x.raw"), strip.view(), &[], Format::Full, Some(&oem), false).1, None);
     }
 
     #[test]

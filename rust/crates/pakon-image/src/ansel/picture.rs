@@ -1,6 +1,7 @@
 //! What the analyses look at: a frame shrunk to a small 12-bit RPD picture, and the strip's film base.
 
 use ndarray::{s, Array3, ArrayView3, Axis};
+use rayon::prelude::*;
 
 use super::sba::GRID_H;
 use crate::colour::{self, Matrix};
@@ -39,7 +40,7 @@ fn hist_percentile_u16(hist: &[u32; 65536], n: usize, pct: f64) -> f32 {
     if g >= 0.5 { hi - d * (1.0 - g) as f32 } else { lo + d * g as f32 }
 }
 
-/// The strip's film base like TLB.dll's FN_bFindTmax: per channel the level
+/// The retired Python pipeline's film base ([`strip_film_base`] is the OEM's): per channel the level
 /// the brightest 0.1% of samples exceed, over the central 3/4 of the width,
 /// on the clear film between the film's arrival (the first row below 90% of
 /// the open gate) and the first frame. Raw 16-bit (R, G, B), or None when
@@ -94,6 +95,13 @@ pub fn film_base(ribbon: ArrayView3<u16>, first_frame: usize, rows_per_mm: f64, 
     Some(std::array::from_fn(|c| hist_percentile_u16(&hists[c], total, 99.9) as f64))
 }
 
+/// The scan line's width on the film, in micrometres (TLB.dll `0x10011d1a`).
+const SCAN_WIDTH_UM: usize = 23700;
+
+/// A line whose every channel is brighter than this on average is the bare light, not film: 95 % of the open
+/// gate's 64000. (Clear C-41 film passes a third of the light, B&W film on a clear base up to nine tenths.)
+pub(crate) const BARE_LIGHT: u32 = 300 + 64000 * 95 / 100;
+
 /// The weights of the `n x n` pixels TLB.dll sums into one lo-res pixel, in 1/65536: its tables for a line of
 /// 2000 (`0x10066160`), 1500 (`0x10066260`) and 1000 pixels (`0x10066120`), the middle ones heaviest. They are
 /// the same in PSI 2.4's. Any other `n` (camera photos) gets an even average.
@@ -125,6 +133,63 @@ fn lores_row(lines: ArrayView3<u16>, weights: &[u32]) -> Vec<[u16; 3]> {
         }
     }
     sums.iter().map(|s| s.map(|v| (v >> 16) as u16)).collect()
+}
+
+/// A strip's film base as TLB.dll measures it (`FN_bFindTmax`, `0x10005ae0`), raw 16-bit (R, G, B). On the
+/// lo-res picture ([`LORES_COLS`]), over the central 3/4 of the width and six frame `pitch`es from half an
+/// inch into the film, or to half an inch before its end on a shorter strip, pictures and all: per channel the
+/// level that more than 0.1 % of the pixels reach. (The OEM gives up on a channel at 0x3fff, which its weights, a
+/// little under 1 in all, never reach: a clipped channel keeps its level there too.) None for a strip the OEM finds too short (a pitch, an inch and 16 lo-res rows).
+///
+/// `strip` is the strip's rows, flat-fielded with the open gate at ~64300, and may have the open gate at either
+/// end: the film runs from the first to the last row that is not bare light, and the rows within a millimetre of
+/// bare light are left out.
+pub fn strip_film_base(strip: ArrayView3<u16>, pitch: usize) -> Option<[f64; 3]> {
+    let (rows, width, _) = strip.dim();
+    let n = (width / LORES_COLS).max(1);
+    let (cols, height, pitch) = (width / n, rows / n, pitch / n);
+    let inch = 25400 * cols / SCAN_WIDTH_UM;
+    let weights = lores_weights(n);
+    let row = |y: usize| -> Vec<[u16; 3]> {
+        let row = lores_row(strip.slice(s![y * n..(y + 1) * n, ..cols * n, ..]), &weights);
+        row[cols / 8..cols / 8 + cols * 6 / 8].to_vec()
+    };
+    let bare = |row: &[[u16; 3]]| (0..3).all(|c| row.iter().map(|p| p[c] as u32).sum::<u32>() / row.len().max(1) as u32 > (BARE_LIGHT - 300) >> 2);
+
+    let film = (0..height).find(|&y| !bare(&row(y)))?;
+    let film_end = (film..height).rfind(|&y| !bare(&row(y)))? + 1;
+    if film_end - film < pitch + inch + 16 {
+        return None;
+    }
+    let start = film + inch / 2;
+    let end = start + (6 * pitch).min(film_end - film - inch);
+    let mm = (inch as f64 / 25.4).ceil() as usize;
+    // with a millimetre more at both ends, to know the light there
+    let from = start.saturating_sub(mm);
+    let lores: Vec<_> = (from..(end + mm).min(height)).into_par_iter().map(row).collect();
+    let light: Vec<bool> = lores.iter().map(|r| bare(r)).collect();
+    let mut hists = vec![[0u32; 3]; 0x4000];
+    let mut samples = 0;
+    for (y, r) in lores.iter().enumerate().take(end - from).skip(start - from) {
+        if light[y.saturating_sub(mm)..(y + mm + 1).min(light.len())].contains(&true) {
+            continue;
+        }
+        samples += r.len() as u32;
+        for px in r {
+            (0..3).for_each(|c| hists[px[c].min(0x3fff) as usize][c] += 1);
+        }
+    }
+    if samples == 0 {
+        return None;
+    }
+    Some(std::array::from_fn(|c| {
+        let mut above = 0;
+        let top = (0..0x4000).rev().find(|&v| {
+            above += hists[v][c];
+            above > samples / 1000
+        });
+        (300 + 4 * top.unwrap_or(0)) as f64
+    }))
 }
 
 /// numpy's `np.rint` for f32 (round half to even).
@@ -361,6 +426,99 @@ mod tests {
             wide.slice_mut(s![.., 2..cols + 2, ..]).assign(&raw);
             assert_eq!(lores_image(wide.slice(s![.., 2..cols + 2, ..]), &identity(), &lut), got);
         }
+    }
+
+    /// A strip at Base 4: 40 rows of open gate, `film` rows of picture at `level`, the open gate again.
+    fn strip(film: usize, level: u16, edit: impl Fn(usize) -> Option<u16>) -> Array3<u16> {
+        Array3::from_shape_fn((film + 80, 1000, 3), |(y, _, c)| {
+            if y < 40 || y >= film + 40 { 64300 } else { edit(y - 40).unwrap_or(level) + 400 * c as u16 }
+        })
+    }
+
+    #[test]
+    fn film_base_is_measured_over_six_pitches_of_picture() {
+        let gap = |from: usize| move |y: usize| (from..from + 60).contains(&y).then_some(20300);
+        // one 14-bit step under the strip's own, by the weights
+        let base = |v: f64| Some([v - 4.0, v + 396.0, v + 796.0]);
+        // half an inch is 133 lo-res rows, 532 at Base 4; six pitches end 9600 rows on
+        assert_eq!(strip_film_base(strip(16000, 4300, |_| None).view(), 1603), base(4300.0));
+        assert_eq!(strip_film_base(strip(16000, 4300, gap(5000)).view(), 1603), base(20300.0), "a gap between pictures");
+        assert_eq!(strip_film_base(strip(16000, 4300, gap(400)).view(), 1603), base(4300.0), "the leader");
+        assert_eq!(strip_film_base(strip(16000, 4300, gap(532 + 9600)).view(), 1603), base(4300.0), "the seventh picture");
+        // 0.1 % of the rows: two of 2400 lo-res rows are not enough, four are
+        let few = |n: usize| move |y: usize| (5000..5000 + 4 * n).contains(&y).then_some(20300);
+        assert_eq!(strip_film_base(strip(16000, 4300, few(2)).view(), 1603), base(4300.0));
+        assert_eq!(strip_film_base(strip(16000, 4300, few(4)).view(), 1603), base(20300.0));
+    }
+
+    #[test]
+    fn film_base_is_never_the_open_gate() {
+        // six pitches would run on past the film's end, into the gate
+        assert_eq!(strip_film_base(strip(6000, 4300, |_| None).view(), 1603), Some([4296.0, 4696.0, 5096.0]));
+        // light all through, and film shorter than a pitch, an inch and 16 rows (400 + 267 + 16 at lo-res)
+        assert_eq!(strip_film_base(Array3::from_elem((8000, 1000, 3), 64300).view(), 1603), None);
+        let bare = |film: usize| strip_film_base(strip(film, 4300, |_| None).slice(s![..film + 40, .., ..]), 1603);
+        assert_eq!((bare(4 * 682), bare(4 * 683)), (None, Some([4296.0, 4696.0, 5096.0])));
+    }
+
+    /// A clipped channel keeps its level. As "no base" it would be the densest film there is, and the matrix
+    /// would pull the other two channels along.
+    #[test]
+    fn a_clipped_channel_leaves_the_others_alone() {
+        let (negmat, lut) = (colour::f135plus_neg_matrix_default(), colour::c41_lut());
+        let film = [22000u16, 20000, 15000];
+        let base = |clipped: Option<usize>| {
+            let mut s = strip(6000, 4300, |_| None);
+            for c in 0..3 {
+                s.slice_mut(s![40..6040, .., c]).fill(if clipped == Some(c) { 65535 } else { film[c] });
+            }
+            film_base_rpd(strip_film_base(s.view(), 1603).unwrap(), &negmat, &lut)
+        };
+        let whole = base(None);
+        for c in 0..3 {
+            let got = base(Some(c));
+            assert!(got[c] < whole[c], "{c}: {got:?} {whole:?}");
+            // a brighter channel can only lower the others' base a little
+            (0..3).filter(|&o| o != c).for_each(|o| assert!((got[o] - whole[o]).abs() < 100, "{c}: {got:?} {whole:?}"));
+        }
+    }
+
+    /// Light just before the window counts as much as light just after it.
+    #[test]
+    fn film_base_keeps_off_light_outside_its_window() {
+        // the window is 532..5464; light up to it or from it on, and half-lit rows on the film's side
+        let lit = |light: std::ops::Range<usize>, edge: std::ops::Range<usize>| {
+            strip_film_base(strip(6000, 4300, |y| if light.contains(&y) { Some(64300) } else { edge.contains(&y).then_some(45000) }).view(), 1603)
+        };
+        let film = Some([4296.0, 4696.0, 5096.0]);
+        assert_eq!(lit(492..532, 532..544), film, "before");
+        assert_eq!(lit(5464..5504, 5452..5464), film, "after");
+    }
+
+    /// B&W film on a clear base passes up to nine tenths of the light, and is film all the same.
+    #[test]
+    fn clear_based_film_is_not_the_light() {
+        let mut s = strip(6000, 0, |_| None);
+        s.slice_mut(s![40..6040, .., ..]).fill(25000);
+        for gap in [40, 1643, 3246, 4849] {
+            s.slice_mut(s![gap..gap + 103, .., ..]).fill(56000);
+        }
+        assert_eq!(strip_film_base(s.view(), 1603), Some([55996.0; 3]));
+    }
+
+    /// It has no central three quarters.
+    #[test]
+    fn no_film_base_on_a_line_of_one_pixel() {
+        assert_eq!(strip_film_base(Array3::from_elem((20, 1, 3), 4300).view(), 0), None);
+    }
+
+    #[test]
+    fn film_base_leaves_half_an_inch_at_both_ends_of_a_short_strip() {
+        // half an inch is 133 lo-res rows of 4: the window is 532..6000 - 536
+        let at = |from: usize| strip_film_base(strip(6000, 4300, |y| (from..from + 40).contains(&y).then_some(20300)).view(), 1603);
+        let (film, light) = (Some([4296.0, 4696.0, 5096.0]), Some([20296.0, 20696.0, 21096.0]));
+        assert_eq!((at(492), at(532)), (film, light), "the start");
+        assert_eq!((at(5424), at(5464)), (light, film), "the end");
     }
 
     /// It is what KCDFS gets too (PSI 2.4 turns our upright thumbnail a quarter back itself), by TLB.dll's
