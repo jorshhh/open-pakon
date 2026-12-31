@@ -60,7 +60,7 @@ impl Engine for Psi24 {
         if r.grey {
             return render_table(r, o, i, part, adj);
         }
-        // The Kodak CMM (a sampled 65^3 RPD -> sRGB table) then the EBP stages on float planes
+        // The Kodak CMM (the DLL's own RPD -> sRGB grid) then the EBP stages on float planes
         // (`render_hq`), so the 16-bit output has no banding.
         let field = self.field(r, o, i, part, adj).unwrap_or_default();
         let opts = pakon_image::ebp::HqOptions { noise_filter: r.ebp_noise, ..Default::default() };
