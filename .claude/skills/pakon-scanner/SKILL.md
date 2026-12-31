@@ -88,6 +88,7 @@ on Linux also `libgtk-3-dev libwebkit2gtk-4.1-dev`. No libusb, no Python.
 ```sh
 cd rust && cargo test                       # hardware-free tests
 cargo run --release -p pakon-app            # the app in its window
+cargo run --profile quick -p pakon-app      # the same, for trying changes: rebuilds in seconds
 cargo run --release -p pakon-web            # the service alone, http://127.0.0.1:8000 (--host, --port)
 cargo build --release -p pakon-cli          # rust/target/release/pakon_probe, pakon_replay
 ```

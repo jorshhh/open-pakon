@@ -124,6 +124,7 @@ Node.js 20.19+ or 22.12+ for the page (see [The page](#the-page)).
 cd rust
 cargo test                        # every hardware-free test
 cargo build --release             # all binaries into rust/target/release
+cargo build --profile quick       # for trying changes: rebuilds in seconds, into rust/target/quick
 ```
 
 The test profile builds at `opt-level = 2`, since the capture and image tests
