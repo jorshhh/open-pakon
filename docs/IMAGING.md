@@ -157,10 +157,23 @@ gain[c] = min(125 · 2³² / den[c], 0x3FFFF)          16.16 fixed point
 passes. The open gate thus normalises to 64000 per column (IR: numerator
 `0x7530000000`, 60000). Per line (`FUN_100246d0`, MMX):
 `out = (raw − dark[c] − smear) · gain[c] / 2¹⁸`, which puts the open gate at
-16000 in the 14-bit domain. The smear term is `65536 · (Bmask − Dmask) /
-(Bactive − Dactive)`, kept only when it falls in 1..699, times a running line
-level; it is a column-uniform offset. The `125 · 2³²` constant is also what
-an independent clean-room F-135 driver uses.
+16000 in the 14-bit domain. The smear coefficient is `65536 · (Bmask − Dmask) /
+(Bactive − Dactive)` per channel, cut to a whole number and kept only when it
+falls in 1..699. With an IR lane it becomes a ramp across the line,
+`smear[c] = s − trunc(c · s / (width − 1))`: all of it at the first column, 0 at
+the last, or 1 where the floating-point step rounds down (PSI 3
+`0x1001fa6e`–`0x1001fb65`, applied at `0x10024bfb`–`0x10024c2b`;
+PSI 2.4 the same, `0x1001f38e` and `0x100248eb`). Without one it is the same in
+every column (`0x10025458` onwards). What comes off is `smear[c] · level / 65536`,
+where `level` is the mean of the line before after its own correction, times 4
+(64000 for open gate), and 0 before the first line. The `125 · 2³²` constant is also what
+an independent clean-room F-135 driver uses. Anything brighter than 16383 is
+cut to 16383 (saturating add and subtract of `0xC000`, `0x10073460`).
+
+`TLB.dll` does not store the open gate before the film
+([PROTOCOL.md](PROTOCOL.md#end-of-film)). We found no special treatment of
+open gate that is left inside a picture. Only the film-base measurement has a
+check, for 16383, which its input never reaches (see Scene `dmin` below).
 
 ### Ours [C]
 
@@ -169,23 +182,61 @@ an independent clean-room F-135 driver uses.
 
 ```
 gain[c] = min(64000 / ((bright[c] − dark[c]) − drift), 0x3FFFF / 65536) × slide_scale[c]
-out     = clip(300 + (raw − dark[c]) × gain[c], 0, 65535), rounded
+out     = clip(300 + (raw − (dark[c] − dark_shift) − (smear[c] × level >> 16)) × gain[c], 0, 65535), rounded
 drift   = mean(bright[0:black_px]) − mean(dark[0:black_px])
 ```
 
 The open gate lands at 64300; `(v − 300) / 4` then gives the OEM's 16000.
-The smear term is left out (it measured 0 on serial 3054).
+The smear is the DLL's, worked out from the tables, not read from the sidecar's
+`smear`, which is 0 in files that recorded 20 black pixels. It is small: R/G/B 86/18/6 on F-135+ 17157, about
+71/19/6 on F-135 2233. On a 17157 roll it takes off 4.9 / 1.0 / 0.2 of 16383 at
+the first columns, 2.1 / 0.3 / 0.0 in the middle and nothing at the last. On a
+slide it is divided by `slide_scale`, as the level it is a share of is that
+much lower [INF]. The live preview during a scan leaves it out.
+
+**The dark table's IR lag.** With an IR lane `TLB.dll` records the dark table
+with the IR LED at its calibrated current and duty and then shifts each channel
+so that its lowest column reads 300 (`FN_bCalibrateFixedPatternIrLag`, PSI 3
+`0x1001fb80`, PSI 2.4 `0x1001f4a0`). `calib.rs`
+captures it the same way and records the shift beside it as `dark_shift` (lowest
+scan column − 300, R/G/B); `flat.rs` takes it off the table it subtracts. A dark
+table taken at IR current 1 and half duty instead (IR ~4,700 against ~37,000 at
+scan on 17157) leaves a ramp of `+23 / +25 / +21` of 16383 across the line
+against TLX; at the calibrated values it is `+1.3 / +2.0 / −2.1`. The shift on
+17157 is `31.6 / 53.4 / 27.0` raw,
+about 8 / 15 / 8 of 16383. About 25 raw of it is IR light that lifts every
+column; `G` has more because its A/D dark offset settles near 330 (within
+`300 ± 32`). TLX's raws contain this lift: without it the darkest blocks read
+5 / 11 / 2 below TLX, with it 3 / 4 / 6 above. Files without
+`dark_shift` (older, or IR off) are read as before. A saved calibration under an
+hour old keeps its old dark table, so force a full calibration after updating.
+
+**Not the DLL's: one dark table instead of two.** `TLB.dll` works out the gain
+and the smear (`0x1001f550`) from a dark table taken before the LEDs are set
+(`bCalibrateFixedPatternDark`, `0x1001e4a0`); the IR-lag table is taken last and
+only subtracted. We use the IR-lag table, unshifted, for all three. From a table of 17157 that should raise the gain by 0.06% at the first column
+and up to 0.28% at the last, 0.14% on average: some 14 of 16383 on clear film at
+the last column. This takes the table without IR light to be level with the
+shielded pixels [INF]. One scan is too noisy to show the effect or rule it out.
 
 - **Tables.** `pakon_replay --light-cal` writes `flatfield.json` (or
   `flatfield-base8.json` / `flatfield-base4.json`) into the EEPROM archive;
   `--scan-code` writes it to the `flat` section of the raw's sidecar
   (`pakon-scan/src/calib.rs`, `flat_json`). Fields: `line_px`, `px0`,
-  `black_px` (20 at Base 16, scaled with the width), per-channel `dark` and
-  `bright` tables (R, G, B, IR), `film`, `duties`, `scan_duties`, `base`,
-  `row_samples`, `ir_lane`, `model` ("F-135" or "F-135+"). The decoder prefers
-  the raw's own file, else an archive file that covers the scan width
-  (`find_flat_field`).
+  `black_px` (6, or 3 dual-tap at Base 4, as in `CalibrateLEDs`), per-channel
+  `dark` and
+  `bright` tables (R, G, B, IR), `dark_shift` (with an IR lane), `film`,
+  `duties`, `scan_duties`, `base`, `row_samples`, `ir_lane`, `model` ("F-135"
+  or "F-135+"). The decoder prefers the raw's own file, else
+  an archive file that covers the scan width (`find_flat_field`).
   `PAKON_FLAT=0` turns it off.
+- **Black pixels.** Only the first 6 pixels (3 dual-tap) are dark; the light
+  starts at pixel 8–9 on 17157 and 2233. Older files recorded 20/15/10, which
+  took part of the lit ramp for drift (about 9000–10000 counts instead of
+  6–79 on 17157) and made the gain about 20% too high. `load_flat_field` caps
+  the recorded number at 6 (3 at Base 4), so old scans and archives come out
+  right without a new calibration. The search for the block's edge in reads
+  without a line marker is a different number and stays at 20 (`EDGE_PX`).
 - **Column mapping.** Scan column `j` is calibration pixel `Offset − 6 + j`
   (`px0`): the calibration window starts at pixel 6 (`reg4 = 6`), the scan
   window at the EEPROM Offset. Confirmed on hardware: the empty gate shows
@@ -194,9 +245,11 @@ The smear term is left out (it measured 0 on serial 3054).
   3054 (0.23 at column 0, 0.53 at 10, 0.78 at 40), the same on every roll,
   which shows as a bright band along one long edge. With it, clear film
   reads 0.92–1.03 across the line.
-- **Dark tables with IR on** are taken with the IR LED lit (calibration
-  aligns its reads on the IR block); the IR LED adds 13–17 counts to the RGB
-  dark table. With IR off the dark tables are true dark.
+- **Dark tables with IR on** are taken with the IR LED lit at its calibrated
+  current and duty (so the dark table captures the full cross-CCD IR lag,
+  102–111 raw counts from the first columns to the last on F-135+ `17157`, and
+  calibration aligns its reads on the IR block). With IR off the dark tables are
+  true dark.
 - **Slides.** A slide scan runs its LEDs brighter than the calibration (see
   the slide path), so `load_flat_field` scales each channel's gain by
   calibration duty / scan duty (`duties` / `scan_duties`) when `film` is
@@ -232,7 +285,10 @@ R, G, B. The defaults are registry values, not in the install.
 ### The OEM picture grid [C]
 
 `frame_grid` (`framing.rs`) ports `TLB.dll` `FN_iFramePictures`
-(`0x100079c0`) and its helpers. Geometry is fixed per resolution
+(`0x100079c0`) and its helpers (PSI 3, 3.1.0.28). The constant
+`framing::METHOD` chooses how film is told from the gaps: `Method::Tlb`, as
+the DLL (the default, steps 1–3 below), or `Method::Steady`, ours (below).
+Both place the pictures with step 4. Geometry is fixed per resolution
 (`FUN_10011a60`):
 
 | Resolution | Block (lines) | Picture (lines) | Pitch (lines) | Width (px) |
@@ -244,8 +300,11 @@ R, G, B. The defaults are registry values, not in the install.
 Every picture is 375 blocks and the pitch ~400 blocks at every base. A width
 with no OEM entry takes the nearest resolution's geometry.
 
-1. **Profile** (`FUN_10006870`): one value per block, the 8-bit mean
-   (R+G+B)/3 of the block's first line, inverted (`255 − v`) for every film
+1. **Profile** (`FUN_100246d0`, `0x10025877`..`0x10025a9d`, then
+   `FUN_10006870`): one value per block. Each line's mean above black (the 300
+   the flat field leaves in is taken off) is summed over every line of the
+   block, and each channel is cut to 8 bits: `sum / (lines × 256)`, rounded
+   down. Then (R+G+B)/3, rounded down, and inverted (`255 − v`) for every film
    type except positive (type 2). The gap (clear base on a negative, black
    film on a slide) is low, the picture high.
 2. **Threshold** (`FUN_10005d20`, mode 0): a 256-bin histogram of the
@@ -254,29 +313,91 @@ with no OEM entry takes the nearest resolution's geometry.
    while bin ≥ peak/20; `hi` = walk up (≤ 50 bins) while bin ≥ peak/10. If
    `(peak − lo) × 4 < hi − peak`, the threshold is the first bin above the
    peak below peak/2; else `hi + (hi − peak)/2`. Ones = profile > threshold.
-3. **Sweep** (`FN_iFramePicturesSub`, `0x100072c0`): move the threshold +2,
-   then −2, while the count of runs with 95% < length < 115% of a picture
-   does not drop; keep the best.
+   If this finds fewer than two runs, mode −1 takes over: the level that 2% of
+   the blocks lie at or below.
+3. **Sweep** (`FN_iFramePicturesSub`, `0x100072c0`; counts in `0x10006140`):
+   from that threshold, +2 steps while some runs are longer than a picture
+   (up to 250), then from the start again −2 steps while some are shorter
+   (down to 25). Each direction stops when the number of runs with 95% <
+   length < 115% of a picture drops; the threshold with the most is kept.
 4. **Placement** (`FN_iFramingFindPictures`, `0x10006e70`; slot = start × 2 /
-   pitch, first placed wins):
-   - `LookForNicePictures`: a run of 95–115% of a picture gives a start at
-     `run start + (run length − picture) / 3`; a run of 95–115% of
+   pitch, a later picture replaces the one in its slot):
+   - `LookForNicePictures` (`0x10006930`): a run of 95–115% of a picture gives
+     a start at `run start + (run length − picture) / 3`; a run of 95–115% of
      picture + pitch (a lost gap) gives two pictures, at `run start + (len −
-     pitch − picture) / 3` and `run start + pitch`.
-   - `LookInBetweenEnds`: between two found pictures, `n − 1` evenly spaced
-     ones, `n = span / pitch` (minus 1 if the remainder is under pitch/4).
-   - `LookAtEnd` / `LookAtBeginning`: step one pitch outward;
-     `FN_iFramingEstimatePlacement` slides a picture-long window over a
-     `(pitch − picture)`-wide range and keeps the offset with the most ones
-     (ties: nearest the centre); stop when no film is left (fewer ones than
-     half a picture).
+     pitch − picture) / 3` and `run start + pitch`. No start is before block 1.
+   - `LookInBetweenEnds` (`0x100063d0`): between two found pictures, `n − 1`
+     ones `span / n` blocks apart (rounded down), `n = span / pitch` (minus 1
+     if the remainder is under pitch/4).
+   - `LookAtEnd` (`0x10006ae0`) / `LookAtBeginning` (`0x10006ca0`): step one
+     pitch outward while there is film; `FN_iFramingEstimatePlacement` slides
+     a picture-long window over a `(pitch − picture)`-wide range and keeps the
+     offset with the most ones (ties: nearest the centre). Film
+     (`0x10006630`) means that the nearest run that way begins within 20 gaps;
+     how much of the picture it fills does not matter. When less than a pitch
+     is left, one more picture goes next to the last one, if it fits.
    - Nothing found: `FramingBlindlyPlacePictures`, a pitch grid from
      `(pitch − picture) / 2`.
 5. **Crop**: rows `start … start + picture − 1`, columns `0 … width − 1`. The
    crop is anchored at the detected picture start and spans the full sensor
    width; it is never centred between gaps.
 
-Framing runs on the whole ribbon; nothing is trimmed first.
+Framing runs on the whole ribbon, or on each strip on its own in strip mode
+(`strips::frame_strips`). `TLB.dll` stores a strip from the film's first line to
+its last ([PROTOCOL.md](PROTOCOL.md#end-of-film)); our ribbons have some of the
+open gate at both ends, so `film` leaves out the blocks there whose every channel
+is bare light: over 95% of the open gate, or 74% on a slide. (A slide's gain
+takes back its 1.32 times brighter light, so the clipped open gate reads about
+50000 there, and the clearest film 45600.) On a slide a last sliver of light
+under a millimetre is left out too. A picture at either end of the film may run
+over the edge by up to a gap's width. Nothing else is trimmed. One of the DLL's two
+callers leaves out about an inch of film at each end; TLX did not on the roll
+we compared, where it placed the leader picture `XA` in that inch.
+
+Run on the same 6,585 profiles (three real scans at 65 brightness levels and
+in three formats, and 6,000 made up), our port and `TLB.dll`'s own code
+(`0x100072c0`, emulated) place the same pictures on all 492 real ones where
+the DLL finds any, and on 5,429 of 5,431 made-up ones. Ours differs on
+purpose in two ways: a picture that the strip's end cuts off is left out (the
+DLL places it), and the DLL counts one block too many in a run that starts on
+the strip's first block, which can move that picture by a block.
+
+### `Method::Steady`: ours, not the DLL's
+
+The DLL's whole 8-bit steps and single threshold are fragile when the clear
+film lies next to a step: the threshold can land on the clear film's own
+level, or miss a picture's thin edge, and a change of a fraction of a step in
+the scan's level decides which. `Steady` keeps the DLL's block means and
+placement and replaces steps 1–3:
+
+- the block value is not rounded;
+- film is what lies more than 1.75 steps above the gap level near it, which is
+  the level that 2% of the blocks within 1.5 pitches either way lie at or
+  below (every 25 blocks, linear between them);
+- on negatives, open light (value under 8) is never film and, with 8 blocks on
+  each side, is left out of the gap level.
+
+A change in the level of the whole scan cannot move a picture. The 1.75 was
+chosen on the three scans below, where 1.25 to 2.5 do about as well; all three
+are of one roll. Slides, half frames and other rolls are only covered by
+made-up strips.
+
+Against TLX's own picture starts on serial 17157's test roll (Base 16 colour
+negative, `1A..36A`; mean / worst distance in rows of 3000; the three scans of
+[OEM_VERIFICATION.md](OEM_VERIFICATION.md)):
+
+| | Scan 1 | Scan 2 | Scan 3 | Leader pictures found | Blank frames |
+|---|---|---|---|---|---|
+| Before (one line per block, earlier flat field) | 4.6 / 12 | 4.7 / 14 | 6.6 / 17 | 0 of 3 | none |
+| `Tlb` (default) | 8.4 / 73 (`6A`) | 5.6 / 22 | 5.5 / 20 | 3 of 3 | none |
+| `Steady` | 6.7 / 18 | 5.9 / 14 | 5.7 / 20 | 3 of 3 | none |
+
+The earlier framing code depended on the earlier flat field: on today's ribbons it
+is up to 65 rows off on Scan 3 and adds a blank frame there.
+
+With the scan's level moved by up to ±2 steps (65 levels), `Tlb` puts some
+picture more than 23 rows off at 33, 16 and 8 of them, and adds a blank frame
+at 0, 8 and 4.
 
 ### Formats
 
@@ -291,7 +412,8 @@ The Format scales picture length and pitch (`framing::Format`):
 ### Measured [C]
 
 - On five real rolls (full frame, half frame, slide) the whole-ribbon
-  framing found every frame the operator confirmed, within ~10–30 rows.
+  framing found every frame the operator confirmed, within ~10–30 rows. That was before the port was
+  corrected against `TLB.dll` and has not been repeated.
 - A 5-frame Base 16 colour-negative strip: 5 "nice" pictures, starts
   3176–3296 rows apart, every crop between the gaps.
 - Measured frame pitch on real film runs 1.07–1.29% shorter than the OEM
@@ -311,8 +433,8 @@ fw)`, each box with its own format's length.
 - DX-checked framing: with DX enabled, `FUN_10006310` accepts a picture only
   when one DX frame mark falls in its first quarter and the next in its last
   quarter.
-- Strip mode: the OEM frames each cut strip separately and numbers pictures
-  through the roll; ours frames the whole ribbon.
+- Strip mode: the OEM's numbering of the pictures through the roll has not been
+  compared with ours. Each cut strip is framed on its own, as there.
 
 ## Colour: the OEM F-135 path
 
@@ -621,17 +743,32 @@ Ours, input by input:
   base to the lower of the scene `dmin` and the frame's own minimum per
   channel; a scene value at or below the `.dpi`'s `mindmin` counts as none.
   The OEM measures it with `FN_bFindTmax` (`0x10005ae0`, colour negative and
-  B&W only): near the strip start (from 1 inch in [INF]; window length not
-  traced), central ¾ of the width, per channel a 16384-bin histogram, Tmax =
-  the level the brightest 0.1% of samples exceed; then through the LUT and
-  NegMatrix. `sba::film_base` takes the same statistic (99.9th percentile,
-  central ¾) on the clear film between the film's arrival (the first row
-  whose green level falls below 90% of the open gate) and the first frame,
-  1 mm in from each end, at least 2 mm long; `film_base_rpd` converts it.
-  The OEM window starting 1 inch in would be inside frame 1 on a roll, so
-  ours uses the leader. A fogged leader (a roll loaded in daylight) measures
-  dense and changes nothing; on a clear leader most frames move 1–5 RPD, a
-  few up to ~35. The prescan keeps the value with the roll.
+  B&W only), once per strip after framing (`0x1002abc4`), on the strip's
+  lo-res picture (250 columns): from half an inch into the strip (it works
+  out one inch, `25400 · columns / 23700`, and leaves out half of it at each
+  end), over six frame pitches (3206 lines each at Base 16) or up to half an
+  inch before the strip's end, pictures and gaps included, central ¾ of the
+  width. Per channel a 16384-bin histogram;
+  Tmax = the level the brightest 0.1% of samples exceed, 0 when that is the
+  top of the scale (which never happens: the 8 × 8 weights add up to 65496 of
+  65536, so a clipped area reads 16373, not 16383, and a clipped channel
+  keeps that level); then through the LUT and NegMatrix. A strip shorter than
+  a pitch, an inch and 16 lo-res rows is not measured. `strip_film_base` does
+  the same. Ours, not the OEM's: the strip starts at the first row that is
+  not bare light and rows within 1 mm of bare light are left out. TLX's strip
+  buffer starts at the first line below its film threshold
+  ([PROTOCOL.md](PROTOCOL.md#end-of-film)), so the start is about the same,
+  though the thresholds differ and the 1 mm is ours alone. One value serves the
+  whole roll, from the first strip long enough; unflat-fielded raws (e.g.
+  replayed OEM scans, open gate ~48900) and slide scans processed as negative
+  (open gate ~49700) skip it, because their gate sits below the 95% bare-light
+  limit. For half frames and panoramas
+  the pitch is that format's [INF]. The clear leader
+  (`picture::film_base`) reads about 25–60 RPD lower, and a roll with a short
+  leader—or with pictures framed on the leader, as on 17157's test roll—has
+  none; engines that ask for the leader's base get it only when at least 2 mm
+  of clear film remain before the first framed picture (otherwise FDIA falls
+  back to the frames' own 99.9th percentile, [FDIA.md](FDIA.md)).
 - **Analysis image** (`lores_image`): the OEM's lo-res picture, portrait,
   250 columns by 375 rows for a full frame. Each pixel is the weighted sum of a
   block of 8 × 8 pixels (6 × 6 at Base 8, 4 × 4 at Base 4) in raw space, cut to
@@ -641,7 +778,9 @@ Ours, input by input:
   because `TLB.dll` always uses `AnselOrientation` 270 (default at `0x10010c38`,
   forced at `0x10010e34`); it is the same buffer KCDFS gets. `TLB.dll` makes it
   line by line during the scan (`0x100246d0`), so before ICE. Its blocks count
-  from the strip's first line, ours from the frame's. The balance depends on the
+  on through the open gate before the film (`0x1002f8ab`, `0x100303bc`,
+  `0x100258dc`), so all of a TLX strip shares one start that differs from scan to
+  scan; ours starts at each frame. The balance depends on the
   direction, so a strip fed the other way round gets a somewhat different
   balance. In a picture under 144 rows (a cut-off frame, a wide camera photo)
   the DLL's lowest samples can lie past the picture's end; ours are made lower
@@ -1814,7 +1953,7 @@ on a real roll (`pakon-image/tests/golden.rs`, `pakon-oem/tests/dice.rs`,
 
 | Part | Result |
 |---|---|
-| decode, registration, flat field | bit-exact |
+| decode, registration, flat field | bit-exact with Python's 20 black pixels; the pipeline now uses the OEM's 6 |
 | OEM colour (LUT before its fraction was cut, NegMatrix, adjustments, unsharp, `rpd.pf` table, grey) | bit-exact |
 | Dmin, roll balance | bit-exact |
 | slide (exact density, `ColRevLut1`, `romm.pf`, gaps, flare) | bit-exact |
@@ -1825,7 +1964,7 @@ on a real roll (`pakon-image/tests/golden.rs`, `pakon-oem/tests/dice.rs`,
 | Ansel analyses (SBA, FOS, SCP, flesh, CNA, DRA, ContrastAdjust) and KCDFS against the DLLs | bit-exact (`pakon-oem/tests/native.rs`) |
 | fallback `invert_c41` | bit-exact |
 | fallback `render_jpeg` | mean 0.43 codes (see above) |
-| prescan and export of a whole 36-frame roll (DICE, SBA with FOS and scene film base, adjustments, B&W; no SCP stage) | every TIFF was bit-identical at the time of the port; the export has since moved to the OEM's LUT, analysis image and CMM, so `pakon-roll/tests/roll.rs` no longer describes it |
+| prescan and export of a whole 36-frame roll (DICE, SBA with FOS and scene film base, adjustments, B&W; no SCP stage) | every TIFF was bit-identical at the time of the port; the export has since moved to the OEM's flat field, LUT, analysis image and CMM, so `pakon-roll/tests/roll.rs` no longer describes it |
 
 Measured speed (Apple M4 Pro): decode of a whole 1.9 GB roll 2.0 s; OEM
 render 38 ms per Base 16 frame; our own ICE 0.7 s per frame; SBA roll stage
@@ -1862,8 +2001,8 @@ export worker rule".
   bright-line interpolation, or the OEM's `CLEANING_REQUIRED` test), or
   refuse the calibration.
 - **SBA against OEM output**: compared with one TLX roll
-  ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)); per-strip Ansel rolls and the
-  positive mode are not modelled.
+  ([OEM_VERIFICATION.md](OEM_VERIFICATION.md)). With TLX's film-base window
+  and lo-res weights our base does as well as one fitted to its pictures; per-strip Ansel rolls and the positive mode are not modelled.
 - **Ansel mode for B&W**: one `TLB.dll` path gives the balance mode word as
   1 for odd film types and 4 otherwise (so 4 for silver B&W and B&W C-41),
   another maps colour negative and both B&W types to 1/2/3 and positive to
@@ -1874,7 +2013,8 @@ export worker rule".
 - **F-135+ trilinear leads**: measured leads were implausible on the Plus
   captures; whether its firmware already line-aligns.
 - **Line-start IR dark tail**: cause unknown (a dark scan would tell).
-- **`FN_bFindTmax` window**: its length, and the inputs to its start row.
+- **Film detection**: which light setting has which `DetectFilm_G` and
+  `DetectWhite_G`.
 
 ## Provenance
 

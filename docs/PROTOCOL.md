@@ -342,10 +342,11 @@ streams lines continuously. Measured on serial 3054 [C]:
   (An earlier IR-on probe reported no marker; the later IR-off work found it
   in every mode.) Where a read starts within a line varies from read to
   read, so each read is aligned on the marker. Aligning instead on the
-  black-to-lit step at the start of each block assumes 20 black pixels and
-  lands early on a unit whose IR block has fewer (serial 1101).
-- The first ~20–22 pixels of each block are optically black; the level
-  ramps to the open-gate level by pixel ~37 (Base 16).
+  black-to-lit step at the start of each block expects the step at pixel 20
+  and lands early on a unit whose IR block has fewer (serial 1101).
+- The first 6 pixels of each block are optically black (3 dual-tap). Light
+  starts at pixel 8–9 (17157 and 2233), rises steeply around pixel 20 and
+  reaches the open-gate level by pixel ~37 (Base 16).
 - Scan column `j` is calibration pixel `Offset − 6 + j` (the scan window
   starts at the EEPROM Offset, the calibration window at 6) [C: the empty
   gate profile matches column for column].
@@ -410,9 +411,17 @@ This implementation uses 0.12 / 0.12 / 0.12 / 0.08 for slide instead of the
   `gain[c] = min(125 × 2³² / den, 0x3FFFF)` (IR: `0x7530000000`), a 16.16
   fixed-point gain that takes the open gate to 64000 (IR 60000);
 - smear = `65536 × (Bmask − Dmask) / (Bactive − Dactive)`, kept only within
-  1..699 (0 on serial 3054);
-- applied per line as `(raw − dark[c]) × gain[c] / 2¹⁸`, so the open gate
-  lands at 16000 in the 14-bit domain. Details in [IMAGING.md](IMAGING.md).
+  1..699; with an IR lane a ramp from that at the first column to 0 at the last;
+- applied per line as `(raw − dark[c] − smear[c] × level of the line before) ×
+  gain[c] / 2¹⁸`, so the open gate lands at 16000 in the 14-bit domain. Details
+  in [IMAGING.md](IMAGING.md).
+
+With an IR lane the dark table is then recorded again with only the IR LED on,
+at its calibrated current and duty, and each channel shifted so that its lowest
+column reads 300 (`FN_bCalibrateFixedPatternIrLag`, `0x1001fb80`). The gain and
+the smear above keep the first dark table. We record one dark table, at the
+calibrated IR current and duty, with the shift beside it (`dark_shift`), and use
+it for the gain and the smear too ([IMAGING.md](IMAGING.md)).
 
 **Cleaning check** (`FN_bCalibrateAfter` `0x1001dd80`, when enabled): on the
 open-gate table, skip 20 columns at each edge, slide a window and flag
@@ -424,11 +433,14 @@ gate). Defaults are registry values, not in the install.
 
 `pakon-scan` `calib` and `pakon-proto` `lightcal` run the OEM phases, with
 these differences, all verified on serial 3054 (F-135, Base 16 / 8 / 4, IR
-on and off):
+on and off) except the dark table of step 4 at full IR power, which has run
+only on serial 17157 (F-135+, Base 16, IR on, one colour-negative roll):
 
-- IR on: the dark steps run with the IR LED alone (current 1, half duty, LOW
-  `0x80` = `0x02`), so the RGB dark tables include the IR LED's 13–17
-  counts; IR off: every LED off, as the OEM.
+- IR on: dark-offset convergence (step 1) runs with the IR LED alone (current 1,
+  half duty, LOW `0x80` = `0x02`) so reads can align on the IR block; after
+  duty refine, the fixed-pattern dark table (step 4) runs with the IR LED alone
+  at its calibrated current and duty so the RGB dark tables capture the full
+  cross-CCD IR lag. IR off: every LED off, as the OEM.
 - The line width is the register window at Base 16 and 4, and measured at
   Base 8 (from the marker spacing, or the variance of the mean line), inside
   the first dark read so the FIFO never stalls.
@@ -676,10 +688,19 @@ split between strips at the `0x91` resend.
 
 The scanner sends no end-of-roll signal [C]. The OEM decides on the host:
 
-- The line level (green [INF]) is compared with the calibrated
-  `DetectFilm_G` and `DetectWhite_G`, rebased from the first 3 lines: film
-  starts when the level drops below `DetectFilm` and ends when it rises back
-  to `DetectWhite`.
+- The mean of each flat-fielded line (green [INF]; 16-bit, open gate 64000) is
+  compared with `DetectFilm_G` and `DetectWhite_G` (loaded at `0x1002f9c4`).
+  They are fixed defaults, not calibrated: 54000 and 61000 in four of the six
+  light settings, 61500 and 63500 in the other two (`0x100103a2`; which
+  setting is which was not traced). Saved settings can replace them.
+- The first 3 lines are averaged, if they are above `DetectFilm`. White
+  becomes that average − 100, and the film threshold moves by the same
+  amount, so the gap between them stays the same (`0x100303e3`).
+- Film starts when the level drops below the film threshold (`0x10030447`).
+  Lines are stored in the strip buffer only from there on (`0x1003033c`,
+  `0x10030617`), so the open gate before the film is never stored.
+- The strip ends when the level is back at the white threshold
+  (`0x1003055e`), or when the buffer is full.
 - `NoFilmTimeOut` (seconds) and `ScanPacketReadyTimeOut` (ms) bound the
   waits.
 
@@ -688,7 +709,9 @@ This implementation (`pakon-scan` `scan`): per 20480-byte chunk, "film" when
 calibration takes the open gate to full scale; only saturated R/G/B reach
 it, IR never does) or, for replayed OEM scans (open gate ~48900), ≥ 60%
 exceed 40000. The roll ends after 24 open-gate chunks following film, or 2
-empty ~5 s read windows after film; no film within ~2 min aborts.
+empty ~5 s read windows after film; no film within ~2 min aborts. Unlike the
+OEM, it keeps some open gate around the film; the film-base measurement skips
+it ([IMAGING.md](IMAGING.md#ansel-scene-balance-sba-c)).
 
 ## Teardown
 

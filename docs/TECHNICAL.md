@@ -448,7 +448,7 @@ replaced.
 | OEM colour: density LUT, NegMatrix, adjustments, unsharp mask, rpd.pf table, grey | bit-exact |
 | Film base (Dmin), roll balance | bit-exact |
 | Slide: density, ColRevLut1 link, romm.pf, gaps, flare | bit-exact |
-| TLX framing, all formats, both polarities | exact |
+| TLX framing, all formats, both polarities (since corrected against `TLB.dll`, see [IMAGING.md](IMAGING.md), Framing) | exact at the time |
 | Saturation / tone tables, slide adjustments | bit-exact |
 | IR plane and our ICE | bit-exact |
 | OEM Digital ICE (then under Unicorn; the Rust port equals that) | bit-exact |

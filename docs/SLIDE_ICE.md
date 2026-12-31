@@ -38,8 +38,9 @@ From `re/out/tlb_all.c` (TLB.dll, the F-135 / F-135+ engine):
     (no correction); on 0x24 / 0x26 (base F-135) the factor stays 10.
 - **`FN_bCalibrateFixedPatternIrLag`** (`FUN_1001fb80`) is the other
   direction: per-pixel R, G, B tables of the IR LED's leak into the visible
-  channels, subtracted per line. We already cover that leak: our dark table
-  is captured with the IR LED on.
+  channels, subtracted per line. We already cover that leak: our dark table is captured with
+  the IR LED on too, at its calibrated values ([IMAGING.md](IMAGING.md), "Flat
+  field").
 
 The red-to-IR correction is ported for colour negatives on the base F-135
 (2026-12-24, [IMAGING.md](IMAGING.md), "The IR plane"), not for slides.

@@ -63,10 +63,68 @@ Some frames react strongly to it, because the skin correction only runs when
 enough skin is found, and a frame near that limit flips. TLX's own data flips
 the same way when the start is moved by a row.
 
+## From our own scan to TLX's picture
+
+The same roll, scanned three times with our own driver on the same scanner and
+from the same end as TLX's scan. Scans 1 and 2 share a calibration from before
+the infrared fix below (dark table at the lowest infrared current); Scan 3 has a
+new one. Each stage against TLX's linear file or TIFF, frames 1A–36A:
+
+| | Before | Now | TLX |
+|---|---|---|---|
+| Linear level, ours / TLX (R, G, B) | 1.17–1.23 | 0.996–1.010 | 1 |
+| Ramp across the line from the infrared light (of 16383) | +23 / +25 / +21 | +1.3 / +2.0 / −2.1 (Scan 3) | 0 |
+| Film base, RPD, Scan 1 | 517 / 820 / 1069 | 644 / 935 / 1174 | 644 / 935 / 1171 |
+| Film base, RPD, Scan 2 | 514 / 820 / 1067 | 642 / 935 / 1172 | 644 / 935 / 1171 |
+| Film base, RPD, Scan 3 | 507 / 809 / 1053 | 644 / 933 / 1167 | 644 / 935 / 1171 |
+
+The "before" figures are the pipeline without any of the fixes in this document.
+For Scan 3 they use Scan 1's dark table, because its own was recorded the new way,
+so they are an approximation.
+
+**Finished pictures**, mean / median / worst frame in 8-bit levels, 8 × 8 pixel
+averages, best of a few blocks' shift:
+
+| Scan | Crops | Before | Scan as before | Now |
+|---|---|---|---|---|
+| Scan 1 | our own framing | 8.37 / 7.57 / 21.71 (`3A`) | 3.81 / 3.36 / 8.11 (`27A`) | **3.79** / 2.89 / 12.88 (`3A`) |
+| Scan 2 | our own framing | 9.04 / 8.61 / 26.12 (`3A`) | 4.78 / 4.04 / 22.50 (`6A`) | **3.56** / 2.96 / 12.63 (`3A`) |
+| Scan 3 | our own framing | 9.00 / 8.58 / 22.49 (`3A`) | 4.36 / 4.19 / 7.17 (`33A`) | **3.69** / 3.30 / 11.70 (`4A`) |
+| Scan 1 | where TLX cropped | 8.14 / 7.07 / 22.88 (`3A`) | 3.87 / 3.37 / 12.10 (`3A`) | **3.39** / 2.45 / 15.41 (`5A`) |
+| Scan 2 | where TLX cropped | 7.96 / 7.00 / 21.53 (`3A`) | 3.20 / 2.69 / 12.30 (`3A`) | **2.81** / 1.81 / 12.66 (`3A`) |
+| Scan 3 | where TLX cropped | 8.75 / 8.48 / 21.53 (`3A`) | 4.41 / 3.81 / 10.40 (`27A`) | **3.42** / 2.87 / 11.06 (`4A`) |
+
+"Scan as before" has the colour fixes above but the earlier flat field, film base
+and framing. The averages improve from there, but the worst frame gets worse on
+five of the six rows: skin correction flips on frames like `3A` and
+`5A` (`5A` on Scan 1, cropped as TLX did, goes from 1.5 to 15.4). Two of our own
+scans of the roll differ from each other by about 2.4 to 3.0 levels by the same
+measure.
+
+**Framing** is a match with `TLB.dll`, not with every TLX crop. On the same input
+ours places the same pictures as the DLL's own code
+([IMAGING.md](IMAGING.md), Framing), and it now finds the three pictures on the
+leader, as TLX did. But the DLL's method reacts to small level differences between
+two scans, so `6A` on Scan 1 is 73 rows (of 3000) off. The earlier framing was at
+most 17 rows off on 1A–36A and missed the leader pictures.
+
+**Digital ICE** is not changed on the F-135+ (on a base F-135 with colour
+negative, the red-to-infrared subtraction uses the corrected, lower red, so the
+IR plane shifts slightly). Its repairs overlap TLX's by 43%,
+45% and 26% (F1, within a pixel) on the three scans; two of our own scans overlap
+by 45%. The lower figure on Scan 3 fits dust moving between scans: Scan 3 agrees
+best with the scan just before it, and less with each earlier one. The dust itself
+was not looked at.
+
 ## What was wrong
 
 | Stage | OEM source | What the DLL does, and what we did |
 |---|---|---|
+| Flat field, black level | `CalibrateLEDs` | The first 6 pixels of a line. We averaged 20, which took in the start of the light. |
+| Flat field, smear | `0x1001fa6e` | Takes a small share of the line before off each line. We left it out. |
+| Dark table with infrared on | `0x1001fb80` | Recorded with the infrared LED at its calibrated power, then shifted. We used its lowest current. |
+| Film base | `0x10005ae0` | Read from the strip's small picture, over six pictures. We read the clear leader. |
+| Framing | `0x100072c0`, `0x100246d0` | Averages every line of a block. We read one line of each, and left the black level in. |
 | Density LUT | `TLB.dll` | Keeps whole numbers. We kept the fractions: 85.5% of TLX's 702 million RPD samples were exact, now 99.99%. |
 | Balance picture | `TLB.dll` `0x10010e34`, `0x100246d0` | A 250 × 375 portrait picture, the strip turned half round, each pixel a weighted sum of an 8 × 8 block. We gave the balance an evenly averaged 192 × 128 landscape one. |
 | Fogged columns | `FUN_10218110` | Fogged columns of the analysis picture are left out of the first round. We kept them; on the 192 × 128 landscape captures fogged frames were off by over 200 codes (on the app's 250 × 375 portrait picture a film end runs across rows, so it has no effect on film ends). |
@@ -96,6 +154,9 @@ the same way when the start is moved by a row.
 - **Short pictures.** In a balance picture under 144 rows some of the DLL's samples
   lie past its end. Ours are made lower until they fit, so a cut-off frame or a
   wide camera photo is still balanced.
+- **Film base**: bare light, and film within a millimetre of it, is left out, and one
+  value serves the whole roll. TLX measures each strip.
+- **Framing**: a picture cut off by the end of the strip is left out. The DLL places it.
 - **Unsupported settings are errors.** The port covers the parameter files
   that ship for the F-135 and F-135+. Where the DLL has branches those files
   never reach, ours returns an error, not a wrong picture.
@@ -115,12 +176,14 @@ each of those tests passes without checking anything.
 
 ## Still open
 
-- **From our own scan to TLX's picture.** Three scans of the same roll,
-  cropped where TLX cropped them, are 3.8 levels off on average (8.3 before
-  these fixes; 8 × 8 pixel averages). Most of the rest is how the scan is
-  handled (flat field, film base), which is not covered here.
 - **One roll, one scanner, one setting** for the TLX comparison: C-41, Base 16,
-  Standard, falloff off.
+  Standard, falloff off, an F-135+. The base F-135, the other resolutions, slides,
+  half frames and strips have not been compared with TLX on real film.
+- **One dark table or two.** `TLB.dll` works the gain out from a second dark table,
+  taken without infrared light. We use one table for both. That should make our gain
+  about 0.14% higher; Scan 3 was too noisy to show it.
+- **Green and blue on Scan 3** are 0.27% and 0.39% too bright. The one dark table
+  explains about 0.14% of that; the rest is not explained.
 - **A film base that reads too high** (a fogged leader, or none on a roll of bright
   frames) makes FUGC lift the shadows instead of darkening them. The DLL does the
   same from the same film base, so the base has to be right.
