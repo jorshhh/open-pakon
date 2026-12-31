@@ -574,6 +574,7 @@ replay is the fallback. Provenance and the legal note: `firmware/README.md`.
 | [REGISTERS.md](REGISTERS.md) | Every register and command written, with encodings |
 | [EEPROM.md](EEPROM.md) | The per-unit EEPROM: reading, archiving, layout |
 | [IMAGING.md](IMAGING.md) | Image layout, decoder, colour pipeline, ICE, framing |
+| [OEM_VERIFICATION.md](OEM_VERIFICATION.md) | How the colour ports were checked against Kodak's DLLs and TLX, and what is open |
 | [SCANNER_FAMILY.md](SCANNER_FAMILY.md) | F-135 / F-135+ / F-235 / F-335 differences |
 | `packaging/macos/README.md`, `packaging/windows/README.md` | Building and signing the Mac app; the Windows installer and its USB driver |
 
