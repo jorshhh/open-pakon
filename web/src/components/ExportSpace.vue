@@ -8,11 +8,18 @@ import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
 import { fitHeight, useSelection } from '../ui/frames';
 import EmptyCard from '../ui/EmptyCard.vue';
+import FrameButton from '../ui/FrameButton.vue';
 import InfoTip from '../ui/InfoTip.vue';
 import MsgLine from '../ui/MsgLine.vue';
 import ProgressBar from '../ui/ProgressBar.vue';
 
 const n = computed(() => exported.frames.length);
+// each thumbnail's width over height, by frame number
+const ratios = ref<Record<number, number>>({});
+const thumbLoaded = (index: number, ev: Event) => {
+  const { naturalWidth, naturalHeight } = ev.target as HTMLImageElement;
+  ratios.value[index] = naturalWidth / naturalHeight;
+};
 const formats = [
   { fmt: 'jpeg', name: 'JPEGs' },
   { fmt: 'tiff', name: 'TIFFs' },
@@ -156,13 +163,15 @@ async function save() {
       <!-- the frames -->
       <div class="max-h-[45vh] min-h-48 min-w-0 flex-1 overflow-y-auto border-2 border-ink bg-ink p-2.5 [scrollbar-color:var(--color-muted)_transparent] [scrollbar-width:thin] md:h-full md:max-h-none md:min-h-0">
         <div class="grid grid-cols-[repeat(auto-fill,minmax(150px,1fr))] gap-2">
-          <button v-for="(f, k) in exported.frames" :key="f.index" type="button" :aria-label="`Frame ${f.index}`" :aria-pressed="details.perFrame && sel.includes(k)"
+          <div v-for="(f, k) in exported.frames" :key="f.index" class="grid aspect-[3/2]">
+          <FrameButton :ratio="ratios[f.index]" :selected="details.perFrame && sel.includes(k)" :aria-label="`Frame ${f.index}`" :aria-pressed="details.perFrame && sel.includes(k)"
                   :disabled="!details.perFrame" @click="pick(k, $event)"
-                  :class="['relative aspect-[3/2] overflow-hidden bg-black p-0', details.perFrame && 'cursor-pointer', details.perFrame && sel.includes(k) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
-            <img :src="`/api/frames/${f.index}/thumb?t=${exported.stamp}`" :alt="`Frame ${f.index}`" loading="lazy" class="size-full object-contain">
+                  :class="details.perFrame && 'cursor-pointer'">
+            <img :src="`/api/frames/${f.index}/thumb?t=${exported.stamp}`" :alt="`Frame ${f.index}`" loading="lazy" class="absolute inset-0 size-full object-contain" @load="thumbLoaded(f.index, $event)">
             <span :class="['absolute top-1 left-1 border border-black px-1.5 font-mono text-tiny font-bold', details.perFrame && sel.includes(k) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ f.index }}</span>
             <span v-if="details.perFrame && details.dates[f.index]" class="absolute right-1 bottom-1 border border-black bg-surface px-1 font-mono text-tiny font-bold text-ink">{{ short(details.dates[f.index]) }}</span>
-          </button>
+          </FrameButton>
+          </div>
         </div>
       </div>
 

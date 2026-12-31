@@ -14,6 +14,7 @@ import Btn from '../ui/Btn.vue';
 import Card from '../ui/Card.vue';
 import { fitHeight, useSelection } from '../ui/frames';
 import EmptyCard from '../ui/EmptyCard.vue';
+import FrameButton from '../ui/FrameButton.vue';
 import InfoTip from '../ui/InfoTip.vue';
 import KeyOverlay from '../ui/KeyOverlay.vue';
 import LatestImg from '../ui/LatestImg.vue';
@@ -141,7 +142,7 @@ const view = rememberedRef<View>('pakon-adjust-view', 'roll', VIEWS);
 
 // ── Fit to the window ────────────────────────────────────────────────────
 // The frames' box runs from where it starts to the bottom bar; the frames
-// are sized to fill it (3:2 cells, a picture letterboxed in its cell).
+// are sized to fill it (3:2 cells, each picture outlined at its own shape).
 const area = ref<HTMLElement | null>(null);
 const box = ref({ w: 800, h: 500 });
 const GAP = 8, PAD = 10, STRIP = 72, ARROW = 54, STATUS = 36;
@@ -179,6 +180,9 @@ function fit(c: number, r: number, w: number, h: number) {
   const cw = Math.max(40, Math.min((w - GAP * (c - 1)) / c, ((h - GAP * (r - 1)) / r) * 1.5));
   return { c, cw: Math.floor(cw), ch: Math.floor(cw / 1.5) };
 }
+// each picture's width over height, as rendered (turned, with its box's width)
+const ratios = ref<Record<number, number>>({});
+const stripRatios = ref<Record<number, number>>({});
 const PER: Record<View, number> = { roll: 0, '4': 4, '2': 2, '1': 1 };
 const grid = computed(() => {
   const w = box.value.w - 2 * PAD - 4, h = box.value.h - 2 * PAD - 4;
@@ -557,13 +561,12 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
             <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="m15 6-6 6 6 6"/></svg>
           </button>
           <div class="grid content-center justify-center gap-2" :style="{ gridTemplateColumns: `repeat(${grid.c}, ${grid.cw}px)`, gridAutoRows: grid.ch + 'px' }">
-            <button v-for="i in visible" :key="i" type="button" :aria-label="`Frame ${i + 1}`" :aria-pressed="selSet.has(i)"
-                    @click="pick(i, $event)" @dblclick="pick(i); view = '1'"
-                    :class="['relative cursor-pointer overflow-hidden bg-black p-0', selSet.has(i) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
-              <LatestImg v-if="showImgs" :src="src(i, px, !(view === '1' && original))" :alt="`Frame ${i + 1}`" class="size-full object-contain" />
+            <FrameButton v-for="i in visible" :key="i" class="cursor-pointer" :ratio="ratios[i]" :selected="selSet.has(i)" :aria-label="`Frame ${i + 1}`" :aria-pressed="selSet.has(i)"
+                         @click="pick(i, $event)" @dblclick="pick(i); view = '1'">
+              <LatestImg v-if="showImgs" :src="src(i, px, !(view === '1' && original))" :alt="`Frame ${i + 1}`" class="absolute inset-0 size-full object-contain" @ratio="ratios[i] = $event" />
               <span :class="['absolute top-1 left-1 border border-black px-1.5 font-mono text-tiny font-bold', selSet.has(i) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ i + 1 }}</span>
               <span v-if="edited(roll.crops[i]?.e, !!extEngine)" class="absolute top-1 right-1 size-2.5 border border-black bg-accent" title="Adjusted"></span>
-            </button>
+            </FrameButton>
           </div>
           <button v-if="view === '1'" type="button" aria-label="Next frame" :class="btnCls + ' border-surface! bg-ink! text-surface hover:bg-ink!'" @click="go(1)">
             <svg class="size-5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>
@@ -579,11 +582,12 @@ const toolCls = 'grid size-[clamp(1.75rem,5vh,2.5rem)] shrink-0 cursor-pointer p
         </div>
         <!-- the roll under the page views -->
         <div v-if="view !== 'roll'" ref="strip" class="flex shrink-0 gap-1.5 overflow-x-auto [scrollbar-color:var(--color-muted)_transparent] [scrollbar-width:thin]" :style="{ height: STRIP - GAP + 'px' }" aria-label="Roll">
-          <button v-for="(_, i) in roll.crops" :key="i" type="button" :aria-label="`Frame ${i + 1}`" @click="pick(i, $event)"
-                  :class="['relative aspect-[3/2] h-full shrink-0 cursor-pointer overflow-hidden bg-black p-0', selSet.has(i) ? 'border-3 border-danger' : 'border-2 border-accent/80']">
-            <LatestImg v-if="showImgs" lazy :src="stripUrls[i] ?? ''" class="size-full object-contain" />
+          <div v-for="(_, i) in roll.crops" :key="i" class="grid aspect-[3/2] h-full shrink-0">
+          <FrameButton class="cursor-pointer" :ratio="stripRatios[i]" :selected="selSet.has(i)" :aria-label="`Frame ${i + 1}`" @click="pick(i, $event)">
+            <LatestImg v-if="showImgs" lazy :src="stripUrls[i] ?? ''" class="absolute inset-0 size-full object-contain" @ratio="stripRatios[i] = $event" />
             <span :class="['absolute top-0.5 left-0.5 border border-black px-1 font-mono text-tiny font-bold', selSet.has(i) ? 'bg-danger text-white' : 'bg-accent text-black']">{{ i + 1 }}</span>
-          </button>
+          </FrameButton>
+          </div>
         </div>
       </div>
 
