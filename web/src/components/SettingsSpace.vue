@@ -61,7 +61,7 @@ const note = 'mb-2 max-w-[72ch] text-small leading-snug text-muted';
   <Card title="Performance">
     <template #info>
       <InfoTip label="About performance"
-               tip="Auto scales workers and caches to your machine's RAM. Low-memory mode processes one frame at a time with smaller caches." />
+               tip="Auto scales workers and caches to your machine's RAM. Low-memory mode exports two frames at a time with smaller caches." />
     </template>
     <div class="mb-3.5 grid max-w-[480px] gap-2.5">
       <div class="flex items-center gap-2.5">
@@ -71,7 +71,7 @@ const note = 'mb-2 max-w-[72ch] text-small leading-snug text-muted';
           <strong class="font-mono text-small uppercase">Low-memory mode</strong>
         </label>
         <InfoTip label="About low-memory mode"
-                 tip="Uses 1 Digital ICE worker, serial analysis, and smaller preview caches. Helpful on 4–8 GB machines or alongside heavy apps." />
+                 tip="Exports two frames at a time and keeps smaller preview caches. Helpful on 4–8 GB machines or alongside heavy apps." />
       </div>
     </div>
     <p :class="note">Keeps RAM usage low on lower-spec machines. Slower previews and exports; leave off for automatic scaling.</p>

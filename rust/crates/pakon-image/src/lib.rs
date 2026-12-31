@@ -15,6 +15,7 @@ pub mod pfd;
 pub mod citras;
 pub mod colour;
 pub mod decode;
+pub mod dice;
 pub mod ebp;
 pub mod fallback;
 pub mod film;
