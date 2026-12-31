@@ -4,9 +4,9 @@
 # missing.
 FROM ubuntu:24.04
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
-        --no-install-recommends ca-certificates curl git cmake make gcc libc6-dev \
+        --no-install-recommends ca-certificates curl git make gcc libc6-dev \
         gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 binutils-mingw-w64-x86-64 \
-        pkg-config libclang-dev nsis python3 python3-venv \
+        pkg-config nsis python3 python3-venv \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo \
     PATH=/usr/local/cargo/bin:$PATH

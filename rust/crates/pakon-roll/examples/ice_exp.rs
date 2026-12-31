@@ -8,7 +8,7 @@
 //!
 //! FILM: c41, bw, bwc41 or slide; the fourth argument turns dust removal on
 //! (default) or off; ENGINE is the colour engine, psi3 (default), psi3premium or psi24.
-//! PAKON_OEM_DICE=0 uses the native port instead of DICE.
+//! PAKON_OEM_DICE=0 uses our own dust removal (`pakon_image::ice`) instead of Digital ICE.
 use pakon_image::framing::Format;
 use pakon_roll::*;
 use std::path::{Path, PathBuf};

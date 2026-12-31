@@ -21,8 +21,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      # cmake + libclang build Unicorn and its bindings (mostly already on
-      # the runner). No GTK / WebKitGTK: only pakon-app, the window, needs
+      # cmake + libclang build Unicorn and its bindings, which pakon-oem's tests
+      # run the OEM DLLs in (mostly already on the runner). No GTK / WebKitGTK: only pakon-app, the window, needs
       # them, and it has no tests.
       - name: System packages
         run: |
