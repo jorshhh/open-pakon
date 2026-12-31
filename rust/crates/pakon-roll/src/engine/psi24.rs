@@ -5,10 +5,10 @@
 //! generic `_ClientColNegMat.txt` matrix (`docs/IMAGING.md`).
 
 use ndarray::{Array3, ArrayView3};
+use pakon_image::ansel::{kcdfs, picture};
 use pakon_image::colour::{self, Adjust, Matrix, Tone};
 use pakon_image::ebp::{Gamma, HqParams};
 use pakon_image::{adjust, psi24};
-use pakon_oem::{kcdfs, sba};
 
 use super::{render_table, Engine, Rendered, SceneBalance};
 use crate::{Env, ExportRequest, Oem, Picture16Owned, Renderer};
@@ -125,8 +125,8 @@ fn kcdfs_balance(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: 
         return None;
     }
     let run = || -> Result<kcdfs::KcdfsRollResult, String> {
-        let (imgs, roll) = crate::analysis_images_dedup(crops, roll, |c| sba::analysis_image_sized(c, &oem.negmat, &oem.lut, sba::KCDFS_H, sba::KCDFS_W));
-        kcdfs::roll_balance_against(&kcdfs::default_dll(&env.repo), &kcdfs::kcdfs_dir(&env.repo), &imgs, roll.as_deref(), dmin, true)
+        let (imgs, roll) = crate::analysis_images_dedup(crops, roll, |c| picture::analysis_image_sized(c, &oem.negmat, &oem.lut, picture::KCDFS_H, picture::KCDFS_W));
+        kcdfs::roll_balance(&kcdfs::kcdfs_dir(&env.repo), &imgs, roll.as_deref(), dmin)
     };
     match run() {
         Ok(res) => Some(res),

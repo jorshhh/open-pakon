@@ -498,6 +498,12 @@ impl<D: AnselHost> Machine<D> {
         }
     }
 
+    /// Run the x87 at 53-bit precision, as Windows starts a process (the bare CPU, and so the emulator,
+    /// starts at 64 bits). For the tests that compare the Rust ports with the DLL.
+    pub(crate) fn fpu53(&mut self) -> Result<(), String> {
+        self.uc.reg_write(RegisterX86::FPCW, 0x27F).map_err(uc_err)
+    }
+
     pub(crate) fn alloc(&mut self, n: u32, data: Option<&[u8]>) -> Result<u32, String> {
         bump(&mut self.uc, n, data)
     }

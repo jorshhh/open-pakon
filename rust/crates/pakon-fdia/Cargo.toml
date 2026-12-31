@@ -18,6 +18,5 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 
 [dev-dependencies]
-pakon-oem = { path = "../pakon-oem" }
 ndarray-npy = "0.9"
 memmap2 = "0.9"

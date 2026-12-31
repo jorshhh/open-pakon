@@ -8,6 +8,7 @@
 #![allow(clippy::needless_range_loop)]
 
 pub mod adjust;
+pub mod ansel;
 pub mod balance;
 pub mod ast;
 pub mod pfd;

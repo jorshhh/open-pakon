@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+pub use pakon_image::ansel::flesh::{flesh_dir, read_table, FleshResult};
 use unicorn_engine::{RegisterX86, Unicorn};
 
 use crate::emu::{self, arg, esp, fail, read, set_eax, u32_at, AnselHost, AnselState, Crt, Host};
@@ -608,38 +609,6 @@ const IMPL_SIZE: u32 = 0x6200;
 const PARAMS: u32 = 0x18;
 const RESULTS: u32 = 0x60C8;
 
-/// `oem/ansel/flesh` under the repo.
-pub fn flesh_dir(repo: &Path) -> std::path::PathBuf {
-    repo.join("oem/ansel/flesh")
-}
-
-/// A conditional-probability table (`size = 32`, then `vals =` and the values).
-fn read_table(path: &Path) -> Result<Vec<f64>, String> {
-    let t = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut size = None;
-    let mut vals = Vec::new();
-    let mut on = false;
-    for line in t.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
-        if let Some((k, v)) = line.split_once('=') {
-            match k.trim().to_ascii_lowercase().as_str() {
-                "size" => size = v.trim().parse::<usize>().ok(),
-                "vals" => {
-                    on = true;
-                    vals.extend(v.split_whitespace().filter_map(|x| x.parse::<f64>().ok()));
-                }
-                _ => {}
-            }
-        } else if on {
-            vals.extend(line.split_whitespace().filter_map(|x| x.parse::<f64>().ok()));
-        }
-    }
-    match size {
-        Some(n) if n == vals.len() => Ok(vals),
-        _ => Err(format!("{}: size {size:?} but {} values", path.display(), vals.len())),
-    }
-}
-
 /// FleshParams as `fleshParameterReader` fills it (offsets from its reader and printer).
 /// The table pointers are filled in later; the 3D LUT key, the Bayes net and the debug
 /// image directory are left empty (only the advanced path and debug output use them).
@@ -687,19 +656,6 @@ fn params_bytes(dpi: &HashMap<String, Vec<String>>) -> Result<Vec<u8>, String> {
     Ok(b)
 }
 
-/// What one flesh analysis found.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FleshResult {
-    /// The shift to add to the scene balance's R, G, B shifts (equal on all three, or zero).
-    pub shift: [i16; 3],
-    /// The weighted mean neutral of the skin (fleshNeutralAim when none was found).
-    pub mean: f64,
-    /// The sum of the skin weights.
-    pub weight: f64,
-    /// The skin's share of the picture (compared with fleshCountThresh).
-    pub fraction: f64,
-}
-
 /// One emulator for a roll's pictures, its buffers sized for `max_px` pixels.
 pub struct Flesh {
     e: Emulator,
@@ -739,6 +695,12 @@ impl Flesh {
         e.write(scene + 0xC, &inner.to_le_bytes())?;
         let heap_mark = e.uc.get_data().ansel().heap();
         Ok(Flesh { e, imp, image, data, shifts, scene, max_px, heap_mark })
+    }
+
+    /// Run at Windows' x87 precision ([`emu::Machine::fpu53`]), for the parity tests.
+    #[doc(hidden)]
+    pub fn fpu53(&mut self) -> Result<(), String> {
+        self.e.fpu53()
     }
 
     /// Flesh for one picture: `img` (rows, cols, 3) the analysis image the scene balance saw

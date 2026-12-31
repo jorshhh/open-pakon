@@ -15,6 +15,8 @@ use std::sync::{Condvar, Mutex, MutexGuard};
 
 use ndarray::{s, Array2, Array3, ArrayView2, ArrayView3, Axis};
 use ndarray_npy::{ViewNpyExt, WriteNpyExt};
+use pakon_image::ansel::dpi::read_dpi;
+use pakon_image::ansel::{cna, contrast, dra, flesh, kcdfs, picture, sba, scp};
 use pakon_image::colour::{self, Adjust, Balance, Matrix, Table, Tone, EXTRA};
 use pakon_image::decode::Layout;
 use pakon_image::film::{Film, ProdTable};
@@ -22,7 +24,7 @@ use pakon_image::flat::FlatJson;
 use pakon_image::framing::{self, Format};
 use pakon_image::output::{self, Picture16};
 use pakon_image::{adjust, balance, fallback, film, ice, ribbon, slide};
-use pakon_oem::{dice, kcdfs, sba};
+use pakon_oem::dice;
 use pakon_proto::setup::{self, Model};
 use serde::{Deserialize, Serialize};
 
@@ -174,31 +176,6 @@ fn workers_for_platform(ram: u64, ice: bool, cpus: usize, windows: bool) -> usiz
     fit.min(cpus).max(floor).min(cpus.max(1))
 }
 
-/// Concurrent analysis VMs (Flesh / CNA) bounded by RAM and never retained past the call:
-/// 1 in low-memory mode or on <=4 GB (or unknown), 2 on <=8 GB, 3 on <=12 GB, at most 4 on >=16 GB.
-fn analysis_vm_workers(env: &Env, n_frames: usize) -> usize {
-    if n_frames <= 1 || env.low_memory {
-        return n_frames.min(1);
-    }
-    let cpus = std::thread::available_parallelism().map_or(2, |n| n.get());
-    let by_ram = match total_ram() {
-        None => 1,
-        Some(b) => {
-            let gb = b >> 30;
-            if gb <= 4 {
-                1
-            } else if gb <= 8 {
-                2
-            } else if gb <= 12 {
-                3
-            } else {
-                4
-            }
-        }
-    };
-    n_frames.min(cpus).min(by_ram).max(1)
-}
-
 /// Where things are and which optional stages run.
 #[derive(Debug, Clone)]
 pub struct Env {
@@ -254,7 +231,7 @@ pub struct Env {
     pub ir_crosstalk: bool,
     pub export_threads: Option<usize>,
     /// Low-memory mode: keeps RAM usage low on lower-spec machines (1 ICE worker / 2 non-ICE,
-    /// serial analysis VMs, and 1 cached Adjust RPD field instead of scaling with total RAM).
+    /// and 1 cached Adjust RPD field instead of scaling with total RAM).
     pub low_memory: bool,
     /// Without an EEPROM archive, every engine takes the generic PSI 2.4 negative matrix (other scanners'
     /// files and camera photos of film; off: only the engines that have a generic matrix render without one).
@@ -276,7 +253,7 @@ pub(crate) fn lens_falloff(env: &Env) -> Option<colour::Falloff> {
     }
     let p = falloff_dpi(&env.repo);
     let read = || -> Result<colour::Falloff, String> {
-        let d = sba::read_dpi(&p)?;
+        let d = read_dpi(&p)?;
         let get = |k: &str| -> Result<f32, String> {
             d.get(k).and_then(|v| v.first()).ok_or(format!("{k} missing"))?.parse::<f32>().map_err(|e| format!("{k}: {e}"))
         };
@@ -605,14 +582,14 @@ impl Env {
         self.profiles().join("rpd.pf")
     }
 
-    /// The OEM scene balance can run: on, and its DLL and parameters exist.
+    /// The OEM scene balance can run: on, and its parameters exist.
     pub fn sba_on(&self) -> bool {
-        self.sba && sba::default_dll(&self.repo).is_file() && sba::sba_dir(&self.repo).is_dir()
+        self.sba && sba::sba_dir(&self.repo).is_dir()
     }
 
-    /// PSI 2.4 KCDFS scene balance can run: SBA on, and `oem/psi24/` exists.
+    /// PSI 2.4 KCDFS scene balance can run: SBA on, and its parameters (`oem/psi24/KCDFS`) exist.
     pub fn kcdfs_on(&self) -> bool {
-        self.sba && kcdfs::default_dll(&self.repo).is_file() && kcdfs::kcdfs_dir(&self.repo).is_dir()
+        self.sba && kcdfs::kcdfs_dir(&self.repo).is_dir()
     }
 
     /// The OEM Digital ICE can run.
@@ -811,7 +788,7 @@ pub struct Meta {
     /// Frames hides the unexposed film before it.
     #[serde(default)]
     pub first_frame: Option<usize>,
-    /// The clear leader's film base (`sba::film_base`, ribbon samples; negatives only), for engines that take the
+    /// The clear leader's film base (`picture::film_base`, ribbon samples; negatives only), for engines that take the
     /// roll's base from the leader. None: no clear leader before the first frame, or a slide.
     #[serde(default)]
     pub leader: Option<[f64; 3]>,
@@ -840,7 +817,7 @@ fn sba_inputs(env: &Env, raw: &Path, leader: Option<[f64; 3]>, oem: Option<&Oem>
     let code = film::code_for_raw(raw);
     let dpi = sba::dpi_for(&dir, code.map(|c| c.0), code.map(|c| c.1), sba::SOURCE_NEGATIVE_35).ok();
     let dmin = match (oem, leader, env.sba_dmin) {
-        (Some(oem), Some(base), true) => Some(sba::film_base_rpd(base, &oem.negmat, &oem.lut)),
+        (Some(oem), Some(base), true) => Some(picture::film_base_rpd(base, &oem.negmat, &oem.lut)),
         _ => None,
     };
     (dpi, dmin)
@@ -850,7 +827,7 @@ fn sba_inputs(env: &Env, raw: &Path, leader: Option<[f64; 3]>, oem: Option<&Oem>
 /// per-frame CNA tone scales, when those stages ran.
 pub(crate) struct OemBalance {
     pub shifts: Vec<[f32; 3]>,
-    pub scp: Option<sba::ScpLuts>,
+    pub scp: Option<scp::ScpLuts>,
     pub tones: Option<Vec<Box<[f32; 4096]>>>,
     /// Per-frame AutoTone aggressiveness (1 low, 2 high) with the tones.
     pub aggr: Option<Vec<u8>>,
@@ -942,167 +919,69 @@ pub(crate) fn analysis_images_dedup<'a, 'b>(
     }
 }
 
+/// A frame's scene-balance shifts as the analyses take them.
+fn whole(shifts: &[f32; 3]) -> [i16; 3] {
+    shifts.map(|v| v.round() as i16)
+}
+
 /// Flesh: one exposure shift per frame from its skin, to add to the balance (PSI 3's
-/// analyzePostBalance adds it to the SBA shifts before anything reads them). Runs on a
-/// RAM-bounded number of scoped worker threads (1..=4) and drops every VM on return so no
-/// emulator memory is retained between rolls.
-fn flesh_shifts(env: &Env, dll: &Path, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]], max_px: usize) -> Result<Vec<[i16; 3]>, String> {
-    let dir = pakon_oem::flesh::flesh_dir(&env.repo);
-    let n = mapped_imgs.len();
-    let workers = analysis_vm_workers(env, n);
-    let out: Vec<[i16; 3]> = if workers <= 1 {
-        let mut f = pakon_oem::flesh::Flesh::new(dll, &dir, max_px)?;
-        let mut out = Vec::with_capacity(n);
-        for (img, s) in mapped_imgs.iter().zip(shifts) {
-            out.push(f.analyze(img.view(), s.map(|v| v.round() as i16))?.shift);
-        }
-        out
-    } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let slots: Vec<Mutex<Option<Result<[i16; 3], String>>>> = (0..n).map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|sc| {
-            for _ in 0..workers {
-                let next = &next;
-                let slots = &slots;
-                let dir = &dir;
-                sc.spawn(move || {
-                    let mut vm = pakon_oem::flesh::Flesh::new(dll, dir, max_px);
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        let r = match &mut vm {
-                            Ok(f) => f.analyze(mapped_imgs[i].view(), shifts[i].map(|v| v.round() as i16)).map(|r| r.shift),
-                            Err(e) => Err(e.clone()),
-                        };
-                        *lock(&slots[i]) = Some(r);
-                    }
-                });
-            }
-        });
-        slots
-            .into_iter()
-            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("slot filled"))
-            .collect::<Result<Vec<_>, _>>()?
-    };
+/// analyzePostBalance adds it to the SBA shifts before anything reads them).
+fn flesh_shifts(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]]) -> Result<Vec<[i16; 3]>, String> {
+    use rayon::prelude::*;
+    let f = flesh::Flesh::read(&flesh::flesh_dir(&env.repo))?;
+    let out: Vec<[i16; 3]> =
+        mapped_imgs.par_iter().zip(shifts).map(|(img, s)| Ok(f.analyze(img.view(), whole(s))?.shift)).collect::<Result<_, String>>()?;
     let found: Vec<String> = out.iter().enumerate().filter(|(_, s)| **s != [0; 3]).map(|(i, s)| format!("{}: {}", i + 1, s[1])).collect();
     eprintln!("OEM flesh: {} of {} frames shifted ({})", found.len(), mapped_imgs.len(), found.join(", "));
     Ok(out)
 }
 
-/// A refinement of the AutoTone curve that failed on some frame.
-enum Refine {
-    Dra(String),
-    Contrast(String),
-}
-
 /// AutoTone (analyzeAutoTone's order): CNA's tone scale per frame, refined by DRA from CNA's own
 /// histograms, then held by ContrastAdjust to the aggressiveness level's slope limits. Returns the
-/// tone scales and each frame's aggressiveness (1 low, 2 high). DRA or ContrastAdjust failing on any
-/// frame leaves that stage out for every frame, so one roll is rendered one way.
-fn auto_tone(
-    env: &Env,
-    dll: &Path,
-    mapped_imgs: &[Array3<i16>],
-    shifts: &[[f32; 3]],
-    max_px: usize,
-) -> Result<(Vec<Box<[f32; 4096]>>, Vec<u8>), String> {
-    let cna_dpi = pakon_oem::cna::cna_dpi(&env.repo);
-    let n = mapped_imgs.len();
-    let workers = analysis_vm_workers(env, n);
-    let run_one = |c: &mut pakon_oem::cna::Cna, img: &Array3<i16>, s: &[f32; 3]| -> Result<(pakon_oem::cna::CnaLut, Vec<u32>, Vec<u32>, u8), String> {
-        let lut = c.lut(img.view(), s.map(|v| v.round() as i16))?;
-        let (lum, edge) = c.histograms();
+/// tone scales and each frame's aggressiveness (1 low, 2 high). DRA or ContrastAdjust without its
+/// parameters is left out for every frame.
+fn auto_tone(env: &Env, mapped_imgs: &[Array3<i16>], shifts: &[[f32; 3]]) -> Result<(Vec<Box<[f32; 4096]>>, Vec<u8>), String> {
+    use rayon::prelude::*;
+    let cna = cna::Cna::from_dpi(&read_dpi(&cna::cna_dpi(&env.repo))?)?;
+    let off = |stage: &str, e: String| eprintln!("WARNING: OEM {stage} off ({e})");
+    let dra = env.dra.then(|| read_dpi(&dra::dra_dpi(&env.repo)).and_then(|d| dra::Dra::from_dpi(&d)).map_err(|e| off("DRA", e)).ok()).flatten();
+    let contrast = env
+        .contrast_adjust
+        .then(|| read_dpi(&contrast::contrast_dpi(&env.repo)).and_then(|d| contrast::Settings::from_dpi(&d)).map_err(|e| off("ContrastAdjust", e)).ok())
+        .flatten();
+
+    struct Tone {
+        lut: Box<[f32; 4096]>,
+        aggr: u8,
+        range: Option<(i16, i16)>,
+        held: bool,
+    }
+    let one = |img: &Array3<i16>, s: &[f32; 3]| -> Result<Tone, String> {
+        let c = cna.analyze(img.view(), whole(s))?;
         // resolveContrastAggressiveNess: ToneHelper's level, capped low by CNA's ELMO test
         // (userContrast is never set by Pakon, so 0: the tree decides).
-        let a = if c.elmo() { 1 } else { tone_helper_aggr(&lum[..4096]) };
-        Ok((lut, lum, edge, a))
-    };
-    let frames: Vec<(pakon_oem::cna::CnaLut, Vec<u32>, Vec<u32>, u8)> = if workers <= 1 {
-        let mut c = pakon_oem::cna::Cna::new(dll, &cna_dpi, max_px)?;
-        let mut frames = Vec::with_capacity(n);
-        for (img, s) in mapped_imgs.iter().zip(shifts) {
-            frames.push(run_one(&mut c, img, s)?);
+        let aggr = if c.elmo { 1 } else { tone_helper_aggr(&c.lum[..4096]) };
+        let (mut lut, mut range, mut held) = (c.lut, None, false);
+        if let Some(d) = &dra {
+            let (l, r) = d.lut(&c.lum, &c.edge, &lut);
+            (lut, range) = (l, Some(r));
         }
-        frames
-    } else {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let slots: Vec<Mutex<Option<Result<(pakon_oem::cna::CnaLut, Vec<u32>, Vec<u32>, u8), String>>>> = (0..n).map(|_| Mutex::new(None)).collect();
-        std::thread::scope(|sc| {
-            for _ in 0..workers {
-                let next = &next;
-                let slots = &slots;
-                let cna_dpi = &cna_dpi;
-                sc.spawn(move || {
-                    let mut vm = pakon_oem::cna::Cna::new(dll, cna_dpi, max_px);
-                    loop {
-                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if i >= n {
-                            break;
-                        }
-                        let r = match &mut vm {
-                            Ok(c) => run_one(c, &mapped_imgs[i], &shifts[i]),
-                            Err(e) => Err(e.clone()),
-                        };
-                        *lock(&slots[i]) = Some(r);
-                    }
-                });
-            }
-        });
-        slots
-            .into_iter()
-            .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()).expect("slot filled"))
-            .collect::<Result<Vec<_>, _>>()?
-    };
-    let mut d = if env.dra {
-        pakon_oem::dra::Dra::new(dll, &pakon_oem::dra::dra_dpi(&env.repo)).map_err(|e| eprintln!("WARNING: OEM DRA off ({e})")).ok()
-    } else {
-        None
-    };
-    let mut k = if env.contrast_adjust {
-        pakon_oem::contrast::Contrast::new(dll, &pakon_oem::contrast::contrast_dpi(&env.repo))
-            .map_err(|e| eprintln!("WARNING: OEM ContrastAdjust off ({e})"))
-            .ok()
-    } else {
-        None
-    };
-    let (t, ranges, held) = loop {
-        let mut run = || -> Result<_, Refine> {
-            let (mut t, mut ranges, mut held) = (Vec::with_capacity(frames.len()), Vec::new(), 0);
-            for (lut, lum, edge, a) in &frames {
-                let mut lut = lut.clone();
-                if let Some(dra) = d.as_mut() {
-                    lut = dra.lut(lum, edge, &lut).map_err(Refine::Dra)?;
-                    ranges.push(format!("{:?}", dra.range()));
-                }
-                if let Some(ca) = k.as_mut() {
-                    lut = ca.constrain(&lut, 0, *a as u32).map_err(Refine::Contrast)?;
-                    held += ca.limits_hit().iter().any(|&x| x) as usize;
-                }
-                t.push(Box::new(lut.map(|v| v as f32)));
-            }
-            Ok((t, ranges, held))
-        };
-        match run() {
-            Ok(r) => break r,
-            Err(Refine::Dra(e)) => {
-                eprintln!("WARNING: OEM DRA off ({e})");
-                d = None;
-            }
-            Err(Refine::Contrast(e)) => {
-                eprintln!("WARNING: OEM ContrastAdjust off ({e})");
-                k = None;
-            }
+        if let Some(k) = &contrast {
+            let (l, hit) = k.constrain(&lut, 0, aggr as u32);
+            (lut, held) = (l, hit.iter().any(|&x| x));
         }
+        Ok(Tone { lut: Box::new(lut.map(|v| v as f32)), aggr, range, held })
     };
+    let tones: Vec<Tone> = mapped_imgs.par_iter().zip(shifts).map(|(img, s)| one(img, s)).collect::<Result<_, String>>()?;
+
+    let ranges: Vec<String> = tones.iter().filter_map(|t| t.range).map(|r| format!("{r:?}")).collect();
     if !ranges.is_empty() {
         eprintln!("OEM DRA ranges: {}", ranges.join(" "));
     }
-    let aggr: Vec<u8> = frames.iter().map(|f| f.3).collect();
-    let low: Vec<String> = aggr.iter().enumerate().filter(|(_, &a)| a < 2).map(|(i, _)| (i + 1).to_string()).collect();
-    eprintln!("OEM AutoTone: {} of {} frames low aggressiveness ({}); ContrastAdjust held {held}", low.len(), aggr.len(), low.join(", "));
-    Ok((t, aggr))
+    let held = tones.iter().filter(|t| t.held).count();
+    let low: Vec<String> = tones.iter().enumerate().filter(|(_, t)| t.aggr < 2).map(|(i, _)| (i + 1).to_string()).collect();
+    eprintln!("OEM AutoTone: {} of {} frames low aggressiveness ({}); ContrastAdjust held {held}", low.len(), tones.len(), low.join(", "));
+    Ok(tones.into_iter().map(|t| (t.lut, t.aggr)).unzip())
 }
 
 /// The colour of scene balance `shifts` on average: each frame's shifts less their mean (its density),
@@ -1183,7 +1062,7 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
     }
     let dir = sba::sba_dir(&env.repo);
     let scp = if env.scp {
-        match sba::ScpParams::read(&sba::scp_dpi(&dir)) {
+        match scp::ScpParams::read(&scp::scp_dpi(&dir)) {
             Ok(p) => Some(p),
             Err(e) => {
                 eprintln!("OEM SCP stage off: {e}");
@@ -1194,32 +1073,30 @@ fn sba_shifts(env: &Env, crops: &[ArrayView3<u16>], oem: Option<&Oem>, roll: Opt
         None
     };
     let run = || -> Result<OemBalance, String> {
-        let (imgs, roll) = analysis_images_dedup(crops, roll, |c| sba::analysis_image(c, &oem.negmat, &oem.lut));
+        let (imgs, roll) = analysis_images_dedup(crops, roll, |c| picture::analysis_image(c, &oem.negmat, &oem.lut));
         let dpi = match dpi {
             Some(d) => d.to_string(),
             None => sba::dpi_for(&dir, None, None, sba::SOURCE_NEGATIVE_35)?,
         };
-        let dll = sba::default_dll(&env.repo);
-        let (mut shifts, scp) = sba::roll_balance(&dll, &dir, &imgs, &dpi, roll.as_deref(), dmin, scp.as_ref())?;
-        let max_px = imgs.iter().map(|i| i.len() / 3).max().unwrap_or(0);
+        let (mut shifts, scp) = sba::roll_balance(&dir, &imgs, &dpi, roll.as_deref(), dmin, scp.as_ref())?;
         // The analysis images as the balance saw them (after the SCP LUTs), mapped once for Flesh & AutoTone.
         let mapped_storage: Option<Vec<Array3<i16>>> = if env.flesh || env.cna {
             scp.as_ref().map(|l| {
                 use rayon::prelude::*;
-                imgs.par_iter().map(|img| sba::apply_scp(img.view(), l)).collect()
+                imgs.par_iter().map(|img| scp::apply(img.view(), l)).collect()
             })
         } else {
             None
         };
         let mapped_imgs: &[Array3<i16>] = mapped_storage.as_deref().unwrap_or(&imgs);
         if env.flesh {
-            match flesh_shifts(env, &dll, mapped_imgs, &shifts, max_px) {
+            match flesh_shifts(env, mapped_imgs, &shifts) {
                 Ok(f) => shifts.iter_mut().zip(f).for_each(|(s, d)| s.iter_mut().zip(d).for_each(|(v, d)| *v += d as f32)),
                 Err(e) => eprintln!("WARNING: OEM flesh off ({e})"),
             }
         }
         let (tones, aggr) = if env.cna {
-            match auto_tone(env, &dll, mapped_imgs, &shifts, max_px) {
+            match auto_tone(env, mapped_imgs, &shifts) {
                 Ok((t, a)) => (Some(t), Some(a)),
                 Err(e) => {
                     eprintln!("WARNING: OEM CNA off ({e})");
@@ -1394,7 +1271,7 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     // engines as it is (Meta::leader)
     let leader = match (film, starts.first()) {
         (FilmKind::Slide, _) | (_, None) => None,
-        (_, Some(&ff)) => sba::film_base(rgb.view(), ff, framing::geometry(cols, Format::Full).1 as f64 / 36.0, 1.0, 2.0),
+        (_, Some(&ff)) => picture::film_base(rgb.view(), ff, framing::geometry(cols, Format::Full).1 as f64 / 36.0, 1.0, 2.0),
     };
     let mut centres: Vec<i64> = starts.iter().map(|&s| (s + frame_w / 2) as i64).collect();
     if centres.is_empty() {
@@ -3233,7 +3110,6 @@ mod tests {
         env.low_memory = true;
         assert_eq!(env.export_workers(true), 1);
         assert_eq!(env.export_workers(false), 2);
-        assert_eq!(analysis_vm_workers(&env, 12), 1);
     }
 
     #[test]

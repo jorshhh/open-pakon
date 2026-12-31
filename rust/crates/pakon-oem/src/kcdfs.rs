@@ -527,17 +527,7 @@ pub fn default_dll(repo: &Path) -> PathBuf {
     repo.join("oem").join("psi24").join("PakonIMAu.dll")
 }
 
-/// `oem/psi24/KCDFS` under the repo.
-pub fn kcdfs_dir(repo: &Path) -> PathBuf {
-    repo.join("oem").join("psi24").join("KCDFS")
-}
-
-/// Result of running KCDFS roll balance: per-frame RPD shifts `(R, G, B)` and
-/// the optional roll-adapted 12-bit SCP LUTs (`[R, G, B]`, 4096 entries each).
-pub struct KcdfsRollResult {
-    pub shifts: Vec<[f32; 3]>,
-    pub scp_luts: Option<Box<[[u16; 4096]; 3]>>,
-}
+pub use pakon_image::ansel::kcdfs::{estimate_roll_dmin, kcdfs_dir, KcdfsRollResult};
 
 #[derive(Clone, Copy)]
 struct FrameSlot {
@@ -593,6 +583,12 @@ impl Kcdfs {
 
         let heap_mark = e.uc.get_data().ansel().heap();
         Ok(Kcdfs { e, pcode, sfs, heap_mark })
+    }
+
+    /// Run at Windows' x87 precision (the parity tests).
+    #[doc(hidden)]
+    pub fn fpu53(&mut self) -> Result<(), String> {
+        self.e.fpu53()
     }
 
     fn zero_fos_globals(&mut self) -> Result<(), String> {
@@ -1007,50 +1003,6 @@ pub fn roll_balance(
     do_scp_pass: bool,
 ) -> Result<KcdfsRollResult, String> {
     roll_balance_against(dll, dir, frames, None, dmin, do_scp_pass)
-}
-
-/// Estimate roll film-base Dmin (12-bit RPD) from the roll's analysis
-/// thumbnails when no leader Dmin was measured (e.g. pre-cropped TLX `.raw`
-/// folders). Per channel, takes the 0.5th percentile across all roll frames,
-/// which tracks the unexposed film base without being pulled down by isolated
-/// dead pixels.
-fn estimate_roll_dmin(frames: &[Array3<i16>]) -> [i16; 3] {
-    if frames.is_empty() {
-        return [0, 0, 0];
-    }
-    let mut hists = [[0u32; 4096]; 3];
-    let mut total = 0usize;
-    for im in frames {
-        if let Some(sl) = im.as_slice() {
-            for px in sl.chunks_exact(3) {
-                hists[0][px[0].clamp(0, 4095) as usize] += 1;
-                hists[1][px[1].clamp(0, 4095) as usize] += 1;
-                hists[2][px[2].clamp(0, 4095) as usize] += 1;
-            }
-            total += sl.len() / 3;
-        } else {
-            for px in im.lanes(Axis(2)) {
-                hists[0][px[0].clamp(0, 4095) as usize] += 1;
-                hists[1][px[1].clamp(0, 4095) as usize] += 1;
-                hists[2][px[2].clamp(0, 4095) as usize] += 1;
-                total += 1;
-            }
-        }
-    }
-    if total == 0 {
-        return [0, 0, 0];
-    }
-    let idx = total / 200; // 0.5th percentile
-    std::array::from_fn(|c| {
-        let mut acc = 0usize;
-        for (v, &cnt) in hists[c].iter().enumerate() {
-            acc += cnt as usize;
-            if acc > idx {
-                return v as i16;
-            }
-        }
-        4095
-    })
 }
 
 /// Like [`roll_balance`], balancing `frames` against a separate `roll` slice

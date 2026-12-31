@@ -11,13 +11,14 @@
 //! `cnaLut`, between `cnaFwdMat` and `cnaInvMat`.
 
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use ndarray::ArrayView3;
 use unicorn_engine::{RegisterX86, Unicorn};
 
 use crate::emu::{self, fail, le_i16s, le_u32s, set_eax, AnselState, Crt};
 use crate::sba::read_dpi;
+pub use pakon_image::ansel::cna::cna_dpi;
 
 const F_ANALYZE: u32 = 0x1022_DDC0;
 
@@ -36,11 +37,6 @@ fn stub(uc: &mut Unicorn<AnselState>, addr: u32) {
         Crt::Done => {}
         Crt::Unknown => fail(uc, format!("OEM CNA called an unhandled import: {name}")),
     }
-}
-
-/// `oem/ansel/cna/ansel-cna-default-default.dpi` under the repo.
-pub fn cna_dpi(repo: &Path) -> PathBuf {
-    repo.join("oem/ansel/cna/ansel-cna-default-default.dpi")
 }
 
 /// `AnsCnaParams` as the C code reads it (0x7C bytes).
@@ -150,6 +146,12 @@ impl Cna {
         let err = e.alloc(4, None)?;
         let heap_mark = e.uc.get_data().heap();
         Ok(Cna { e, imp, image, data, err, max_px, heap_mark })
+    }
+
+    /// Run at Windows' x87 precision ([`emu::Machine::fpu53`]), for the parity tests.
+    #[doc(hidden)]
+    pub fn fpu53(&mut self) -> Result<(), String> {
+        self.e.fpu53()
     }
 
     /// The tone scale for one picture: `img` (rows, cols, 3) 12-bit RPD, `shifts` the
