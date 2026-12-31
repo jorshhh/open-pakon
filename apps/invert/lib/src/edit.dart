@@ -42,10 +42,12 @@ class Edit {
   bool get hasColour => clicks.isNotEmpty;
 
   /// What the library takes (only what is set); [colour] false leaves out all but the turn and mirrors.
-  Map<String, dynamic> toJson({bool colour = true}) => {
+  /// [extra] carries a registered external engine's own controls (`Adjust::extra`), when any slot is non-zero.
+  Map<String, dynamic> toJson({bool colour = true, List<int>? extra}) => {
         if (colour)
           for (final s in sliders)
             if (this[s.key] != 0) s.json: this[s.key] * s.unit,
+        if (extra != null && extra.any((v) => v != 0)) 'extra': extra,
         if (rotate != 0) 'rotate': rotate,
         if (flipH) 'flip_h': true,
         if (flipV) 'flip_v': true,
@@ -67,5 +69,10 @@ class Edit {
       );
 
   /// A key naming the picture this edit renders (for the preview cache).
-  String get key => '${sliders.map((s) => this[s.key]).join(',')}|$rotate|$flipH|$flipV';
+  String get key {
+    final builtIn = {for (final s in sliders) s.key};
+    final extraKeys = [for (final k in clicks.keys) if (!builtIn.contains(k) && this[k] != 0) k]..sort();
+    final extraPart = extraKeys.isEmpty ? '' : '|${extraKeys.map((k) => '$k=${this[k]}').join(',')}';
+    return '${sliders.map((s) => this[s.key]).join(',')}|$rotate|$flipH|$flipV$extraPart';
+  }
 }

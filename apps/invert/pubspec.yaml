@@ -44,6 +44,7 @@ flutter:
     - assets/pakon/oem/ansel/sba/SbaDPI/
     - assets/pakon/oem/ansel/sba/Sfs/
     - assets/pakon/oem/ansel/SCPLut/
+    - assets/pakon/oem/fdia/
     - assets/pakon/oem/psi24/
     - assets/pakon/oem/psi24/KCDFS/
     - assets/pakon/profiles/

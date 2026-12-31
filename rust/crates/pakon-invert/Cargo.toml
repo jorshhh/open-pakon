@@ -10,6 +10,7 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+pakon-fdia = { path = "../pakon-fdia" }
 pakon-folder = { path = "../pakon-folder" }
 pakon-roll = { path = "../pakon-roll" }
 pakon-image = { path = "../pakon-image" }

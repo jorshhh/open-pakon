@@ -2726,6 +2726,7 @@ name = "pakon_invert"
 version = "0.1.0"
 dependencies = [
  "image",
+ "pakon-fdia",
  "pakon-folder",
  "pakon-image",
  "pakon-roll",
