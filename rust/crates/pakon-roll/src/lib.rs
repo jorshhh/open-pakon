@@ -352,6 +352,7 @@ pub fn raw_model(raw: &Path) -> Option<Model> {
         black_px: 0,
         dark: Vec::new(),
         bright: Vec::new(),
+        dark_shift: None,
         film: None,
         duties: v.get("duties").and_then(|x| serde_json::from_value(x.clone()).ok()),
         scan_duties: v.get("scan_duties").and_then(|x| serde_json::from_value(x.clone()).ok()),

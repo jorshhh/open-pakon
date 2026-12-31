@@ -27,6 +27,10 @@ pub struct FlatJson {
     pub black_px: usize,
     pub dark: Vec<Vec<f64>>,
     pub bright: Vec<Vec<f64>>,
+    /// What comes off `dark` before it is subtracted, so that its lowest column reads 300, as
+    /// `TLB.dll` does with an IR lane. Older files and scans with IR off have none.
+    #[serde(default)]
+    pub dark_shift: Option<Vec<f64>>,
     #[serde(default)]
     pub film: Option<String>,
     #[serde(default)]
@@ -153,12 +157,14 @@ pub fn flat_field(ff: &FlatJson, width: usize, nb: usize) -> Result<Flat, String
     for c in 0..3 {
         let (d, b) = (&ff.dark[c], &ff.bright[c]);
         let drift = mean(&b[..nb]) - mean(&d[..nb]);
+        // only the subtracted table is shifted, not the gain's or the smear's
+        let shift = ff.dark_shift.as_ref().and_then(|s| s.get(c)).copied().unwrap_or(0.0);
         for x in 0..width {
             let i = px0 + x;
             let den = (b[i] - d[i]) - drift;
             let g = if den > 0.0 { 64000.0 / den.max(1e-9) } else { 0.0 };
             let g = g.min(0x3FFFF as f64 / 65536.0) * scale[c];
-            dark[(x, c)] = d[i] as f32;
+            dark[(x, c)] = (d[i] - shift) as f32;
             gain[(x, c)] = g as f32;
         }
         let table = smear_table(smear(drift, mean(&b[px0..]) - mean(&d[px0..])), width, ff.ir_lane.unwrap_or(true));
@@ -262,6 +268,16 @@ mod tests {
         (ff.film, ff.duties, ff.scan_duties) = (Some("slide".into()), Some(vec![100.0; 3]), Some(vec![200.0; 3]));
         let slide = load_flat_field(&ff, 2000).unwrap();
         assert_eq!((slide.gain[(9, 1)], slide.smear[(9, 1)]), (c41.gain[(9, 1)] / 2.0, 170));
+    }
+
+    #[test]
+    fn the_dark_shift_moves_only_the_subtracted_table() {
+        let mut ff = line(2000, 62, 6);
+        let old = load_flat_field(&ff, 2000).unwrap();
+        ff.dark_shift = Some(vec![6.0, 27.7, -0.8]);
+        let new = load_flat_field(&ff, 2000).unwrap();
+        assert_eq!((&new.gain, &new.smear), (&old.gain, &old.smear));
+        assert_eq!([new.dark[(9, 0)], new.dark[(9, 1)], new.dark[(9, 2)]], [304.0, 282.3, 310.8]);
     }
 
     #[test]
