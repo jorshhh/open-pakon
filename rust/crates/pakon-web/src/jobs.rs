@@ -293,6 +293,9 @@ pub async fn api_open(State(app): State<Arc<App>>, body: Bytes) -> Response {
     .into_response()
 }
 
+/// Device pixels per page pixel from which the preview strip is drawn sharp.
+const SHARP_FROM: f64 = 1.5;
+
 /// Prescan: cache the ribbon and render the preview strip. `film`
 /// (c41 | bw | bwc41 | slide) defaults to the one recorded for the raw. No
 /// boxes are placed: Frames restores the saved ones, and /api/autoframe
@@ -320,7 +323,8 @@ pub async fn api_process(State(app): State<Arc<App>>, body: Bytes) -> Response {
             f.to_string()
         }
     };
-    let env = app.env_for(Some(&raw));
+    let mut env = app.env_for(Some(&raw));
+    env.sharp_strip = f.get("pixel_ratio").and_then(Value::as_f64).is_some_and(|ratio| ratio >= SHARP_FROM);
     if is_planar_roll(&raw) {
         let (job_raw, job_film) = (raw.clone(), film.clone());
         return run_job(

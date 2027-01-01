@@ -147,8 +147,20 @@ pub fn with_sharpen(adj: Option<Adjust>, amount: i32) -> Option<Adjust> {
     Adjust { sharpness: amount, ..adj.unwrap_or_default() }.clean()
 }
 
-/// Target short-axis (frame height) of the preview.
+/// Target short-axis (frame height) of the shrunk ribbon the roll's balance is measured on, and of the
+/// preview strip.
 const PREVIEW_H: f64 = 500.0;
+/// The preview strip's for a high-density screen: the page shows it up to 560 px high, twice that in
+/// device pixels.
+const SHARP_H: f64 = 1000.0;
+/// A JPEG's longest side.
+const JPEG_MAX: usize = 65535;
+
+/// Every how many ribbon pixels a sharp preview strip takes one: coarser when the roll is too long for a JPEG.
+fn sharp_step(rows: usize, cols: usize) -> usize {
+    ((cols as f64 / SHARP_H).round_ties_even() as usize).max(rows.div_ceil(JPEG_MAX)).max(1)
+}
+
 /// Memory budget per frame being exported, without / with dust removal.
 /// Measured on a 36-frame Base 16 roll with Digital ICE and sharpening, 6
 /// frames at once: 0.48 GB a full frame, 0.68 GB a panorama crop (the
@@ -256,6 +268,8 @@ pub struct Env {
     /// Low-memory mode: keeps RAM usage low on lower-spec machines (1 ICE worker / 2 non-ICE,
     /// serial analysis VMs, and 1 cached Adjust RPD field instead of scaling with total RAM).
     pub low_memory: bool,
+    /// Draw the preview strip twice as large, for a high-density screen (not in low-memory mode).
+    pub sharp_strip: bool,
     /// Without an EEPROM archive, every engine takes the generic PSI 2.4 negative matrix (other scanners'
     /// files and camera photos of film; off: only the engines that have a generic matrix render without one).
     pub generic_matrix: bool,
@@ -581,6 +595,7 @@ impl Env {
             ir_crosstalk: var("PAKON_OEM_IR_CROSSTALK").as_deref() != Some("0"),
             export_threads: var("PAKON_EXPORT_THREADS").and_then(|v| v.parse().ok()).filter(|&n| n > 0),
             low_memory: var("PAKON_LOW_MEMORY").as_deref() == Some("1"),
+            sharp_strip: false,
             generic_matrix: false,
             engine: var("PAKON_ENGINE").filter(|v| !v.is_empty()),
         }
@@ -1126,15 +1141,16 @@ fn mean_colour(shifts: &[[f32; 3]]) -> Option<[f32; 3]> {
 /// ran; None when the balance cannot run or fails (`_sba_shifts`). Flesh, CNA,
 /// DRA and ContrastAdjust are optional: one that fails is left out for the
 /// whole roll, with a warning, and the balance is kept.
-/// A ribbon's preview strip through the OEM colour path, as the prescan renders it: `small` (the ribbon
-/// shrunk for the strip) with the roll's mean OEM scene balance shift over its frames (`rgb` in full, frames
-/// `fw` rows wide about `centres`, each measured inside `inset`: [`measured`]), else the roll balance; the
+/// A ribbon's preview strip through the OEM colour path, as the prescan renders it: `strip` (the ribbon
+/// shrunk to draw; the roll balance is measured on `small`, shrunk more) with the roll's mean OEM scene
+/// balance shift over its frames (`rgb` in full, frames `fw` rows wide about `centres`, each measured inside `inset`: [`measured`]), else the roll balance; the
 /// export applies each frame's own. Gives the strip, and the roll balance (RPD) for the export.
 #[allow(clippy::too_many_arguments)]
 pub fn oem_strip(
     env: &Env,
     rgb: ArrayView3<u16>,
     small: ArrayView3<u16>,
+    strip: ArrayView3<u16>,
     centres: &[i64],
     fw: i64,
     inset: f32,
@@ -1172,7 +1188,7 @@ pub fn oem_strip(
             Balance { gain: [1.0; 3], offset: sum.map(|v| v / s.len() as f32) }
         }
     };
-    let out = colour::render_oem_scp(small, &o.negmat, &o.lut, &o.table, scp.as_deref(), Some(&b), None, None, None, None, grey);
+    let out = colour::render_oem_scp(strip, &o.negmat, &o.lut, &o.table, scp.as_deref(), Some(&b), None, None, None, None, grey);
     (out, bal)
 }
 
@@ -1426,6 +1442,9 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     emit(progress, "Rendering preview", 0.85);
     let ds = ((cols as f64 / PREVIEW_H).round_ties_even() as usize).max(1);
     let small = rgb.slice(s![..;ds, ..;ds, ..]).to_owned();
+    let step = if env.sharp_strip && !env.low_memory { sharp_step(rows, cols).min(ds) } else { ds };
+    let sharp = (step < ds).then(|| rgb.slice(s![..;step, ..;step, ..]).to_owned());
+    let to_draw = sharp.as_ref().unwrap_or(&small).view();
     let oem = env.oem_path();
     let (sba_dpi, scene_dmin) =
         if film != FilmKind::Slide { sba_inputs(env, raw, leader, oem.as_ref()) } else { (None, None) };
@@ -1434,10 +1453,10 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
     let pos: Picture16Owned = if film == FilmKind::Slide {
         let fl = slide::measure_slide_flare(rgb.view(), slide::SLIDE_FLARE, None);
         flare = Some(fl);
-        Picture16Owned::Rgb(slide::render_slide(small.view(), &env.slide_path()?, Some(fl)))
+        Picture16Owned::Rgb(slide::render_slide(to_draw, &env.slide_path()?, Some(fl)))
     } else if let Some(o) = &oem {
         let fw = frame_w.min(pitch) as i64;
-        let (out, bal) = oem_strip(env, rgb.view(), small.view(), &centres, fw, 0.0, o, sba_dpi.as_deref(), scene_dmin, grey);
+        let (out, bal) = oem_strip(env, rgb.view(), small.view(), to_draw, &centres, fw, 0.0, o, sba_dpi.as_deref(), scene_dmin, grey);
         rpd_balance = Some(bal);
         if grey {
             Picture16Owned::Grey(colour::to_grey(out.view()))
@@ -1445,14 +1464,19 @@ pub fn prescan(env: &Env, raw: &Path, film: FilmKind, fmt: Format, progress: Opt
             Picture16Owned::Rgb(out)
         }
     } else {
-        let p = fallback::invert_c41(small.view(), base, &colour::c41_lut());
+        let p = fallback::invert_c41(to_draw, base, &colour::c41_lut());
         if grey {
             Picture16Owned::Grey(colour::to_grey(p.view()))
         } else {
             Picture16Owned::Rgb(p)
         }
     };
-    let strip = output::preview_strip(output::to_u8(&pos.picture()).view());
+    // a long roll's sharp strip is hundreds of MB at each stage: let go of each as the next is made
+    drop((small, sharp));
+    let pos8 = output::to_u8(&pos.picture());
+    drop(pos);
+    let strip = output::preview_strip(pos8.view());
+    drop(pos8);
     output::write_jpeg(&env.preview_path(), strip.view(), 85, None)?;
     let (prev_h, prev_w, _) = strip.dim();
 
@@ -3321,6 +3345,17 @@ mod tests {
         let a = adjust_from_json(&serde_json::json!({"extra": [5000, 1, 2, 3, 4, 5, 6, 7, 8, 9], "red": 25})).unwrap();
         assert_eq!(a.extra, [1000, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(a.built_in(), Some(Adjust { red: 25, ..Default::default() }));
+    }
+
+    #[test]
+    fn sharp_step_fits_the_screen_and_the_jpeg() {
+        assert_eq!(sharp_step(13_000, 2000), 2);
+        assert_eq!(sharp_step(115_000, 2000), 2); // 36 frames
+        assert_eq!(sharp_step(140_000, 2000), 3); // too long for a JPEG at 2
+        assert_eq!(sharp_step(2 * JPEG_MAX, 2000), 2);
+        assert_eq!(sharp_step(2 * JPEG_MAX + 1, 2000), 3);
+        assert_eq!(sharp_step(13_000, 1000), 1);
+        assert_eq!(sharp_step(13_000, 500), 1);
     }
 
     #[test]

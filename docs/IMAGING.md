@@ -1598,7 +1598,10 @@ The bytes differ from libjpeg's; the decoded pixels round-trip.
 
 - **Preview strip** (prescan): the ribbon decimated by `round(width / 500)`,
   rendered with the roll balance (or the roll's mean SBA shift), rotated so
-  the roll runs horizontally, JPEG quality 85.
+  the roll runs horizontally, JPEG quality 85. For a high-density screen it is
+  decimated by `round(width / 1000)` (more when the roll would pass a JPEG's
+  65,535 px), except in low memory mode; the roll balance is still measured at
+  `round(width / 500)`.
 - **Contact sheet** (`output::contact_sheet`): the frame JPEGs tiled 6
   across in cells 480 px on their long side, shaped like most of the roll's
   frames (the median aspect); each frame is Lanczos-3 resized to fit its

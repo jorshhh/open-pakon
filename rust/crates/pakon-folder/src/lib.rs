@@ -960,7 +960,7 @@ fn meta(env: &Env, built: &Built, base: [f32; 3], film: FilmKind, fmt: Format, i
     let pos = match &oem {
         Some(o) => {
             // as a scan's strip: the roll's mean scene balance over its frames
-            let (out, bal) = pakon_roll::oem_strip(env, rgb, small.view(), &centres, frame_w as i64, inset, o, sba_dpi.as_deref(), scene_dmin, film.grey());
+            let (out, bal) = pakon_roll::oem_strip(env, rgb, small.view(), small.view(), &centres, frame_w as i64, inset, o, sba_dpi.as_deref(), scene_dmin, film.grey());
             rpd_balance = Some(bal);
             out
         }
